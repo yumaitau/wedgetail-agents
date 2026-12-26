@@ -924,8 +924,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         let dir_err = read_status_file(&dir).expect_err("dir");
+        #[cfg(unix)]
         assert!(
             dir_err.to_string().contains("not a regular file"),
+            "{dir_err}"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            dir_err.kind() == std::io::ErrorKind::PermissionDenied
+                || dir_err.to_string().contains("not a regular file"),
             "{dir_err}"
         );
 

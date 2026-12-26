@@ -37,6 +37,7 @@ pub struct LineProcess {
     child: Child,
     rx: Receiver<Line>,
     stderr: Arc<(Mutex<StderrState>, Condvar)>,
+    exited: Option<String>,
 }
 
 fn kill_child(child: &mut Child) {
@@ -124,6 +125,7 @@ impl LineProcess {
             child,
             rx,
             stderr,
+            exited: None,
         })
     }
 
@@ -147,6 +149,9 @@ impl LineProcess {
     }
 
     fn exit_error(&mut self) -> CollectorError {
+        if let Some(message) = &self.exited {
+            return CollectorError(message.clone());
+        }
         let status = self
             .child
             .wait()
@@ -162,11 +167,13 @@ impl LineProcess {
             }
             Err(_) => String::new(),
         };
-        if tail.is_empty() {
-            CollectorError(format!("{} exited ({status})", self.name))
+        let message = if tail.is_empty() {
+            format!("{} exited ({status})", self.name)
         } else {
-            CollectorError(format!("{} exited ({status}): {tail}", self.name))
-        }
+            format!("{} exited ({status}): {tail}", self.name)
+        };
+        self.exited = Some(message.clone());
+        CollectorError(message)
     }
 }
 
@@ -203,6 +210,14 @@ mod tests {
         assert_eq!(lines, ["alpha", "beta"]);
         assert!(err.0.contains("permission denied"), "{err}");
         assert!(!err.0.chars().any(char::is_control), "{:?}", err.0);
+        // Subsequent recv/try_recv calls replay the exact cached exit error.
+        assert_eq!(proc.try_recv().expect_err("cached try_recv").0, err.0);
+        assert_eq!(
+            proc.recv(Duration::from_secs(1))
+                .expect_err("cached recv")
+                .0,
+            err.0
+        );
     }
 
     #[test]

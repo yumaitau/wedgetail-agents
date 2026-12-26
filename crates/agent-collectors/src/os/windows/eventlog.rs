@@ -286,9 +286,10 @@ impl Collector for EventLog {
     }
 
     fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
-        if let Some(Checkpoint::Wineventlog { bookmark_xml }) = checkpoint {
-            self.bookmark_xml = Some(bookmark_xml);
-        }
+        self.bookmark_xml = match checkpoint {
+            Some(Checkpoint::Wineventlog { bookmark_xml }) => Some(bookmark_xml),
+            _ => None,
+        };
         self.subscription = None;
         // Held script block parts are read again from the bookmark.
         self.script_blocks = ScriptBlocks::default();

@@ -167,9 +167,10 @@ mod collector {
         }
 
         fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
-            if let Some(Checkpoint::Journald { cursor }) = checkpoint {
-                self.cursor = Some(cursor);
-            }
+            self.cursor = match checkpoint {
+                Some(Checkpoint::Journald { cursor }) => Some(cursor),
+                _ => None,
+            };
             self.process = None;
             let mut command = Command::new(JOURNALCTL);
             command.args(journalctl_args(
@@ -192,7 +193,11 @@ mod collector {
                 let line = if events.is_empty() {
                     process.recv(deadline.saturating_duration_since(Instant::now()))?
                 } else {
-                    process.try_recv()?
+                    match process.try_recv() {
+                        Ok(line) => line,
+                        // Return events already collected first; the next poll surfaces the exit.
+                        Err(_) => break,
+                    }
                 };
                 let Some(line) = line else { break };
                 let Some(entry) = parse_line(&line) else {

@@ -289,9 +289,7 @@ mod collector {
         fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
             self.stream = None;
             self.catch_up = None;
-            if checkpoint.is_some() {
-                self.dedupe = Dedupe::from_checkpoint(checkpoint.as_ref());
-            }
+            self.dedupe = Dedupe::from_checkpoint(checkpoint.as_ref());
             // Stream first so nothing falls between the end of the catch-up and the stream.
             self.stream = Some(LineProcess::spawn(self.command(&[
                 "stream",
@@ -340,7 +338,11 @@ mod collector {
                     let line = if events.is_empty() {
                         stream.recv(deadline.saturating_duration_since(Instant::now()))?
                     } else {
-                        stream.try_recv()?
+                        match stream.try_recv() {
+                            Ok(line) => line,
+                            // Return events already collected first; the next poll surfaces the exit.
+                            Err(_) => break,
+                        }
                     };
                     match line {
                         Some(line) => (line, false),
