@@ -71,6 +71,7 @@ dependencies = [
  "toml",
  "ureq",
  "windows-registry",
+ "zeroize",
 ]
 
 [[package]]

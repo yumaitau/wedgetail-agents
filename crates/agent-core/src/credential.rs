@@ -10,6 +10,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use zeroize::Zeroize;
+
 use crate::buffer::sync_dir;
 
 /// Largest credential file or store entry read.
@@ -19,7 +21,8 @@ pub const MAX_STORED_BYTES: u64 = 1024;
 const MAX_OPEN_RETRIES: usize = 3;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A secret string (host credential or enrolment token) that never prints its value.
+/// A secret string (host credential or enrolment token) that never prints its value and
+/// zeroises its buffer in memory on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
@@ -28,8 +31,31 @@ impl Secret {
         Self(value)
     }
 
+    /// Wrap UTF-8 bytes as a [`Secret`], zeroising the buffer if decoding fails.
+    pub fn from_utf8(bytes: Vec<u8>) -> Option<Self> {
+        match String::from_utf8(bytes) {
+            Ok(value) => Some(Self(value)),
+            Err(e) => {
+                let mut raw = e.into_bytes();
+                raw.zeroize();
+                None
+            }
+        }
+    }
+
+    /// Zeroise a mutable byte buffer in place.
+    pub fn zeroize_bytes(bytes: &mut [u8]) {
+        bytes.zeroize();
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -178,7 +204,8 @@ impl CredentialProvider for FileCredential {
             file.take(MAX_STORED_BYTES)
                 .read_to_string(&mut text)
                 .map_err(|e| format!("{display}: {e}"))?;
-            return parse_host_credential(&text)
+            let text = Secret::new(text);
+            return parse_host_credential(text.expose())
                 .map(Some)
                 .map_err(|e| format!("{display} {e}"));
         }
@@ -193,12 +220,9 @@ impl CredentialStore for FileCredential {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("{} is not a file path", self.path.display()))?;
-        write_private(
-            self.dir(),
-            name,
-            format!("{}\n", credential.expose()).as_bytes(),
-        )
-        .map_err(|e| format!("cannot write {}: {e}", self.path.display()))
+        let line = Secret::new(format!("{}\n", credential.expose()));
+        write_private(self.dir(), name, line.expose().as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))
     }
 
     fn location(&self) -> String {
@@ -298,6 +322,16 @@ mod tests {
         assert!(!format!("{:#?}", Some(secret)).contains("AAAA"));
         let err = parse_host_credential("wgh_not_quite_right").expect_err("bad");
         assert!(!err.contains("wgh_"));
+        let mut buf = b"sensitive-bytes".to_vec();
+        Secret::zeroize_bytes(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
+        assert_eq!(
+            Secret::from_utf8(GOOD.as_bytes().to_vec())
+                .expect("utf8")
+                .expose(),
+            GOOD
+        );
+        assert!(Secret::from_utf8(vec![0xff, 0xfe]).is_none());
     }
 
     #[test]

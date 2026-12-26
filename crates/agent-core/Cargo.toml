@@ -21,6 +21,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-registry.workspace = true

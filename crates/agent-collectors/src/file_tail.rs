@@ -19,7 +19,7 @@
 //! merged per event ([`crate::auditd`], checkpointed at the first record of the oldest
 //! unfinished event), or fixed-size binary utmp records ([`crate::utmp`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -182,6 +182,40 @@ fn match_options() -> glob::MatchOptions {
     }
 }
 
+#[derive(Debug, Default)]
+struct Retired {
+    offsets: HashMap<FileId, u64>,
+    order: VecDeque<FileId>,
+}
+
+impl Retired {
+    fn insert(&mut self, id: FileId, offset: u64, cap: usize) {
+        if self.offsets.insert(id, offset).is_none() {
+            self.order.push_back(id);
+            while self.offsets.len() > cap {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.offsets.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &FileId) -> Option<u64> {
+        let offset = self.offsets.remove(id)?;
+        if let Some(pos) = self.order.iter().position(|x| x == id) {
+            self.order.remove(pos);
+        }
+        Some(offset)
+    }
+
+    fn clear(&mut self) {
+        self.offsets.clear();
+        self.order.clear();
+    }
+}
+
 #[derive(Debug)]
 pub struct FileTail {
     template: EventTemplate,
@@ -196,7 +230,7 @@ pub struct FileTail {
     harvesters: Vec<Harvester>,
     /// Round-robin starting index across `harvesters` so one busy file cannot starve others.
     next_harvester: usize,
-    retired: HashMap<FileId, u64>,
+    retired: Retired,
     saved: BTreeMap<PathBuf, FilePosition>,
     first_scan: bool,
     scan_interval: Duration,
@@ -327,7 +361,7 @@ impl FileTail {
             env,
             harvesters: Vec::new(),
             next_harvester: 0,
-            retired: HashMap::new(),
+            retired: Retired::default(),
             saved: BTreeMap::new(),
             first_scan: true,
             scan_interval,
@@ -883,14 +917,11 @@ impl Collector for FileTail {
             }
             for h in self.harvesters.iter().filter(|h| h.closed) {
                 log::info!("{} was rotated or removed; done with it", h.path.display());
-                self.retired.insert(h.id, h.read_pos);
+                self.retired.insert(h.id, h.read_pos, MAX_RETIRED);
             }
             self.harvesters.retain(|h| !h.closed);
             if self.harvesters.is_empty() {
                 self.next_harvester = 0;
-            }
-            if self.retired.len() > MAX_RETIRED {
-                self.retired.clear();
             }
             let now = Instant::now();
             if !events.is_empty() || now >= deadline {

@@ -58,13 +58,8 @@ impl CredentialProvider for DpapiCredential {
             return Err(format!("{display} is not a credential file"));
         }
         let plain = unprotect(&blob).map_err(|e| format!("{display}: {e}"))?;
-        let text = match String::from_utf8(plain) {
-            Ok(text) => Secret::new(text),
-            Err(e) => {
-                wipe_bytes(&mut e.into_bytes());
-                return Err(format!("{display} does not hold a host credential"));
-            }
-        };
+        let text = Secret::from_utf8(plain)
+            .ok_or_else(|| format!("{display} does not hold a host credential"))?;
         parse_host_credential(text.expose())
             .map(Some)
             .map_err(|e| format!("{display} {e}"))

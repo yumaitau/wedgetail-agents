@@ -515,6 +515,26 @@ fn rules_cannot_read_the_agents_own_files() {
     .expect_err("config dir")
     .to_string();
     assert!(err.contains("agent's own files"), "{err}");
+
+    #[cfg(unix)]
+    {
+        let dir = TempDir::new("symlink-protected");
+        let state = dir.0.join("state");
+        let logs = dir.0.join("logs");
+        std::fs::create_dir_all(&state).expect("state");
+        std::fs::create_dir_all(&logs).expect("logs");
+        let cred = state.join("credential");
+        std::fs::write(&cred, "x").expect("cred");
+        let link = logs.join("escape.log");
+        std::os::unix::fs::symlink(&cred, &link).expect("symlink");
+        let err = load_text(&format!(
+            "[agent]\nendpoint = \"https://ingest.example.com\"\nstate_dir = {state:?}\npresets = []\n\
+             [[rule]]\nid = \"a\"\ntype = \"file\"\npaths = [{link:?}]\n"
+        ))
+        .expect_err("symlink to protected file")
+        .to_string();
+        assert!(err.contains("agent's own files"), "{err}");
+    }
 }
 
 struct TempDir(PathBuf);

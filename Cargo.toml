@@ -46,6 +46,7 @@ ureq = { version = "3.1", default-features = false, features = ["rustls-no-provi
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_EventLog", "Win32_System_Threading"] }
 windows-registry = "0.6"
 windows-service = "0.8"
+zeroize = "1.9"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

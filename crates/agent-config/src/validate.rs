@@ -258,11 +258,14 @@ fn file(rule: &Rule, protected: &[PathBuf], err: &mut impl FnMut(String)) {
 /// canonicalised.
 fn protects<'a>(path: &Path, protected: &'a [PathBuf]) -> Option<&'a PathBuf> {
     let root = paths::glob_root(path);
-    let candidates = [
+    let mut candidates = vec![
         path.to_path_buf(),
         root.clone(),
         paths::canonical_or_same(&root),
     ];
+    if !paths::has_glob(&path.to_string_lossy()) {
+        candidates.push(paths::canonical_or_same(path));
+    }
     protected.iter().find(|dir| {
         let canonical = paths::canonical_or_same(dir);
         candidates

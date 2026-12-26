@@ -678,3 +678,17 @@ fn warned_path_recovers_after_open_slot_frees() {
     assert_eq!(bodies(&mut tb), ["b1"]);
     assert!(!tb.warned.contains(&b));
 }
+
+#[test]
+fn retired_evicts_oldest_fifo_instead_of_clearing_all() {
+    let mut retired = Retired::default();
+    retired.insert((1, 1), 10, 3);
+    retired.insert((1, 2), 20, 3);
+    retired.insert((1, 3), 30, 3);
+    // Inserting a 4th entry evicts only the oldest (1, 1) while preserving recent ones.
+    retired.insert((1, 4), 40, 3);
+    assert_eq!(retired.remove(&(1, 1)), None);
+    assert_eq!(retired.remove(&(1, 2)), Some(20));
+    assert_eq!(retired.remove(&(1, 3)), Some(30));
+    assert_eq!(retired.remove(&(1, 4)), Some(40));
+}

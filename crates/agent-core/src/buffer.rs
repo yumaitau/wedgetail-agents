@@ -45,7 +45,7 @@ struct Inflight {
     records: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Meta {
     nonce: String,
     cursor: Position,
@@ -485,7 +485,6 @@ impl DiskBuffer {
         if start != self.meta.cursor || end <= start {
             return Ok(());
         }
-        self.meta.inflight = None;
         self.advance_cursor(end)
     }
 
@@ -515,26 +514,38 @@ impl DiskBuffer {
             "{}-{:x}-{:x}-{records}",
             self.meta.nonce, start.segment, start.offset
         );
+        let prev = self.meta.clone();
         self.meta.inflight = Some(Inflight {
             id: id.clone(),
             end,
             records: records as u64,
         });
-        self.save_meta()?;
+        if let Err(e) = self.save_meta() {
+            self.meta = prev;
+            return Err(e);
+        }
         Ok(Some(id))
     }
 
     /// The server accepted (or permanently rejected) batch `id`: move the cursor past it and
     /// delete fully acknowledged segments.
     pub fn ack(&mut self, id: &str) -> io::Result<()> {
-        let Some(inflight) = self.meta.inflight.take_if(|i| i.id == id) else {
+        let Some(end) = self
+            .meta
+            .inflight
+            .as_ref()
+            .filter(|i| i.id == id)
+            .map(|i| i.end)
+        else {
             // The batch's records were dropped for space while it was being sent.
             return Ok(());
         };
-        self.advance_cursor(inflight.end)
+        self.advance_cursor(end)
     }
 
     fn advance_cursor(&mut self, to: Position) -> io::Result<()> {
+        let prev = self.meta.clone();
+        self.meta.inflight = None;
         self.meta.cursor = to;
         // Move to the next existing segment when the cursor is at the end of a closed one.
         while let Some(idx) = self
@@ -552,7 +563,10 @@ impl DiskBuffer {
                 offset: 0,
             };
         }
-        self.save_meta()?;
+        if let Err(e) = self.save_meta() {
+            self.meta = prev;
+            return Err(e);
+        }
         while self
             .segments
             .front()
@@ -980,5 +994,47 @@ pub(crate) mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn begin_and_ack_roll_back_metadata_when_save_fails() {
+        let dir = TempDir::new("meta-rollback");
+        let mut buf = DiskBuffer::open(&dir.0, 16 << 20).expect("open");
+        buf.append(&lines(0..2)).expect("append");
+        let peeked = buf.peek(10, u64::MAX).expect("peek");
+        assert_eq!(peeked.lines.len(), 2);
+
+        // Block meta.json replacement so save_meta fails during begin().
+        let meta = dir.0.join(META);
+        fs::remove_file(&meta).expect("rm meta");
+        fs::create_dir(&meta).expect("dir blocker");
+        assert!(
+            buf.begin(peeked.start, peeked.lines.len(), peeked.ends[1])
+                .is_err()
+        );
+        assert!(buf.meta.inflight.is_none());
+
+        // Clearing the blocker lets begin() succeed and persist meta.json.
+        fs::remove_dir(&meta).expect("rmdir blocker");
+        let id = buf
+            .begin(peeked.start, peeked.lines.len(), peeked.ends[1])
+            .expect("begin ok")
+            .expect("batch id");
+        assert!(buf.meta.inflight.is_some());
+
+        // Block meta.json again so save_meta fails during ack(): inflight and cursor stay intact.
+        fs::remove_file(&meta).expect("rm meta");
+        fs::create_dir(&meta).expect("dir blocker");
+        assert!(buf.ack(&id).is_err());
+        assert_eq!(
+            buf.meta.inflight.as_ref().map(|i| i.id.as_str()),
+            Some(id.as_str())
+        );
+        assert_eq!(buf.pending_records(), 2);
+
+        fs::remove_dir(&meta).expect("rmdir blocker");
+        buf.ack(&id).expect("ack ok");
+        assert!(buf.meta.inflight.is_none());
+        assert_eq!(buf.pending_records(), 0);
     }
 }
