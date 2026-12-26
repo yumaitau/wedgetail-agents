@@ -305,6 +305,12 @@ impl EnrolmentInfo {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{}: not a regular file", path.display()));
+        }
         let mut text = String::new();
         file.take(MAX_ENROLMENT_BYTES + 1)
             .read_to_string(&mut text)
@@ -1037,6 +1043,7 @@ mod tests {
         fs::create_dir_all(EnrolmentInfo::path(&dir.0)).expect("mkdir blocker");
 
         // Retry fails to persist metadata and must NOT call /v1/agent/rotate.
+        assert!(EnrolmentInfo::load(&dir.0).is_err());
         let delay = rotator.check(due);
         assert!(delay <= Duration::from_millis(400), "{delay:?}");
         assert!(server.requests().is_empty());

@@ -50,6 +50,13 @@ impl CredentialProvider for DpapiCredential {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{display}: {e}")),
         };
+        let meta = file.metadata().map_err(|e| format!("{display}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{display} is not a regular file"));
+        }
+        if meta.len() > MAX_BLOB_BYTES {
+            return Err(format!("{display} is not a credential file"));
+        }
         let mut blob = Vec::new();
         file.take(MAX_BLOB_BYTES + 1)
             .read_to_end(&mut blob)
@@ -146,14 +153,6 @@ pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
     Ok(take_blob(output, true))
 }
 
-/// Overwrite a plaintext byte slice using volatile stores so the compiler cannot elide it.
-fn wipe_bytes(bytes: &mut [u8]) {
-    for b in bytes {
-        // SAFETY: valid, aligned, exclusive reference to an element of `bytes`.
-        unsafe { ptr::write_volatile(b, 0) };
-    }
-}
-
 /// Copy a DPAPI output buffer and free it, wiping it first when it held plaintext.
 fn take_blob(blob: CRYPT_INTEGER_BLOB, wipe: bool) -> Vec<u8> {
     if blob.pbData.is_null() {
@@ -164,7 +163,7 @@ fn take_blob(blob: CRYPT_INTEGER_BLOB, wipe: bool) -> Vec<u8> {
     let bytes = unsafe { std::slice::from_raw_parts_mut(blob.pbData, blob.cbData as usize) };
     let copy = bytes.to_vec();
     if wipe {
-        wipe_bytes(bytes);
+        Secret::zeroize_bytes(bytes);
     }
     // SAFETY: the buffer was allocated with LocalAlloc by DPAPI, is freed exactly once here,
     // and `bytes` is not used after this point.

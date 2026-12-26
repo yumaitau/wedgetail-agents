@@ -29,6 +29,8 @@ const FAILURE: u32 = 1603;
 const NO_WINDOW: u32 = 0x0800_0000;
 /// Largest `agent.toml` the installer will read and rewrite.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+/// Largest `CustomActionData` UTF-16 string read from Windows Installer.
+const MAX_ACTION_DATA_CHARS: usize = 64 * 1024;
 static CANDIDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// `[agent] endpoint` and `presets` from ENDPOINT and PRESETS.
@@ -251,7 +253,11 @@ fn run(exe: &Path, args: &[&str], path: &Path, stdin: Option<&str>) -> Result<Ou
         let written = pipe.write_all(line.as_bytes());
         wipe(line);
         drop(pipe);
-        if let Err(e) = written {
+        // Ignore BrokenPipe so a child that exited early (for example, already enrolled or
+        // invalid config) still reports its real stderr message through wait_with_output.
+        if let Err(e) = written
+            && e.kind() != io::ErrorKind::BrokenPipe
+        {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("cannot write to wedgetail-agent: {e}"));
@@ -296,7 +302,11 @@ fn custom_action_data(install: MSIHANDLE) -> Result<String, String> {
         };
         if rc == ERROR_MORE_DATA.0 {
             wipe_wide(&mut buf);
-            buf = vec![0u16; len as usize + 1];
+            let needed = (len as usize).saturating_add(1);
+            if needed > MAX_ACTION_DATA_CHARS {
+                return Err("CustomActionData is too large".into());
+            }
+            buf = vec![0u16; needed];
             continue;
         }
         if rc != ERROR_SUCCESS.0 {

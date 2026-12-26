@@ -27,6 +27,9 @@ impl CheckpointStore {
         std::fs::create_dir_all(dir)?;
         let map = match File::open(dir.join(FILE)) {
             Ok(file) => {
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::other(format!("{FILE} is not a regular file")));
+                }
                 let mut bytes = Vec::new();
                 file.take(MAX_CHECKPOINTS_BYTES + 1)
                     .read_to_end(&mut bytes)?;
@@ -129,6 +132,10 @@ mod tests {
             CheckpointStore::open(&dir).expect("reopen").get("ssh"),
             Some(cp)
         );
+        // Opening fails cleanly if checkpoints.json is not a regular file.
+        std::fs::remove_file(dir.join(FILE)).expect("rm file");
+        std::fs::create_dir(dir.join(FILE)).expect("mkdir");
+        assert!(CheckpointStore::open(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

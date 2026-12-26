@@ -102,6 +102,9 @@ impl DiskBuffer {
         fs::create_dir_all(dir)?;
         let meta = match File::open(dir.join(META)) {
             Ok(file) => {
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::other("buffer meta.json is not a regular file"));
+                }
                 let mut bytes = Vec::new();
                 file.take(MAX_META_BYTES + 1).read_to_end(&mut bytes)?;
                 if bytes.len() as u64 > MAX_META_BYTES {
@@ -994,6 +997,7 @@ pub(crate) mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(DiskBuffer::open(&dir.0, 16 << 20).is_err());
     }
 
     #[test]
