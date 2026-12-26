@@ -17,8 +17,8 @@ sudo wedgetail-agent check-config
 ```
 
 `check-config` prints every problem as `file:line: message`, one per line, and exits non-zero
-when anything is wrong. When the configuration is valid it lists the presets and every rule
-with the file and line it came from.
+when anything is wrong (pass `--json` for machine-readable output). When the configuration is
+valid it lists the presets and every rule with the file and line it came from.
 
 Contents:
 
@@ -118,7 +118,7 @@ max_open_files = 1000
 | `presets` | string or list | `"auto"` | `"auto"`, a list of preset ids, a list with `"auto"` plus opt-in presets (`["auto", "linux-containers"]`), or `[]` for none. Unknown ids are errors; ids for another OS are skipped with a warning. |
 | `disable_rules` | list of rule ids | `[]` | Rule ids from presets or rule files to switch off. An id also switches off the rules under it: `linux-core.auth` switches off `linux-core.auth.journald` too, and `linux-core` every rule of that preset. An id that matches no rule is a warning, not an error, so one file can be shared by hosts that load different presets. |
 | `max_open_files` | integer | `1000` | 1 to 100,000. Most files tailed at once across all `file` rules; files over the cap are skipped with a warning in the agent log. |
-| `state_dir` | path | per OS | Disk buffer, checkpoints, `status.json` and the credential. Linux `/var/lib/wedgetail-agent`, macOS `/Library/Application Support/Wedgetail/state`, Windows `%ProgramData%\Wedgetail\state`. |
+| `state_dir` | path | per OS | Disk buffer, checkpoints, `status.json` and the credential. Must be an absolute path with no `.` or `..` components. Linux `/var/lib/wedgetail-agent`, macOS `/Library/Application Support/Wedgetail/state`, Windows `%ProgramData%\Wedgetail\state`. |
 
 Older files may set `endpoint` and `state_dir` at the top level and `[buffer] max_mb`; they
 still load, but setting the same thing both ways is an error.
@@ -139,11 +139,11 @@ interval_s = 60
 
 | Field | Default | Valid values |
 | --- | --- | --- |
-| `limits.max_batch_bytes` | 1 MiB | 1,024 to 1,048,576 (gzip request body) |
+| `limits.max_batch_bytes` | 1 MiB | 1,024 to 1,048,576 (gzip request body), at most `max_batch_uncompressed_bytes` |
 | `limits.max_batch_uncompressed_bytes` | 8 MiB | 1,024 to 8,388,608 |
 | `limits.max_batch_records` | 5,000 | 1 to 5,000 |
 | `limits.max_requests_per_minute` | 120 | 1 to 120 |
-| `limits.max_event_bytes` | 256 KiB | 1,024 to `max_batch_bytes`; larger events are dropped and counted (`dropped.oversize`) |
+| `limits.max_event_bytes` | 256 KiB | 1,024 to the smaller of `max_batch_bytes` and `max_batch_uncompressed_bytes`; larger events are dropped and counted (`dropped.oversize`) |
 | `heartbeat.interval_s` | 60 | 10 to 3,600 |
 
 The defaults are the server limits; they can be lowered, not raised.
@@ -274,7 +274,7 @@ priority_max = 6
 | Field | Type | Default | Valid values and meaning |
 | --- | --- | --- | --- |
 | `units` | list | none | At most 64 systemd unit names (`[A-Za-z0-9:_.\@-]`, not starting with `-` or `.`). `.service` is added to a name with no suffix. Becomes `_SYSTEMD_UNIT=` matches. |
-| `matches` | list | none | `FIELD=value` journal matches, `FIELD` in `[A-Z0-9_]` (at most 64 characters), value at most 1,024. The same field is ORed, different fields are ANDed (so `units` and other matches are ANDed). |
+| `matches` | list | none | At most 64 `FIELD=value` journal matches, `FIELD` in `[A-Z0-9_]` (at most 64 characters), value at most 1,024. The same field is ORed, different fields are ANDed (so `units` and other matches are ANDed). |
 | `priority_max` | integer | none | 0 (emerg) to 7 (debug): keep this priority and everything more severe. 6 drops debug messages. |
 
 No `units` and no `matches` means the whole journal.
@@ -366,8 +366,10 @@ disk buffer:
 3. `rate_limit`. Dropped events are counted in the heartbeat as `dropped.rate_limited`.
 4. `redact`, on the raw line and on every string inside `fields`. A redacted secret never
    reaches the disk buffer, the network or a parser.
-5. The `parser`, on the redacted line. Its output is the event's `fields`. A line the parser
-   does not recognise is kept, with `attrs.parse_error` set to the parser name.
+5. The `parser`, on the redacted line. Its output is the event's `fields`, and `redact` runs
+   again on the parsed strings so escaped values (such as JSON unicode escapes) cannot bypass
+   redaction. A line the parser does not recognise is kept, with `attrs.parse_error` set to the
+   parser name.
 
 Events with a raw line (`file` rules) are matched on the line. Events without one (`journald`,
 `wineventlog`, `macos_unified`) are matched on their `fields` as compact JSON, for example
@@ -458,8 +460,10 @@ disable_rules = ["linux-core.kernel"]
 ```
 
 `"auto"` selects the presets that are on by default for the OS plus the ones whose source is
-detected on the host (for example `linux-auditd` when auditd is running). `check-config`
-lists the presets that were loaded and the heartbeat reports them.
+detected on the host (for example `linux-auditd` when auditd is running). Run
+`wedgetail-agent list-presets` (or `list-presets --json`) to see which presets are available
+and selected on this host. `check-config` lists the presets that were loaded and the heartbeat
+reports them.
 
 Some preset rules only apply to some hosts, for example `/var/log/auth.log` on Debian and
 Ubuntu, `/var/log/secure` on RHEL, or the journal where neither exists. Such a preset rule is

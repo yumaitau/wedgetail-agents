@@ -7,7 +7,7 @@ described in the agent guide of your Wedgetail documentation.
 It is a collect-and-ship agent only. It does:
 
 - tail log files (rotation and truncation aware), follow the systemd journal, subscribe to
-  Windows Event Log channels and stream the macOS unified log;
+  Windows Event Log channels, stream the macOS unified log and read OpenBSM audit trails;
 - filter, sample, rate-limit, redact and parse every event per rule **before** it is written
   to disk;
 - buffer events durably on disk (bounded, 256 MiB by default) so outages and restarts lose
@@ -24,10 +24,11 @@ It does not:
 - use OpenSSL: TLS is [rustls](https://github.com/rustls/rustls) (TLS 1.2 and 1.3) with the
   operating system's certificate verifier, and plain `http://` endpoints are refused.
 
-> Status: early. This release has the runtime, collectors, packaging, enrolment with per-host
-> credentials, the rule schema (version 1) and the Linux presets
-> ([docs/presets/linux.md](docs/presets/linux.md)). The Windows and macOS presets are coming in
-> the next releases.
+> Status: early. This release includes the runtime, collectors, packaging, enrolment with
+> per-host credentials, the rule schema (version 1) and built-in presets for Linux
+> ([docs/presets/linux.md](docs/presets/linux.md)), Windows
+> ([docs/presets/windows.md](docs/presets/windows.md)) and macOS
+> ([docs/presets/macos.md](docs/presets/macos.md)).
 
 ## Install
 
@@ -106,8 +107,10 @@ rate_limit = { events_per_second = 500, burst = 2000 }
 ```
 
 Unknown keys are errors, so `wedgetail-agent check-config` catches typos; it prints every
-problem as `file:line: message` and exits non-zero. Reload with `systemctl reload
-wedgetail-agent` (SIGHUP), `sudo launchctl kill HUP system/au.com.yumait.wedgetail-agent` or
+problem as `file:line: message` (or JSON with `--json`) and exits non-zero. Run
+`wedgetail-agent list-presets` to see the built-in presets available on a host. Reload with
+`systemctl reload wedgetail-agent` (SIGHUP),
+`sudo launchctl kill HUP system/au.com.yumait.wedgetail-agent` or
 `sc.exe control WedgetailAgent paramchange`; an invalid configuration is reported and the
 running one kept.
 
@@ -181,7 +184,8 @@ commands).
 
 ```text
 crates/agent-config      agent.toml + rules.d + presets loading and validation, parsers, multiline
-crates/agent-collectors  Collector trait; file tail, journald, Windows Event Log, macOS unified log
+crates/agent-collectors  Collector trait; file tail, journald, Windows Event Log, macOS unified log,
+                         OpenBSM audit trail
 crates/agent-core        rule pipeline (filter, sample, rate limit, redact, parse), disk buffer,
                          batching, shipper, heartbeat, enrolment client, credential rotation,
                          Linux credential file
