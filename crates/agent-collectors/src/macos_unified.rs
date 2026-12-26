@@ -239,6 +239,9 @@ mod collector {
     use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, time};
 
     const LOG: &str = "/usr/bin/log";
+    /// Short coalesce window during `log show` catch-up so brief archive gaps do not flush
+    /// tiny batches and amplify checkpoint scans or buffer syncs.
+    const CATCH_UP_COALESCE: Duration = Duration::from_millis(25);
 
     #[derive(Debug)]
     pub struct UnifiedLog {
@@ -305,12 +308,13 @@ mod collector {
             let mut events = Vec::new();
             while events.len() < max_events {
                 let (line, from_catch_up) = if let Some(show) = &mut self.catch_up {
-                    let line = if events.is_empty() {
-                        show.recv(deadline.saturating_duration_since(Instant::now()))
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let timeout = if events.is_empty() {
+                        remaining
                     } else {
-                        show.try_recv()
+                        remaining.min(CATCH_UP_COALESCE)
                     };
-                    match line {
+                    match show.recv(timeout) {
                         Ok(Some(line)) => (line, true),
                         Ok(None) => break,
                         // `log show` has finished: carry on with the stream.

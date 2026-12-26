@@ -8,11 +8,16 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::buffer::sync_dir;
 
 /// Largest credential file or store entry read.
 pub const MAX_STORED_BYTES: u64 = 1024;
+/// Maximum retries when a credential file is atomically replaced between `symlink_metadata` and
+/// `File::open` (e.g. during credential rotation).
+const MAX_OPEN_RETRIES: usize = 3;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A secret string (host credential or enrolment token) that never prints its value.
 #[derive(Clone, PartialEq, Eq)]
@@ -125,51 +130,59 @@ impl FileCredential {
 impl CredentialProvider for FileCredential {
     fn credential(&self) -> Result<Option<Secret>, String> {
         let display = self.path.display();
-        #[cfg_attr(not(unix), allow(unused_variables))]
-        let lmeta = match fs::symlink_metadata(&self.path) {
-            Ok(meta) if !meta.file_type().is_file() => {
+        for _ in 0..MAX_OPEN_RETRIES {
+            #[cfg_attr(not(unix), allow(unused_variables))]
+            let lmeta = match fs::symlink_metadata(&self.path) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(format!("{display} is not a regular file"));
+                }
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("{display}: {e}")),
+            };
+            let file = match File::open(&self.path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{display}: {e}")),
+            };
+            let meta = file.metadata().map_err(|e| format!("{display}: {e}"))?;
+            if !meta.is_file() {
                 return Err(format!("{display} is not a regular file"));
             }
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("{display}: {e}")),
-        };
-        let file = File::open(&self.path).map_err(|e| format!("{display}: {e}"))?;
-        let meta = file.metadata().map_err(|e| format!("{display}: {e}"))?;
-        if !meta.is_file() {
-            return Err(format!("{display} is not a regular file"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if (lmeta.dev(), lmeta.ino()) != (meta.dev(), meta.ino()) {
-                return Err(format!("{display} changed while opening"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if (lmeta.dev(), lmeta.ino()) != (meta.dev(), meta.ino()) {
+                    // Atomic replacement (e.g. rotation) changed the file between lstat and open.
+                    continue;
+                }
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(format!(
+                        "{display} must not be readable by group or others (chmod 600)"
+                    ));
+                }
+                let dir_uid = fs::metadata(self.dir())
+                    .map_err(|e| format!("{}: {e}", self.dir().display()))?
+                    .uid();
+                if !owner_allowed(meta.uid(), dir_uid) {
+                    return Err(format!(
+                        "{display} must be owned by root or by the owner of {}",
+                        self.dir().display()
+                    ));
+                }
             }
-            if meta.permissions().mode() & 0o077 != 0 {
-                return Err(format!(
-                    "{display} must not be readable by group or others (chmod 600)"
-                ));
+            if meta.len() > MAX_STORED_BYTES {
+                return Err(format!("{display} is not a credential file"));
             }
-            let dir_uid = fs::metadata(self.dir())
-                .map_err(|e| format!("{}: {e}", self.dir().display()))?
-                .uid();
-            if !owner_allowed(meta.uid(), dir_uid) {
-                return Err(format!(
-                    "{display} must be owned by root or by the owner of {}",
-                    self.dir().display()
-                ));
-            }
+            let mut text = String::new();
+            file.take(MAX_STORED_BYTES)
+                .read_to_string(&mut text)
+                .map_err(|e| format!("{display}: {e}"))?;
+            return parse_host_credential(&text)
+                .map(Some)
+                .map_err(|e| format!("{display} {e}"));
         }
-        if meta.len() > MAX_STORED_BYTES {
-            return Err(format!("{display} is not a credential file"));
-        }
-        let mut text = String::new();
-        file.take(MAX_STORED_BYTES)
-            .read_to_string(&mut text)
-            .map_err(|e| format!("{display}: {e}"))?;
-        parse_host_credential(&text)
-            .map(Some)
-            .map_err(|e| format!("{display} {e}"))
+        Err(format!("{display} changed while opening"))
     }
 }
 
@@ -203,22 +216,25 @@ pub fn owner_allowed(file_uid: u32, dir_uid: u32) -> bool {
 /// written by root during `enrol` is readable by the service account), then renamed over the
 /// old file. On Windows the file inherits the state directory's ACL.
 pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let tmp = dir.join(format!("{name}.tmp"));
-    match fs::remove_file(&tmp) {
+    // Clean up any legacy `{name}.tmp` left by an older crash.
+    let legacy_tmp = dir.join(format!("{name}.tmp"));
+    match fs::remove_file(&legacy_tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // Create the temporary file first; only clean it up if this call created it.
+    let mut file = options.open(&tmp)?;
     let write_and_replace = || -> io::Result<()> {
-        {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut f = options.open(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -383,9 +399,14 @@ mod tests {
         fs::create_dir_all(dir.0.join("credential")).expect("mkdir blocking target");
         let err = write_private(&dir.0, "credential", GOOD.as_bytes()).expect_err("rename fails");
         assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        let leftovers: Vec<_> = fs::read_dir(&dir.0)
+            .expect("readdir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
         assert!(
-            !dir.0.join("credential.tmp").exists(),
-            "failed write_private must not leave a secret temp file on disk"
+            leftovers.is_empty(),
+            "failed write_private must not leave any secret temp file on disk: {leftovers:?}"
         );
     }
 }

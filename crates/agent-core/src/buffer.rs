@@ -429,6 +429,15 @@ impl DiskBuffer {
                 break;
             }
         }
+        // If corruption skipped trailing bytes or records inside an in-flight batch, keep the
+        // batch's original end position on the final surviving record so `begin` reuses the
+        // existing batch id instead of minting a new id for already-sent records.
+        if let Some(end) = inflight_end
+            && skipped_to.is_some()
+            && let Some(last_end) = ends.last_mut()
+        {
+            *last_end = end;
+        }
         Ok(Peeked {
             start,
             lines,
@@ -867,30 +876,44 @@ pub(crate) mod tests {
         let mut buf = DiskBuffer::open(&dir.0, 16 << 20).expect("open");
         buf.append(&lines(0..5)).expect("append");
         // Put the first 2 records in flight.
-        let (_id, sent) = take_batch(&mut buf, 2);
+        let (id, sent) = take_batch(&mut buf, 2);
         assert_eq!(sent, lines(0..2));
 
-        // Corrupt the first record's payload on disk (still in flight).
+        // Corrupt the trailing record (record 1) of the in-flight batch on disk.
         let seg = segment_path(&dir.0, 0);
         let mut data = fs::read(&seg).expect("read");
-        data[HEADER as usize] ^= 0xff;
-        fs::write(&seg, &data).expect("corrupt");
-
-        // Re-peeking the in-flight batch must return only record 1 (not record 2!).
-        let peeked = buf.peek(100, u64::MAX).expect("peek");
-        assert_eq!(peeked.lines, lines(1..2));
-
-        // If every record in the in-flight batch is corrupt, skip_corrupt clears inflight
-        // and lets record 2..5 proceed.
         let second_start = buf.segments[0].starts[1] as usize;
         data[second_start + HEADER as usize] ^= 0xff;
         fs::write(&seg, &data).expect("corrupt second");
+
+        // Re-peeking must return only record 0 (not record 2!), and replaying it must reuse the
+        // original in-flight batch id and range so record 0 is not deduplicated as a new batch.
         let peeked = buf.peek(100, u64::MAX).expect("peek");
+        assert_eq!(peeked.lines, lines(0..1));
+        assert_eq!(peeked.inflight_id.as_deref(), Some(id.as_str()));
+        let retry_id = buf
+            .begin(peeked.start, peeked.lines.len(), peeked.ends[0])
+            .expect("begin retry")
+            .expect("retry id");
+        assert_eq!(retry_id, id);
+        buf.ack(&retry_id).expect("ack retry");
+
+        // Next batch starts at record 2; put records 2..4 in flight and corrupt both so
+        // `skip_corrupt` clears inflight and leaves record 4 intact.
+        let (_id2, sent2) = take_batch(&mut buf, 2);
+        assert_eq!(sent2, lines(2..4));
+        let third_start = buf.segments[0].starts[2] as usize;
+        let fourth_start = buf.segments[0].starts[3] as usize;
+        data[third_start + HEADER as usize] ^= 0xff;
+        data[fourth_start + HEADER as usize] ^= 0xff;
+        fs::write(&seg, &data).expect("corrupt 2 and 3");
+
+        let peeked = buf.peek(100, u64::MAX).expect("peek corrupt pair");
         assert!(peeked.lines.is_empty());
         let to = peeked.skipped_to.expect("skipped_to");
         buf.skip_corrupt(peeked.start, to).expect("skip");
         let next = buf.peek(100, u64::MAX).expect("peek next");
         assert!(next.inflight_id.is_none());
-        assert_eq!(next.lines, lines(2..5));
+        assert_eq!(next.lines, lines(4..5));
     }
 }

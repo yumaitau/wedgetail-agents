@@ -203,6 +203,7 @@ pub struct FileTail {
     next_scan: Instant,
     flush_after: Duration,
     warned: HashSet<PathBuf>,
+    warned_overflow: bool,
     chunk: Vec<u8>,
 }
 
@@ -333,6 +334,7 @@ impl FileTail {
             next_scan: Instant::now(),
             flush_after: multiline::FLUSH_AFTER,
             warned: HashSet::new(),
+            warned_overflow: false,
             chunk: vec![0; READ_CHUNK],
         })
     }
@@ -379,10 +381,23 @@ impl FileTail {
             return;
         }
         if self.warned.len() >= MAX_WARNED {
-            self.warned.clear();
+            if !self.warned_overflow {
+                self.warned_overflow = true;
+                log::warn!(
+                    "{}: more than {MAX_WARNED} paths produced warnings; further path warnings are suppressed until existing paths recover",
+                    self.template.rule_id
+                );
+            }
+            return;
         }
         self.warned.insert(path.to_path_buf());
         log::warn!("{}: {message}", self.template.rule_id);
+    }
+
+    fn clear_warned(&mut self, path: &Path) {
+        if self.warned.remove(path) && self.warned.len() < MAX_WARNED {
+            self.warned_overflow = false;
+        }
     }
 
     /// Expand paths and globs; start reading files not seen before.
@@ -431,11 +446,11 @@ impl FileTail {
             };
             if let Some(h) = self.harvesters.iter_mut().find(|h| h.id == id) {
                 h.seen = true;
-                self.warned.remove(&path);
                 if h.path != path && !matches!(path_id(&h.path), Ok(Some((now, _))) if now == id) {
                     // Renamed (rotated into another matched name): report it under that name.
-                    h.path = path;
+                    h.path = path.clone();
                 }
+                self.clear_warned(&path);
                 continue;
             }
             let Some(slot) = self.env.open_files.acquire() else {
@@ -475,12 +490,12 @@ impl FileTail {
             // and `File::open`.
             if let Some(h) = self.harvesters.iter_mut().find(|h| h.id == actual_id) {
                 h.seen = true;
-                self.warned.remove(&path);
                 if h.path != path
                     && !matches!(path_id(&h.path), Ok(Some((now, _))) if now == actual_id)
                 {
-                    h.path = path;
+                    h.path = path.clone();
                 }
+                self.clear_warned(&path);
                 continue;
             }
             let offset = self.initial_offset(&path, actual_id, actual_len);
@@ -501,7 +516,7 @@ impl FileTail {
                 FileFormat::Utmp => h.record_size = Some(self.utmp_layout.utmp_size()),
                 FileFormat::Lines | FileFormat::Lastlog => {}
             }
-            self.warned.remove(&path);
+            self.clear_warned(&path);
             self.harvesters.push(h);
         }
         self.first_scan = false;
@@ -813,6 +828,8 @@ impl Collector for FileTail {
         self.harvesters.clear();
         self.next_harvester = 0;
         self.retired.clear();
+        self.warned.clear();
+        self.warned_overflow = false;
         self.first_scan = true;
         self.scan();
         self.next_scan = Instant::now() + self.scan_interval;

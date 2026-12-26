@@ -1269,7 +1269,7 @@ fn validate_state_dir(path: &Path) -> Result<(), String> {
     let Some(text) = path.to_str() else {
         return Err(format!("state_dir {} is not valid UTF-8", path.display()));
     };
-    if text.is_empty() || !path.has_root() {
+    if text.is_empty() || !path.is_absolute() {
         return Err(format!(
             "state_dir {} must be an absolute path",
             path.display()

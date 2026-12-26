@@ -79,14 +79,22 @@ fn agent_section_and_legacy_flat_settings() {
     assert_eq!(config.limits.max_batch_records, 100);
     assert_eq!(config.heartbeat.interval_s, 30);
 
-    let legacy = load_text("endpoint = \"https://ingest.example.com\"\nstate_dir = \"/tmp/wt\"\n[agent]\npresets = []\n[buffer]\nmax_mb = 32\n").expect("legacy");
+    let wt = abs("/tmp/wt");
+    let wt2 = abs("/tmp/wt2");
+    let legacy = load_text(&format!(
+        "endpoint = \"https://ingest.example.com\"\nstate_dir = '{wt}'\n[agent]\npresets = []\n[buffer]\nmax_mb = 32\n"
+    ))
+    .expect("legacy");
     assert_eq!(legacy.endpoint, "https://ingest.example.com");
     assert_eq!(legacy.buffer.max_mb, 32);
-    assert_eq!(legacy.state_dir, PathBuf::from("/tmp/wt"));
+    assert_eq!(legacy.state_dir, PathBuf::from(&wt));
 
-    let full = load_text("[agent]\nendpoint = \"https://ingest.example.com\"\nstate_dir = \"/tmp/wt2\"\nbuffer_max_mb = 512\npresets = []\nmax_open_files = 50\n").expect("agent");
+    let full = load_text(&format!(
+        "[agent]\nendpoint = \"https://ingest.example.com\"\nstate_dir = '{wt2}'\nbuffer_max_mb = 512\npresets = []\nmax_open_files = 50\n"
+    ))
+    .expect("agent");
     assert_eq!(full.buffer.max_mb, 512);
-    assert_eq!(full.state_dir, PathBuf::from("/tmp/wt2"));
+    assert_eq!(full.state_dir, PathBuf::from(&wt2));
     assert_eq!(full.max_open_files, 50);
 
     for (text, want) in [
@@ -867,11 +875,13 @@ fn disable_rules_also_disables_rules_under_the_id() {
 
 #[test]
 fn validates_state_dir_limits_and_reports_all_problems_together() {
+    let dot_path = format!("'{}'", abs("/var/lib/../state"));
+    let ctrl_path = format!("\"{}\\u0007\"", abs("/var/lib/wt").replace('\\', "\\\\"));
     for (toml_value, want) in [
         (r#""""#, "absolute path"),
         (r#""relative/state""#, "absolute path"),
-        (r#""/var/lib/../state""#, ". or .."),
-        (r#""/var/lib/wt\u0007""#, "control characters"),
+        (dot_path.as_str(), ". or .."),
+        (ctrl_path.as_str(), "control characters"),
     ] {
         let err = load_text(&format!(
             "[agent]\nendpoint = \"https://ingest.example.com\"\nstate_dir = {toml_value}\npresets = []\n"
@@ -882,6 +892,22 @@ fn validates_state_dir_limits_and_reports_all_problems_together() {
             err.contains("agent.toml:3: state_dir") && err.contains(want),
             "{toml_value}: {err}"
         );
+    }
+
+    #[cfg(windows)]
+    {
+        let err = load_text(
+            "[agent]\nendpoint = \"https://ingest.example.com\"\nstate_dir = '\\Wedgetail\\state'\npresets = []\n",
+        )
+        .expect_err("root-relative path without drive")
+        .to_string();
+        assert!(err.contains("absolute path"), "{err}");
+
+        let ok = load_text(
+            "[agent]\nendpoint = \"https://ingest.example.com\"\nstate_dir = 'C:\\Wedgetail\\state'\npresets = []\n",
+        )
+        .expect("absolute Windows path");
+        assert_eq!(ok.state_dir, PathBuf::from(r"C:\Wedgetail\state"));
     }
 
     // Setting endpoint twice still validates the rest of the file in the same pass.

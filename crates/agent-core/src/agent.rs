@@ -227,6 +227,9 @@ impl Agent {
         let mut next_heartbeat = Instant::now();
         let mut next_status = Instant::now();
         let mut collectors_done = false;
+        // Once a buffer append fails for a collector, stop advancing its persisted checkpoint so
+        // later (including checkpoint-only) batches cannot skip the unbuffered events on restart.
+        let mut append_failed = vec![false; rule_ids.len()];
         loop {
             let now = Instant::now();
             if now >= next_heartbeat {
@@ -266,7 +269,8 @@ impl Agent {
                         .append(&lines);
                     match appended {
                         Ok(()) => {
-                            if let Some(cp) = batch.checkpoint
+                            if !append_failed[collector]
+                                && let Some(cp) = batch.checkpoint
                                 && let Err(e) = checkpoints.save(&rule_ids[collector], cp)
                             {
                                 log::error!(
@@ -276,7 +280,10 @@ impl Agent {
                             }
                         }
                         // Without the checkpoint these events are read again after a restart.
-                        Err(e) => log::error!("cannot write to the disk buffer: {e}"),
+                        Err(e) => {
+                            append_failed[collector] = true;
+                            log::error!("cannot write to the disk buffer: {e}");
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}

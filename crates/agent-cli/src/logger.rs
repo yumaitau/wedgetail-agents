@@ -99,10 +99,12 @@ impl Logger {
                     *written = opened.metadata().map(|m| m.len()).unwrap_or(0);
                     *file = Some(opened);
                 }
-                if let Some(f) = file
-                    && f.write_all(line.as_bytes()).is_ok()
-                {
-                    *written = written.saturating_add(line.len() as u64);
+                if let Some(f) = file {
+                    if f.write_all(line.as_bytes()).is_ok() {
+                        *written = written.saturating_add(line.len() as u64);
+                    } else if let Ok(meta) = f.metadata() {
+                        *written = meta.len();
+                    }
                 }
             }
         }
