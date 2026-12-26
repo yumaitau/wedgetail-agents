@@ -23,6 +23,8 @@
 //!
 //! The tests in this module load every registered preset, so a broken preset fails CI.
 
+use std::collections::HashSet;
+
 use crate::linux;
 
 /// The value in `presets` that selects presets by detection.
@@ -305,7 +307,11 @@ pub struct Selection<'a> {
 pub fn select<'a>(selection: &[String], registry: &'a [Preset], os: &str) -> Selection<'a> {
     let mut out = Selection::default();
     let auto = selection.iter().any(|s| s == AUTO);
+    let mut seen = HashSet::new();
     for name in selection.iter().filter(|s| *s != AUTO) {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
         match registry.iter().find(|p| p.id == name) {
             None => {
                 let available: Vec<&str> = registry
@@ -434,6 +440,16 @@ pub(crate) mod tests {
         assert!(got.is_empty());
         assert!(s.errors.is_empty());
         assert_eq!(s.warnings.len(), 1);
+        // Repeated preset names produce a single error or warning and load once.
+        let (got, s) = ids(&["linux-cor", "linux-cor"], "linux");
+        assert!(got.is_empty());
+        assert_eq!(s.errors.len(), 1);
+        let (got, s) = ids(&["windows-security", "windows-security"], "linux");
+        assert!(got.is_empty());
+        assert_eq!(s.warnings.len(), 1);
+        let (got, s) = ids(&["linux-extra", "linux-extra"], "linux");
+        assert_eq!(got, ["linux-extra"]);
+        assert!(s.errors.is_empty() && s.warnings.is_empty());
     }
 
     fn builtin_rule_ids() -> Vec<String> {

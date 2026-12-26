@@ -130,19 +130,47 @@ pub fn from_rule(rule: &Rule, env: &CollectorEnv) -> Result<Box<dyn Collector>, 
         }
         #[allow(unreachable_patterns)]
         kind => Err(CollectorError(format!(
-            "rule {:?}: type {kind:?} is not supported on {}",
+            "rule {:?}: type {:?} is not supported on {}",
             rule.id,
+            kind.name(),
             std::env::consts::OS
         ))),
     }
 }
 
-/// Read at most `max` bytes of a text file.
+/// Read at most `max` bytes of a regular text file.
 pub(crate) fn read_bounded(path: &std::path::Path, max: u64) -> std::io::Result<String> {
     use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     let mut text = String::new();
-    std::fs::File::open(path)?
-        .take(max)
-        .read_to_string(&mut text)?;
+    file.take(max).read_to_string(&mut text)?;
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_rule_error_uses_config_type_name() {
+        let unsupported = if cfg!(windows) {
+            "id = \"r\"\ntype = \"journald\"\n"
+        } else {
+            "id = \"r\"\ntype = \"wineventlog\"\nchannel = \"Security\"\n"
+        };
+        let rule: Rule = toml::from_str(unsupported).expect("rule");
+        let err = from_rule(&rule, &CollectorEnv::default())
+            .err()
+            .expect("unsupported")
+            .to_string();
+        let expected = if cfg!(windows) {
+            "type \"journald\""
+        } else {
+            "type \"wineventlog\""
+        };
+        assert!(err.contains(expected), "{err}");
+    }
 }

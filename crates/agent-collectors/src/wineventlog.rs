@@ -76,6 +76,7 @@ struct Node {
     attrs: Vec<(String, String)>,
     children: Vec<Node>,
     text: String,
+    text_truncated: bool,
 }
 
 /// Parse a rendered event (`EvtRenderEventXml`) into WEF JSON. Errors are short descriptions
@@ -132,9 +133,14 @@ fn system(node: &Node) -> Map<String, Value> {
     for child in &node.children {
         let value = if child.attrs.is_empty() || !child.text.trim().is_empty() {
             let text = child.text.trim();
-            match text.parse::<u64>() {
-                Ok(n) if NUMERIC.contains(&child.name.as_str()) => Value::from(n),
-                _ => Value::String(text.to_owned()),
+            if NUMERIC.contains(&child.name.as_str())
+                && !text.is_empty()
+                && text.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = text.parse::<u64>()
+            {
+                Value::from(n)
+            } else {
+                Value::String(text.to_owned())
             }
         } else {
             attrs_object(child)
@@ -275,11 +281,18 @@ fn start_node(e: &BytesStart<'_>) -> Result<Node, String> {
 
 fn push_text(stack: &mut [Node], text: &str) {
     if let Some(node) = stack.last_mut()
-        && node.text.len() < MAX_LINE_BYTES
+        && !node.text_truncated
     {
-        node.text.push_str(text);
-        if node.text.len() > MAX_LINE_BYTES {
-            node.text = cut(&node.text);
+        let room = MAX_LINE_BYTES.saturating_sub(node.text.len());
+        if text.len() <= room {
+            node.text.push_str(text);
+        } else {
+            let mut end = room;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            node.text.push_str(&text[..end]);
+            node.text_truncated = true;
         }
     }
 }
@@ -383,6 +396,17 @@ mod tests {
         );
         let wef = event_xml_to_wef(&xml).expect("parses");
         assert!(wef["EventData"]["Big"].as_str().expect("str").len() <= MAX_LINE_BYTES);
+
+        // Once a multi-byte character overflows the limit, later chunks are not spliced after it.
+        let xml = format!(
+            r#"<Event><System><EventID>+4624</EventID></System><EventData><Data Name="Split">{}ü&amp;tail</Data></EventData></Event>"#,
+            "a".repeat(MAX_LINE_BYTES - 1)
+        );
+        let wef = event_xml_to_wef(&xml).expect("parses");
+        assert_eq!(wef["System"]["EventID"], "+4624");
+        let split = wef["EventData"]["Split"].as_str().expect("str");
+        assert_eq!(split.len(), MAX_LINE_BYTES - 1);
+        assert!(!split.contains('&') && !split.contains("tail"));
     }
 
     #[test]

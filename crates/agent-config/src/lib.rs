@@ -12,7 +12,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -915,7 +915,11 @@ impl AgentConfig {
         // disable_rules switches rules off, with every rule under the id (`linux-core.auth`
         // also switches off `linux-core.auth.journald`). Ids that match nothing are only a
         // warning: a file shared between hosts may name preset rules this host does not load.
+        let mut seen_disabled = HashSet::new();
         for id in &config.disable_rules {
+            if !seen_disabled.insert(id.as_str()) {
+                continue;
+            }
             let mut found = false;
             let prefix = format!("{id}.");
             for rule in config
@@ -1330,41 +1334,56 @@ pub fn validate_endpoint(endpoint: &str) -> Result<(), String> {
 }
 
 fn valid_authority(authority: &str) -> bool {
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+    let port = if let Some(after_open) = authority.strip_prefix('[') {
         let Some((addr, tail)) = after_open.split_once(']') else {
             return false;
         };
         if addr.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
-        let port = if tail.is_empty() {
+        if tail.is_empty() {
             None
         } else if let Some(p) = tail.strip_prefix(':') {
             Some(p)
         } else {
             return false;
+        }
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) if !p.contains(':') => (h, Some(p)),
+            Some(_) => return false,
+            None => (authority, None),
         };
-        (addr, port)
-    } else if let Some((h, p)) = authority.split_once(':') {
-        if p.contains(':') {
+        if !is_valid_host(host) {
             return false;
         }
-        (h, Some(p))
-    } else {
-        (authority, None)
+        port
     };
-    if host.is_empty() || host.contains(['[', ']']) {
-        return false;
-    }
     if let Some(p) = port {
         let Ok(num) = p.parse::<u16>() else {
             return false;
         };
-        if num == 0 || !p.bytes().all(|b| b.is_ascii_digit()) {
+        if num == 0 || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
             return false;
         }
     }
     true
+}
+
+fn is_valid_host(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        (1..=63).contains(&bytes.len())
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
 }
 
 /// `[a-z0-9][a-z0-9._-]{0,63}`.

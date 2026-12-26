@@ -150,9 +150,19 @@ fn rejects_plain_http_and_odd_endpoints() {
         "https://:8443",
         "https://ingest.example.com:",
         "https://ingest.example.com:0",
+        "https://ingest.example.com:0443",
         "https://ingest.example.com:+443",
         "https://ingest.example.com:70000",
         "https://ingest.example.com:abc",
+        "https://.",
+        "https://..",
+        "https://.example.com",
+        "https://a..b",
+        "https://ingest.example.com..",
+        "https://-bad.example.com",
+        "https://bad-.example.com",
+        "https://bad$host.example.com",
+        "https://bad%20host.example.com",
         "https://[::1",
         "https://[]",
         "https://[not-ipv6]:8443",
@@ -167,6 +177,7 @@ fn rejects_plain_http_and_odd_endpoints() {
         assert!(validate_endpoint(endpoint).is_err(), "{endpoint}");
     }
     assert!(validate_endpoint("https://ingest-01.example.net").is_ok());
+    assert!(validate_endpoint("https://ingest.example.com./").is_ok());
     assert!(validate_endpoint("https://ingest.example.com:8443/base").is_ok());
     assert!(validate_endpoint("https://[2001:db8::1]").is_ok());
     assert!(validate_endpoint("https://[2001:db8::1]:8443/ingest").is_ok());
@@ -697,7 +708,7 @@ fn presets_load_first_and_rules_can_be_disabled() {
 
     let config = AgentConfig::from_sources(
         Path::new("agent.toml"),
-        "[agent]\nendpoint = \"https://ingest.example.com\"\npresets = \"auto\"\n",
+        "[agent]\nendpoint = \"https://ingest.example.com\"\npresets = \"auto\"\ndisable_rules = [\"no.such\", \"no.such\"]\n",
         &[],
         TEST_REGISTRY,
         "windows",
@@ -705,6 +716,7 @@ fn presets_load_first_and_rules_can_be_disabled() {
     )
     .expect("windows");
     assert_eq!(config.presets, ["windows-security"]);
+    assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
 }
 
 static BAD_PRESETS: &[Preset] = &[Preset {
