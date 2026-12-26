@@ -11,6 +11,9 @@ use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use agent_core::credential::{CredentialProvider, CredentialStore, Secret, parse_host_credential};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
@@ -63,21 +66,27 @@ impl CredentialStore for DpapiCredential {
     fn store(&self, credential: &Secret) -> Result<(), String> {
         let display = self.path.display();
         let blob = protect(credential.expose().as_bytes())?;
-        let tmp = self.path.with_extension("tmp");
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", tmp.display())),
-        }
-        // Create the file empty, restrict its ACL, then write through the handle opened before
-        // the change: the blob never sits in a file with the directory's inherited ACL.
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = self.path.as_os_str().to_os_string();
+        tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp_os);
+        // Create the file empty first; only remove `tmp` if this call created it.
         let mut file = File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        restrict_acl(&tmp)?;
-        file.write_all(&blob)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        drop(file);
-        fs::rename(&tmp, &self.path).map_err(|e| format!("cannot replace {display}: {e}"))
+        let write_and_replace = || -> Result<(), String> {
+            // Restrict its ACL before writing through the open handle: the blob never sits in a
+            // file with the directory's inherited ACL.
+            restrict_acl(&tmp)?;
+            file.write_all(&blob)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            drop(file);
+            fs::rename(&tmp, &self.path).map_err(|e| format!("cannot replace {display}: {e}"))
+        };
+        if let Err(e) = write_and_replace() {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn location(&self) -> String {

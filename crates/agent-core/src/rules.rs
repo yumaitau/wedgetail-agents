@@ -153,7 +153,14 @@ impl Processor for RuleProcessor {
             && let Some(body) = &event.body
         {
             match parser.parse(body) {
-                Some(fields) => event.fields.extend(fields),
+                Some(mut fields) => {
+                    if rule.compiled.has_redactions() {
+                        for value in fields.values_mut() {
+                            redact_value(&rule.compiled, value);
+                        }
+                    }
+                    event.fields.extend(fields);
+                }
                 None => {
                     event
                         .attrs
@@ -293,5 +300,25 @@ redact = [{ pattern = 'token=\w+' }]",
         let mut other = event(Some("x"), json!({}));
         other.rule_id = "agent".into();
         keep(&mut p, other);
+    }
+
+    #[test]
+    fn redacts_unescaped_secrets_in_parsed_fields() {
+        // JSON unicode escapes (\u003d -> =) bypass raw-body matching before parsing;
+        // parsed fields must still be redacted before the event enters the disk buffer.
+        let mut p = RuleProcessor::new(&[file_rule(
+            r#"parser = "json"
+redact = [{ pattern = 'token=[A-Za-z0-9]+' }]"#,
+        )])
+        .expect("processor");
+        let e = keep(
+            &mut p,
+            event(
+                Some(r#"{"msg":"auth token\u003dsupersecret99","nested":["token\u003dxyz"]}"#),
+                json!({}),
+            ),
+        );
+        assert_eq!(e.fields["msg"], "auth [REDACTED]");
+        assert_eq!(e.fields["nested"], json!(["[REDACTED]"]));
     }
 }

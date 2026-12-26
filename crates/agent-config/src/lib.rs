@@ -90,6 +90,7 @@ pub struct AgentConfig {
 struct SettingLines {
     file: Option<PathBuf>,
     endpoint: Option<usize>,
+    state_dir: Option<usize>,
     buffer: Option<usize>,
     limits: Option<usize>,
     heartbeat: Option<usize>,
@@ -671,7 +672,8 @@ struct ConfigFile {
     endpoint: Option<Spanned<String>>,
     /// Deprecated: use `[agent] state_dir`.
     #[serde(default)]
-    state_dir: Option<PathBuf>,
+    #[schemars(with = "Option<PathBuf>")]
+    state_dir: Option<Spanned<PathBuf>>,
     /// Deprecated: use `[agent] buffer_max_mb`.
     #[serde(default)]
     #[schemars(with = "Option<BufferConfig>")]
@@ -700,7 +702,8 @@ struct AgentSection {
     endpoint: Option<Spanned<String>>,
     /// Disk buffer, checkpoints, status and credential. Defaults per OS.
     #[serde(default)]
-    state_dir: Option<PathBuf>,
+    #[schemars(with = "Option<PathBuf>")]
+    state_dir: Option<Spanned<PathBuf>>,
     /// Disk buffer cap in MiB, 16 to 65536 (default 256).
     #[serde(default)]
     #[schemars(with = "Option<u64>")]
@@ -808,20 +811,15 @@ fn reject_settings(file: &ConfigFile, path: &Path, text: &str, problems: &mut Pr
     let spans = [
         file.agent.as_ref().map(Spanned::span),
         file.endpoint.as_ref().map(Spanned::span),
+        file.state_dir.as_ref().map(Spanned::span),
         file.buffer.as_ref().map(Spanned::span),
         file.limits.as_ref().map(Spanned::span),
         file.heartbeat.as_ref().map(Spanned::span),
     ];
-    let has_settings = file.state_dir.is_some() || spans.iter().any(Option::is_some);
-    if has_settings {
-        let line = spans
-            .into_iter()
-            .flatten()
-            .next()
-            .map(|s| span_line(text, s));
+    if let Some(span) = spans.into_iter().flatten().next() {
         problems.at(
             Some(path),
-            line,
+            Some(span_line(text, span)),
             "agent settings belong in agent.toml; rule files may only hold schema_version and [[rule]]",
         );
     }
@@ -930,6 +928,27 @@ impl AgentConfig {
             }
         }
 
+        for rule in config.rules.iter().filter(|r| r.enabled) {
+            if rule.kind == RuleKind::Wineventlog
+                && rule.xpath.is_some()
+                && !rule.event_ids.is_empty()
+            {
+                config.warnings.push(format!(
+                    "rule {:?}: event_ids is ignored when xpath is set",
+                    rule.id
+                ));
+            }
+            if rule.kind == RuleKind::File
+                && let Some(max_line) = rule.max_line_bytes
+                && u64::from(max_line) > config.limits.max_event_bytes
+            {
+                config.warnings.push(format!(
+                    "rule {:?}: max_line_bytes ({max_line}) exceeds limits.max_event_bytes ({}); longer lines will be dropped as oversize",
+                    rule.id, config.limits.max_event_bytes
+                ));
+            }
+        }
+
         if let Err(e) = config.validate() {
             problems.0.extend(e.problems);
         }
@@ -966,7 +985,8 @@ impl AgentConfig {
                         span_line(text, a.span())
                     ),
                 );
-                return None;
+                lines.endpoint = line(a.span());
+                a.into_inner()
             }
             (Some(e), None) | (None, Some(e)) => {
                 lines.endpoint = line(e.span());
@@ -975,25 +995,38 @@ impl AgentConfig {
             (None, None) => String::new(),
         };
         let state_dir = match (agent.state_dir, file.state_dir) {
-            (Some(_), Some(_)) => {
-                problems.at(
-                    Some(path),
-                    None,
-                    "state_dir is set twice; keep only [agent] state_dir",
-                );
-                return None;
-            }
-            (Some(d), None) | (None, Some(d)) => d,
-            (None, None) => paths::default_state_dir(),
-        };
-        let buffer = match (agent.buffer_max_mb, file.buffer) {
-            (Some(_), Some(b)) => {
+            (Some(a), Some(b)) => {
                 problems.at(
                     Some(path),
                     line(b.span()),
-                    "the buffer size is set twice; keep only [agent] buffer_max_mb",
+                    format!(
+                        "state_dir is set twice (also at line {}); keep only [agent] state_dir",
+                        span_line(text, a.span())
+                    ),
                 );
-                return None;
+                lines.state_dir = line(a.span());
+                a.into_inner()
+            }
+            (Some(d), None) | (None, Some(d)) => {
+                lines.state_dir = line(d.span());
+                d.into_inner()
+            }
+            (None, None) => paths::default_state_dir(),
+        };
+        let buffer = match (agent.buffer_max_mb, file.buffer) {
+            (Some(a), Some(b)) => {
+                problems.at(
+                    Some(path),
+                    line(b.span()),
+                    format!(
+                        "the buffer size is set twice (also at line {}); keep only [agent] buffer_max_mb",
+                        span_line(text, a.span())
+                    ),
+                );
+                lines.buffer = line(a.span());
+                BufferConfig {
+                    max_mb: a.into_inner(),
+                }
             }
             (Some(mb), None) => {
                 lines.buffer = line(mb.span());
@@ -1080,6 +1113,9 @@ impl AgentConfig {
         } else if let Err(e) = validate_endpoint(&self.endpoint) {
             problems.at(file, self.lines.endpoint, e);
         }
+        if let Err(e) = validate_state_dir(&self.state_dir) {
+            problems.at(file, self.lines.state_dir, e);
+        }
         if !(16..=65_536).contains(&self.buffer.max_mb) {
             problems.at(
                 file,
@@ -1091,6 +1127,10 @@ impl AgentConfig {
             );
         }
         let l = &self.limits;
+        let max_event_ceiling = l
+            .max_batch_bytes
+            .min(l.max_batch_uncompressed_bytes)
+            .clamp(1024, SERVER_MAX_BODY_BYTES);
         let checks = [
             (
                 "limits.max_batch_bytes",
@@ -1120,13 +1160,23 @@ impl AgentConfig {
                 "limits.max_event_bytes",
                 l.max_event_bytes,
                 1024,
-                l.max_batch_bytes,
+                max_event_ceiling,
             ),
         ];
         for (name, value, min, max) in checks {
             if let Err(e) = check_range(name, value, min, max) {
                 problems.at(file, self.lines.limits, e);
             }
+        }
+        if l.max_batch_bytes > l.max_batch_uncompressed_bytes {
+            problems.at(
+                file,
+                self.lines.limits,
+                format!(
+                    "limits.max_batch_bytes ({}) must not exceed limits.max_batch_uncompressed_bytes ({})",
+                    l.max_batch_bytes, l.max_batch_uncompressed_bytes
+                ),
+            );
         }
         if let Err(e) = check_range("heartbeat.interval_s", self.heartbeat.interval_s, 10, 3600) {
             problems.at(file, self.lines.heartbeat, e);
@@ -1215,6 +1265,31 @@ fn rule_files(dir: &Path) -> Result<Vec<PathBuf>, ConfigError> {
     Ok(files)
 }
 
+fn validate_state_dir(path: &Path) -> Result<(), String> {
+    let Some(text) = path.to_str() else {
+        return Err(format!("state_dir {} is not valid UTF-8", path.display()));
+    };
+    if text.is_empty() || !path.is_absolute() {
+        return Err(format!(
+            "state_dir {} must be an absolute path",
+            path.display()
+        ));
+    }
+    if text.len() > 4096 || text.chars().any(char::is_control) {
+        return Err(format!(
+            "state_dir {} is too long or contains control characters",
+            path.display()
+        ));
+    }
+    if paths::has_dot_components(path) {
+        return Err(format!(
+            "state_dir {} must not contain . or .. components",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// `https://host[:port][/path]`, no credentials, query or fragment.
 pub fn validate_endpoint(endpoint: &str) -> Result<(), String> {
     let Some(rest) = endpoint.strip_prefix("https://") else {
@@ -1227,13 +1302,51 @@ pub fn validate_endpoint(endpoint: &str) -> Result<(), String> {
             .chars()
             .any(|c| c.is_whitespace() || c.is_control())
         || endpoint.contains(['@', '?', '#', '\\']);
-    if bad {
+    if bad || !valid_authority(authority) {
         return Err(
             "endpoint must be https://host[:port][/path] with no credentials, query or fragment"
                 .into(),
         );
     }
     Ok(())
+}
+
+fn valid_authority(authority: &str) -> bool {
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((addr, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (addr, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if p.contains(':') {
+            return false;
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() || host.contains(['[', ']']) {
+        return false;
+    }
+    if let Some(p) = port {
+        let Ok(num) = p.parse::<u16>() else {
+            return false;
+        };
+        if num == 0 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// `[a-z0-9][a-z0-9._-]{0,63}`.

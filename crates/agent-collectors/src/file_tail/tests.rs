@@ -572,3 +572,109 @@ fn utmp_format_reads_whole_records() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn round_robin_prevents_noisy_file_from_starving_quiet_file() {
+    let dir = Dir::new("fairness");
+    let noisy = dir.0.join("a-noisy.log");
+    let quiet = dir.0.join("b-quiet.log");
+    let bulk: String = (0..20).map(|i| format!("noisy-{i}\n")).collect();
+    append(&noisy, &bulk);
+    append(&quiet, "quiet-0\n");
+
+    let mut t = tail_spec(
+        FileSpec::new(vec![dir.0.join("*.log")], StartAt::Beginning),
+        CollectorEnv::default(),
+    );
+    t.start(None).expect("start");
+
+    // First poll hits max_events on the noisy file; the next poll must visit the quiet file
+    // rather than starving it until the noisy file drains completely.
+    let first = t.poll(2, Duration::ZERO).expect("poll 1");
+    assert_eq!(first.events.len(), 2);
+    let second = t.poll(2, Duration::ZERO).expect("poll 2");
+    let second_bodies: Vec<_> = second
+        .events
+        .iter()
+        .filter_map(|e| e.body.as_deref())
+        .collect();
+    assert!(
+        second_bodies.contains(&"quiet-0"),
+        "expected quiet file to be polled on second round, got {second_bodies:?}"
+    );
+}
+
+#[test]
+fn exact_max_line_bytes_with_crlf_is_not_truncated() {
+    let dir = Dir::new("crlf-exact");
+    let path = dir.0.join("a.log");
+    let mut spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
+    spec.max_line_bytes = 8;
+    append(&path, "12345678\r\n123456789\r\n12345678\r");
+
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(None).expect("start");
+    // Exercise split between `\r` and `\n` across two polls as well.
+    let first = t.poll(10, Duration::ZERO).expect("poll 1");
+    assert_eq!(first.events.len(), 2);
+    assert_eq!(first.events[0].body.as_deref(), Some("12345678"));
+    assert!(
+        !first.events[0].attrs.contains_key("truncated"),
+        "exact max_line_bytes + CRLF should not be truncated: {:?}",
+        first.events[0].attrs
+    );
+    assert_eq!(first.events[1].body.as_deref(), Some("12345678"));
+    assert_eq!(first.events[1].attrs["truncated"], true);
+
+    append(&path, "\n");
+    let second = t.poll(10, Duration::ZERO).expect("poll 2");
+    assert_eq!(second.events.len(), 1);
+    assert_eq!(second.events[0].body.as_deref(), Some("12345678"));
+    assert!(
+        !second.events[0].attrs.contains_key("truncated"),
+        "chunk-split exact max_line_bytes + CRLF should not be truncated: {:?}",
+        second.events[0].attrs
+    );
+}
+
+#[test]
+fn copytruncate_flushes_pending_partial_line() {
+    let dir = Dir::new("trunc-partial");
+    let path = dir.0.join("a.log");
+    append(&path, "first\npartial-before-truncate");
+    let mut t = tail(&path, StartAt::Beginning);
+    t.start(None).expect("start");
+    assert_eq!(bodies(&mut t), ["first"]);
+
+    // Truncate to empty and write a shorter replacement line.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .expect("truncate");
+    append(&path, "after\n");
+    assert_eq!(bodies(&mut t), ["partial-before-truncate", "after"]);
+}
+
+#[test]
+fn warned_path_recovers_after_open_slot_frees() {
+    let dir = Dir::new("warn-recover");
+    let a = dir.0.join("a.log");
+    let b = dir.0.join("b.log");
+    append(&a, "a1\n");
+    append(&b, "b1\n");
+
+    let env = CollectorEnv::new(Vec::new(), 1);
+    let mut ta = tail_spec(
+        FileSpec::new(vec![a.clone()], StartAt::Beginning),
+        env.clone(),
+    );
+    let mut tb = tail_spec(FileSpec::new(vec![b.clone()], StartAt::Beginning), env);
+    ta.start(None).expect("start a");
+    tb.start(None).expect("start b");
+    assert!(tb.warned.contains(&b));
+
+    drop(ta);
+    assert_eq!(bodies(&mut tb), ["b1"]);
+    assert!(!tb.warned.contains(&b));
+}

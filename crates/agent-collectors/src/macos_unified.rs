@@ -239,6 +239,9 @@ mod collector {
     use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, time};
 
     const LOG: &str = "/usr/bin/log";
+    /// Short coalesce window during `log show` catch-up so brief archive gaps do not flush
+    /// tiny batches and amplify checkpoint scans or buffer syncs.
+    const CATCH_UP_COALESCE: Duration = Duration::from_millis(25);
 
     #[derive(Debug)]
     pub struct UnifiedLog {
@@ -305,7 +308,13 @@ mod collector {
             let mut events = Vec::new();
             while events.len() < max_events {
                 let (line, from_catch_up) = if let Some(show) = &mut self.catch_up {
-                    match show.recv(deadline.saturating_duration_since(Instant::now())) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let timeout = if events.is_empty() {
+                        remaining
+                    } else {
+                        remaining.min(CATCH_UP_COALESCE)
+                    };
+                    match show.recv(timeout) {
                         Ok(Some(line)) => (line, true),
                         Ok(None) => break,
                         // `log show` has finished: carry on with the stream.
@@ -478,6 +487,25 @@ mod tests {
             log_show_start(1_792_569_600_123_456),
             "2026-10-21 08:00:00+0000"
         );
+    }
+
+    #[test]
+    fn dedupe_caps_seen_and_checkpoint_entries() {
+        let base = 1_792_569_600_000_000;
+        let mut d = Dedupe {
+            catching_up: true,
+            ..Dedupe::default()
+        };
+        for i in 0..(MAX_SEEN as u64 + 100) {
+            assert!(d.accept(&entry(base + (i % 1000), i + 1), true));
+        }
+        assert_eq!(d.seen.len(), MAX_SEEN);
+        match d.checkpoint() {
+            Checkpoint::MacosUnified { seen, .. } => {
+                assert_eq!(seen.len(), MAX_CHECKPOINT_SEEN);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
 

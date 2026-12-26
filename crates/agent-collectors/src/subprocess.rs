@@ -3,10 +3,10 @@
 //! Used for `journalctl` and `log`. The command is always an absolute path with an argument
 //! vector, never a shell string.
 
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -19,16 +19,29 @@ const CHANNEL_LINES: usize = 128;
 /// Longest JSON line accepted from a child. Longer lines cannot be parsed once cut, so they are
 /// skipped; field values inside accepted lines are still cut to `MAX_LINE_BYTES`.
 const MAX_JSON_LINE_BYTES: usize = 256 * 1024;
+/// Maximum time `exit_error` waits for the stderr reader thread to finish after child exit.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// One line of child output, without the newline.
 pub type Line = Vec<u8>;
+
+#[derive(Debug, Default)]
+struct StderrState {
+    tail: String,
+    done: bool,
+}
 
 #[derive(Debug)]
 pub struct LineProcess {
     name: String,
     child: Child,
     rx: Receiver<Line>,
-    stderr_tail: Arc<Mutex<String>>,
+    stderr: Arc<(Mutex<StderrState>, Condvar)>,
+}
+
+fn kill_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl LineProcess {
@@ -41,14 +54,17 @@ impl LineProcess {
         let mut child = command
             .spawn()
             .map_err(|e| CollectorError(format!("cannot start {name}: {e}")))?;
-        let (stdout, stderr) = match (child.stdout.take(), child.stderr.take()) {
+        let (stdout, stderr_pipe) = match (child.stdout.take(), child.stderr.take()) {
             (Some(out), Some(err)) => (out, err),
-            _ => return Err(CollectorError(format!("{name}: no stdout/stderr pipe"))),
+            _ => {
+                kill_child(&mut child);
+                return Err(CollectorError(format!("{name}: no stdout/stderr pipe")));
+            }
         };
 
         let (tx, rx) = mpsc::sync_channel(CHANNEL_LINES);
         let reader_name = name.clone();
-        thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("collector-stdout".into())
             .spawn(move || {
                 let mut reader = BufReader::with_capacity(64 * 1024, stdout);
@@ -67,33 +83,43 @@ impl LineProcess {
                     }
                 }
             })
-            .map_err(|e| CollectorError(format!("cannot start reader thread: {e}")))?;
+        {
+            kill_child(&mut child);
+            return Err(CollectorError(format!("cannot start reader thread: {e}")));
+        }
 
-        // Keep the last stderr line so a failure (for example a permission error) reaches the
-        // heartbeat.
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
-        let tail = Arc::clone(&stderr_tail);
-        thread::Builder::new()
+        // Keep draining stderr for the lifetime of the child (in O(1) memory) so long-lived
+        // processes do not hit SIGPIPE, while retaining the last non-empty line for errors.
+        let stderr = Arc::new((Mutex::new(StderrState::default()), Condvar::new()));
+        let stderr_state = Arc::clone(&stderr);
+        if let Err(e) = thread::Builder::new()
             .name("collector-stderr".into())
             .spawn(move || {
-                let mut reader = BufReader::new(stderr.take(1024 * 1024));
+                let mut reader = BufReader::new(stderr_pipe);
                 let mut buf = Vec::new();
                 while let Ok(Some(_)) = read_line_bounded(&mut reader, &mut buf, 512) {
                     let line = String::from_utf8_lossy(&buf).trim().to_owned();
                     if !line.is_empty()
-                        && let Ok(mut t) = tail.lock()
+                        && let Ok(mut state) = stderr_state.0.lock()
                     {
-                        *t = line;
+                        state.tail = line;
                     }
                 }
+                if let Ok(mut state) = stderr_state.0.lock() {
+                    state.done = true;
+                    stderr_state.1.notify_all();
+                }
             })
-            .map_err(|e| CollectorError(format!("cannot start reader thread: {e}")))?;
+        {
+            kill_child(&mut child);
+            return Err(CollectorError(format!("cannot start reader thread: {e}")));
+        }
 
         Ok(Self {
             name,
             child,
             rx,
-            stderr_tail,
+            stderr,
         })
     }
 
@@ -122,13 +148,16 @@ impl LineProcess {
             .wait()
             .map(|s| s.to_string())
             .unwrap_or_else(|e| e.to_string());
-        // Give the stderr thread a moment to record the final line.
-        thread::sleep(Duration::from_millis(50));
-        let tail = self
-            .stderr_tail
-            .lock()
-            .map(|t| t.clone())
-            .unwrap_or_default();
+        let (lock, cvar) = &*self.stderr;
+        let tail = match lock.lock() {
+            Ok(guard) => {
+                let (guard, _) = cvar
+                    .wait_timeout_while(guard, STDERR_DRAIN_TIMEOUT, |s| !s.done)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.tail.clone()
+            }
+            Err(_) => String::new(),
+        };
         if tail.is_empty() {
             CollectorError(format!("{} exited ({status})", self.name))
         } else {
@@ -139,7 +168,60 @@ impl LineProcess {
 
 impl Drop for LineProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_child(&mut self.child);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        cmd
+    }
+
+    #[test]
+    fn streams_stdout_and_captures_last_stderr_line_on_exit() {
+        let mut proc = LineProcess::spawn(sh(
+            "printf 'alpha\\nbeta\\n'; printf 'first warning\\npermission denied\\n' >&2; exit 2",
+        ))
+        .expect("spawn");
+        let mut lines = Vec::new();
+        let err = loop {
+            match proc.recv(Duration::from_secs(5)) {
+                Ok(Some(line)) => lines.push(String::from_utf8_lossy(&line).into_owned()),
+                Ok(None) => panic!("timed out waiting for child"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(lines, ["alpha", "beta"]);
+        assert!(err.0.contains("permission denied"), "{err}");
+    }
+
+    #[test]
+    fn drains_more_than_one_mib_of_stderr_without_sigpipe() {
+        // 1200 lines of 1024 bytes (~1.2 MiB) exceed the old 1 MiB cap; the child must finish
+        // cleanly and emit its final stdout marker instead of dying from SIGPIPE.
+        let script = r#"
+s="0123456789abcdef0123456789abcdef"
+s="$s$s$s$s$s$s$s$s"
+s="$s$s$s$s"
+i=0
+while [ "$i" -lt 1200 ]; do
+    printf '%s\n' "$s" >&2
+    i=$((i + 1))
+done
+printf 'finished\n'
+"#;
+        let mut proc = LineProcess::spawn(sh(script)).expect("spawn");
+        let line = proc
+            .recv(Duration::from_secs(10))
+            .expect("recv")
+            .expect("line");
+        assert_eq!(line, b"finished");
+        let err = proc.recv(Duration::from_secs(5)).expect_err("exit");
+        assert!(err.0.contains("exit status: 0"), "{err}");
     }
 }

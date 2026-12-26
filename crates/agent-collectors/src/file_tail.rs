@@ -45,6 +45,8 @@ const READ_CHUNK: usize = 64 * 1024;
 /// Identities of rotated-away files remembered so a rename into a matched name resumes
 /// instead of re-reading.
 const MAX_RETIRED: usize = 4096;
+/// Cap on remembered paths that have already produced a warning.
+const MAX_WARNED: usize = 4096;
 /// Most paths one glob expansion walks.
 const MAX_GLOB_MATCHES: usize = 100_000;
 
@@ -192,6 +194,8 @@ pub struct FileTail {
     multiline: Option<Multiline>,
     env: CollectorEnv,
     harvesters: Vec<Harvester>,
+    /// Round-robin starting index across `harvesters` so one busy file cannot starve others.
+    next_harvester: usize,
     retired: HashMap<FileId, u64>,
     saved: BTreeMap<PathBuf, FilePosition>,
     first_scan: bool,
@@ -199,6 +203,7 @@ pub struct FileTail {
     next_scan: Instant,
     flush_after: Duration,
     warned: HashSet<PathBuf>,
+    warned_overflow: bool,
     chunk: Vec<u8>,
 }
 
@@ -227,6 +232,9 @@ struct Harvester {
     read_pos: u64,
     partial: Vec<u8>,
     partial_truncated: bool,
+    /// Trailing `\r` held back from the previous read chunk until the next byte shows whether
+    /// it belongs to `\r\n`.
+    pending_cr: bool,
     assembler: Option<Assembler>,
     audit: Option<auditd::Assembler>,
     /// `format = "utmp"`: fixed-size records instead of lines.
@@ -318,6 +326,7 @@ impl FileTail {
             multiline,
             env,
             harvesters: Vec::new(),
+            next_harvester: 0,
             retired: HashMap::new(),
             saved: BTreeMap::new(),
             first_scan: true,
@@ -325,6 +334,7 @@ impl FileTail {
             next_scan: Instant::now(),
             flush_after: multiline::FLUSH_AFTER,
             warned: HashSet::new(),
+            warned_overflow: false,
             chunk: vec![0; READ_CHUNK],
         })
     }
@@ -367,8 +377,26 @@ impl FileTail {
     }
 
     fn warn_once(&mut self, path: &Path, message: &str) {
-        if self.warned.insert(path.to_path_buf()) {
-            log::warn!("{}: {message}", self.template.rule_id);
+        if self.warned.contains(path) {
+            return;
+        }
+        if self.warned.len() >= MAX_WARNED {
+            if !self.warned_overflow {
+                self.warned_overflow = true;
+                log::warn!(
+                    "{}: more than {MAX_WARNED} paths produced warnings; further path warnings are suppressed until existing paths recover",
+                    self.template.rule_id
+                );
+            }
+            return;
+        }
+        self.warned.insert(path.to_path_buf());
+        log::warn!("{}: {message}", self.template.rule_id);
+    }
+
+    fn clear_warned(&mut self, path: &Path) {
+        if self.warned.remove(path) && self.warned.len() < MAX_WARNED {
+            self.warned_overflow = false;
         }
     }
 
@@ -378,6 +406,7 @@ impl FileTail {
             h.seen = false;
         }
         let mut matched: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut matched_paths: HashSet<PathBuf> = HashSet::new();
         let mut refused: Vec<(PathBuf, String)> = Vec::new();
         for watch in &self.watches {
             let candidates: Vec<PathBuf> = match &watch.glob {
@@ -391,11 +420,14 @@ impl FileTail {
                 },
             };
             for path in candidates {
-                if self.excluded(&path) || matched.iter().any(|(p, _)| *p == path) {
+                if self.excluded(&path) || matched_paths.contains(&path) {
                     continue;
                 }
                 match paths::check_file(&path, &watch.root, &self.env.protected) {
-                    Ok(canonical) => matched.push((path, canonical)),
+                    Ok(canonical) => {
+                        matched_paths.insert(path.clone());
+                        matched.push((path, canonical));
+                    }
                     // A plain path that does not exist yet is picked up once it does; one that
                     // cannot be seen (a directory the agent may not read) is warned about.
                     Err(_) if matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
@@ -409,15 +441,16 @@ impl FileTail {
         }
 
         for (path, canonical) in matched {
-            let Ok(Some((id, len))) = path_id(&canonical) else {
+            let Ok(Some((id, _))) = path_id(&canonical) else {
                 continue;
             };
             if let Some(h) = self.harvesters.iter_mut().find(|h| h.id == id) {
                 h.seen = true;
                 if h.path != path && !matches!(path_id(&h.path), Ok(Some((now, _))) if now == id) {
                     // Renamed (rotated into another matched name): report it under that name.
-                    h.path = path;
+                    h.path = path.clone();
                 }
+                self.clear_warned(&path);
                 continue;
             }
             let Some(slot) = self.env.open_files.acquire() else {
@@ -431,24 +464,60 @@ impl FileTail {
                 );
                 continue;
             };
-            let offset = self.initial_offset(&path, id, len);
+            let mut file = match File::open(&canonical) {
+                Ok(file) => file,
+                Err(e) => {
+                    self.warn_once(&path, &format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            let (actual_id, actual_len) = match file.metadata().and_then(|meta| {
+                if !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "not a regular file",
+                    ));
+                }
+                Ok((handle_id(&file)?, meta.len()))
+            }) {
+                Ok(info) => info,
+                Err(e) => {
+                    self.warn_once(&path, &format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            // Re-check identity on the opened handle in case the path rotated between `path_id`
+            // and `File::open`.
+            if let Some(h) = self.harvesters.iter_mut().find(|h| h.id == actual_id) {
+                h.seen = true;
+                if h.path != path
+                    && !matches!(path_id(&h.path), Ok(Some((now, _))) if now == actual_id)
+                {
+                    h.path = path.clone();
+                }
+                self.clear_warned(&path);
+                continue;
+            }
+            let offset = self.initial_offset(&path, actual_id, actual_len);
+            if let Err(e) = file.seek(SeekFrom::Start(offset)) {
+                self.warn_once(&path, &format!("{}: {e}", path.display()));
+                continue;
+            }
             let assembler = self
                 .multiline
                 .is_some()
                 .then(|| Assembler::new(self.max_line_bytes));
-            match Harvester::open(&canonical, path.clone(), offset, slot, assembler) {
-                Ok(mut h) => {
-                    match self.format {
-                        FileFormat::Auditd => {
-                            h.audit = Some(auditd::Assembler::new(self.max_line_bytes));
-                        }
-                        FileFormat::Utmp => h.record_size = Some(self.utmp_layout.utmp_size()),
-                        FileFormat::Lines | FileFormat::Lastlog => {}
-                    }
-                    self.harvesters.push(h);
+            let mut h =
+                Harvester::from_open(file, actual_id, path.clone(), offset, slot, assembler);
+            match self.format {
+                FileFormat::Auditd => {
+                    h.audit = Some(auditd::Assembler::new(self.max_line_bytes));
                 }
-                Err(e) => self.warn_once(&path, &format!("{}: {e}", path.display())),
+                FileFormat::Utmp => h.record_size = Some(self.utmp_layout.utmp_size()),
+                FileFormat::Lines | FileFormat::Lastlog => {}
             }
+            self.clear_warned(&path);
+            self.harvesters.push(h);
         }
         self.first_scan = false;
     }
@@ -532,31 +601,31 @@ impl FileTail {
 }
 
 impl Harvester {
-    fn open(
-        canonical: &Path,
+    fn from_open(
+        file: File,
+        id: FileId,
         path: PathBuf,
         offset: u64,
         slot: FileSlot,
         assembler: Option<Assembler>,
-    ) -> io::Result<Self> {
-        let mut file = File::open(canonical)?;
-        file.seek(SeekFrom::Start(offset))?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             path,
             seen: true,
             closed: false,
-            id: handle_id(&file)?,
+            id,
             file,
             offset,
             read_pos: offset,
             partial: Vec::new(),
             partial_truncated: false,
+            pending_cr: false,
             assembler,
             audit: None,
             record_size: None,
             last_line: Instant::now(),
             _slot: slot,
-        })
+        }
     }
 
     /// Read complete lines until EOF or until `out` holds `max` lines. Returns true at EOF.
@@ -597,11 +666,19 @@ impl Harvester {
                 }
                 match rest.iter().position(|&b| b == b'\n') {
                     Some(i) => {
-                        self.push_partial(&rest[..i], max_line_bytes);
-                        let mut bytes = std::mem::take(&mut self.partial);
-                        if bytes.last() == Some(&b'\r') && !self.partial_truncated {
-                            bytes.pop();
+                        let line = &rest[..i];
+                        if line.is_empty() {
+                            // A `\r` held from the previous chunk belongs to this `\r\n`.
+                            self.pending_cr = false;
+                        } else {
+                            if self.pending_cr {
+                                self.push_partial(b"\r", max_line_bytes);
+                                self.pending_cr = false;
+                            }
+                            let body = line.strip_suffix(b"\r").unwrap_or(line);
+                            self.push_partial(body, max_line_bytes);
                         }
+                        let bytes = std::mem::take(&mut self.partial);
                         out.push(Line {
                             bytes,
                             truncated: std::mem::take(&mut self.partial_truncated),
@@ -612,7 +689,16 @@ impl Harvester {
                         self.offset = self.read_pos;
                     }
                     None => {
-                        self.push_partial(rest, max_line_bytes);
+                        if self.pending_cr {
+                            self.push_partial(b"\r", max_line_bytes);
+                            self.pending_cr = false;
+                        }
+                        if let Some(head) = rest.strip_suffix(b"\r") {
+                            self.push_partial(head, max_line_bytes);
+                            self.pending_cr = true;
+                        } else {
+                            self.push_partial(rest, max_line_bytes);
+                        }
                         self.read_pos += rest.len() as u64;
                         start = n;
                     }
@@ -636,7 +722,11 @@ impl Harvester {
     }
 
     /// Hand over a partial last line of a file that will not grow any more.
-    fn flush_partial(&mut self, out: &mut Vec<Line>) {
+    fn flush_partial(&mut self, out: &mut Vec<Line>, max_line_bytes: usize) {
+        if self.pending_cr {
+            self.push_partial(b"\r", max_line_bytes);
+            self.pending_cr = false;
+        }
         if !self.partial.is_empty() || self.partial_truncated {
             out.push(Line {
                 bytes: std::mem::take(&mut self.partial),
@@ -665,7 +755,7 @@ impl Harvester {
                 "{} was truncated; reading from the start",
                 self.path.display()
             );
-            self.flush_partial(&mut lines);
+            self.flush_partial(&mut lines, max_line_bytes);
             self.assemble(lines.drain(..), multiline, out, audit_out);
             if let Some(a) = &mut self.assembler {
                 a.flush(out);
@@ -680,7 +770,7 @@ impl Harvester {
         let eof = self.read_lines(chunk, max, max_line_bytes, &mut lines)?;
         if !self.seen && eof {
             // Rotated away or deleted, and drained.
-            self.flush_partial(&mut lines);
+            self.flush_partial(&mut lines, max_line_bytes);
             self.closed = true;
         }
         self.assemble(lines.drain(..), multiline, out, audit_out);
@@ -736,7 +826,10 @@ impl Collector for FileTail {
             _ => BTreeMap::new(),
         };
         self.harvesters.clear();
+        self.next_harvester = 0;
         self.retired.clear();
+        self.warned.clear();
+        self.warned_overflow = false;
         self.first_scan = true;
         self.scan();
         self.next_scan = Instant::now() + self.scan_interval;
@@ -753,41 +846,49 @@ impl Collector for FileTail {
                 self.scan();
                 self.next_scan = Instant::now() + self.scan_interval;
             }
-            for i in 0..self.harvesters.len() {
-                if events.len() >= max_events {
-                    break;
+            let count = self.harvesters.len();
+            if count > 0 {
+                let start = self.next_harvester % count;
+                let mut visited = 0;
+                while visited < count && events.len() < max_events {
+                    let i = (start + visited) % count;
+                    visited += 1;
+                    let h = &mut self.harvesters[i];
+                    h.poll(
+                        &mut self.chunk,
+                        max_events - events.len(),
+                        self.max_line_bytes,
+                        self.multiline.as_ref(),
+                        &mut assembled,
+                        &mut audit,
+                    )
+                    .map_err(|e| CollectorError(format!("{}: {e}", h.path.display())))?;
+                    if h.last_line.elapsed() >= self.flush_after
+                        && let Some(a) = &mut h.assembler
+                    {
+                        a.flush(&mut assembled);
+                    }
+                    if let Some(a) = &mut h.audit {
+                        a.flush_idle(Instant::now(), &mut audit);
+                    }
+                    let path = h.path.clone();
+                    self.to_events(
+                        &path,
+                        std::mem::take(&mut assembled),
+                        std::mem::take(&mut audit),
+                        &mut events,
+                    );
                 }
-                let h = &mut self.harvesters[i];
-                h.poll(
-                    &mut self.chunk,
-                    max_events - events.len(),
-                    self.max_line_bytes,
-                    self.multiline.as_ref(),
-                    &mut assembled,
-                    &mut audit,
-                )
-                .map_err(|e| CollectorError(format!("{}: {e}", h.path.display())))?;
-                if h.last_line.elapsed() >= self.flush_after
-                    && let Some(a) = &mut h.assembler
-                {
-                    a.flush(&mut assembled);
-                }
-                if let Some(a) = &mut h.audit {
-                    a.flush_idle(Instant::now(), &mut audit);
-                }
-                let path = h.path.clone();
-                self.to_events(
-                    &path,
-                    std::mem::take(&mut assembled),
-                    std::mem::take(&mut audit),
-                    &mut events,
-                );
+                self.next_harvester = (start + visited) % count;
             }
             for h in self.harvesters.iter().filter(|h| h.closed) {
                 log::info!("{} was rotated or removed; done with it", h.path.display());
                 self.retired.insert(h.id, h.read_pos);
             }
             self.harvesters.retain(|h| !h.closed);
+            if self.harvesters.is_empty() {
+                self.next_harvester = 0;
+            }
             if self.retired.len() > MAX_RETIRED {
                 self.retired.clear();
             }

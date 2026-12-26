@@ -323,7 +323,10 @@ impl EnrolmentInfo {
     /// Unix seconds when the credential is due for rotation.
     pub fn rotate_due_s(&self) -> Option<u64> {
         let days = u64::from(rotate_after_days(Some(self.rotate_after_days)));
-        Some(self.issued_at_s()? + days * DAY_S)
+        Some(
+            self.issued_at_s()?
+                .saturating_add(days.saturating_mul(DAY_S)),
+        )
     }
 }
 

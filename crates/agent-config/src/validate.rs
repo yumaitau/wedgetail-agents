@@ -272,18 +272,25 @@ fn protects<'a>(path: &Path, protected: &'a [PathBuf]) -> Option<&'a PathBuf> {
 }
 
 fn journald(rule: &Rule, err: &mut impl FnMut(String)) {
-    if let Some(m) = rule.matches.iter().find(|m| !is_valid_journal_match(m)) {
-        err(format!(
-            "journald match {m:?} must be FIELD=value with FIELD in [A-Z0-9_]"
-        ));
+    if rule.matches.len() > MAX_PATHS {
+        err(format!("at most {MAX_PATHS} matches"));
+    }
+    for m in &rule.matches {
+        if !is_valid_journal_match(m) {
+            err(format!(
+                "journald match {m:?} must be FIELD=value with FIELD in [A-Z0-9_]"
+            ));
+        }
     }
     if rule.units.len() > MAX_PATHS {
         err(format!("at most {MAX_PATHS} units"));
     }
-    if let Some(u) = rule.units.iter().find(|u| !is_valid_unit(u)) {
-        err(format!(
-            "unit {u:?} must be a systemd unit name such as ssh.service"
-        ));
+    for u in &rule.units {
+        if !is_valid_unit(u) {
+            err(format!(
+                "unit {u:?} must be a systemd unit name such as ssh.service"
+            ));
+        }
     }
     if rule.priority_max.is_some_and(|p| p > 7) {
         err("priority_max must be between 0 (emerg) and 7 (debug)".into());

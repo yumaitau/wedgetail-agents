@@ -227,6 +227,9 @@ impl Agent {
         let mut next_heartbeat = Instant::now();
         let mut next_status = Instant::now();
         let mut collectors_done = false;
+        // Once a buffer append fails for a collector, stop advancing its persisted checkpoint so
+        // later (including checkpoint-only) batches cannot skip the unbuffered events on restart.
+        let mut append_failed = vec![false; rule_ids.len()];
         loop {
             let now = Instant::now();
             if now >= next_heartbeat {
@@ -243,7 +246,10 @@ impl Agent {
             }
             if now >= next_status {
                 let fields = snapshot(&buffer, &metrics, &host, started, &presets);
-                write_status(&state_dir, &telemetry::status_json(&fields, &metrics));
+                write_status(
+                    &state_dir,
+                    &telemetry::status_json_with_state(&fields, &metrics, "running"),
+                );
                 next_status = now + STATUS_INTERVAL;
             }
             if stop.is_stopped() && collectors_done {
@@ -263,7 +269,8 @@ impl Agent {
                         .append(&lines);
                     match appended {
                         Ok(()) => {
-                            if let Some(cp) = batch.checkpoint
+                            if !append_failed[collector]
+                                && let Some(cp) = batch.checkpoint
                                 && let Err(e) = checkpoints.save(&rule_ids[collector], cp)
                             {
                                 log::error!(
@@ -273,7 +280,10 @@ impl Agent {
                             }
                         }
                         // Without the checkpoint these events are read again after a restart.
-                        Err(e) => log::error!("cannot write to the disk buffer: {e}"),
+                        Err(e) => {
+                            append_failed[collector] = true;
+                            log::error!("cannot write to the disk buffer: {e}");
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -289,7 +299,10 @@ impl Agent {
             let _ = handle.join();
         }
         let fields = snapshot(&buffer, &metrics, &host, started, &presets);
-        write_status(&state_dir, &telemetry::status_json(&fields, &metrics));
+        write_status(
+            &state_dir,
+            &telemetry::status_json_with_state(&fields, &metrics, "stopped"),
+        );
         log::info!("agent stopped");
         Ok(())
     }
@@ -379,7 +392,11 @@ fn collect(
         match collector.poll(POLL_MAX_EVENTS, POLL_WAIT) {
             Ok(batch) => {
                 backoff.reset();
-                if batch.events.is_empty() {
+                let checkpoint_changed = batch
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|cp| checkpoint.as_ref() != Some(cp));
+                if batch.events.is_empty() && !checkpoint_changed {
                     continue;
                 }
                 if let Some(cp) = &batch.checkpoint {
@@ -657,6 +674,171 @@ sample_rate = 0.000000001
             serde_json::from_slice(&std::fs::read(dir.0.join("status.json")).expect("status"))
                 .expect("json");
         assert_eq!(status["ship"]["last_error"], "not enrolled");
+        assert_eq!(status["agent_state"], "stopped");
         assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn start_at_end_persists_initial_checkpoint_for_lines_written_while_stopped() {
+        let dir = TempDir::new("agent-cp-idle");
+        std::fs::create_dir_all(&dir.0).expect("mkdir");
+        let log_path = dir.0.join("app.log");
+        std::fs::write(&log_path, "before-start\n").expect("write");
+        let state_dir = dir.0.join("state");
+        let server = Server::start(vec![]);
+
+        let make_config = || {
+            AgentConfig::parse(&format!(
+                r#"[agent]
+endpoint = "{}"
+state_dir = {:?}
+[[rule]]
+id = "app"
+type = "file"
+paths = [{:?}]
+"#,
+                server.url, state_dir, log_path,
+            ))
+            .expect("config")
+        };
+
+        // First run: start_at = "end" with no new lines arriving before shutdown.
+        let mut opts = ShipperOptions::new(&server.url);
+        opts.flush_interval = Duration::from_millis(50);
+        let agent = Agent::new(make_config(), Arc::new(StaticCredential(None)))
+            .expect("agent")
+            .with_shipper_options(opts.clone());
+        let stop = Stop::new();
+        let runner = {
+            let stop = stop.clone();
+            thread::spawn(move || agent.run(stop))
+        };
+        let cp_path = state_dir.join("checkpoints.json");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cp_path.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            cp_path.exists(),
+            "initial checkpoint should be persisted even with no events"
+        );
+        stop.stop();
+        runner.join().expect("join").expect("run");
+
+        let status: Value =
+            serde_json::from_slice(&std::fs::read(state_dir.join("status.json")).expect("status"))
+                .expect("json");
+        assert_eq!(status["agent_state"], "stopped");
+
+        // Write a line while the agent is stopped, then start a second run with a credential so
+        // it ships to the test server.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .expect("open");
+        writeln!(f, "written-while-stopped").expect("write");
+        drop(f);
+
+        let cred = Arc::new(StaticCredential(Some(Secret::new(
+            "wgh_abc123def456_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        ))));
+        let agent = Agent::new(make_config(), cred)
+            .expect("agent")
+            .with_shipper_options(opts);
+        let stop = Stop::new();
+        let runner = {
+            let stop = stop.clone();
+            thread::spawn(move || agent.run(stop))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let found = loop {
+            let lines: Vec<String> = server
+                .requests()
+                .into_iter()
+                .flat_map(|r| r.lines)
+                .collect();
+            if lines.iter().any(|l| l.contains("written-while-stopped"))
+                || Instant::now() >= deadline
+            {
+                break lines;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        stop.stop();
+        runner.join().expect("join").expect("run");
+
+        assert!(
+            found.iter().any(|l| l.contains("written-while-stopped")),
+            "line written during downtime must not be lost: {found:?}"
+        );
+        assert!(
+            !found.iter().any(|l| l.contains("before-start")),
+            "pre-existing line before start_at=end must not be replayed: {found:?}"
+        );
+    }
+
+    /// A collector that advances its checkpoint without emitting any events.
+    struct CheckpointOnly {
+        advanced: bool,
+    }
+
+    impl Collector for CheckpointOnly {
+        fn rule_id(&self) -> &str {
+            "cp-only"
+        }
+
+        fn start(&mut self, _: Option<Checkpoint>) -> Result<(), agent_collectors::CollectorError> {
+            Ok(())
+        }
+
+        fn poll(
+            &mut self,
+            _: usize,
+            wait: Duration,
+        ) -> Result<Batch, agent_collectors::CollectorError> {
+            if self.advanced {
+                thread::sleep(wait.min(Duration::from_millis(50)));
+            }
+            self.advanced = true;
+            Ok(Batch {
+                events: Vec::new(),
+                checkpoint: Some(Checkpoint::Journald {
+                    cursor: "s=42".into(),
+                }),
+            })
+        }
+    }
+
+    #[test]
+    fn checkpoint_only_batches_are_persisted() {
+        let dir = TempDir::new("agent-cp-only");
+        let server = Server::start(vec![]);
+        let config = AgentConfig::parse(&format!(
+            "endpoint = \"{}\"\nstate_dir = {:?}\n",
+            server.url, dir.0
+        ))
+        .expect("config");
+        let agent = Agent::new(config, Arc::new(StaticCredential(None)))
+            .expect("agent")
+            .with_collector(Box::new(CheckpointOnly { advanced: false }));
+        let stop = Stop::new();
+        let runner = {
+            let stop = stop.clone();
+            thread::spawn(move || agent.run(stop))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.0.join("checkpoints.json").exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        stop.stop();
+        runner.join().expect("join").expect("run");
+
+        let store = CheckpointStore::open(&dir.0).expect("open");
+        assert_eq!(
+            store.get("cp-only"),
+            Some(Checkpoint::Journald {
+                cursor: "s=42".into()
+            })
+        );
     }
 }
