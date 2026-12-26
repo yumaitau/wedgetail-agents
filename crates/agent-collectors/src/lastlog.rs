@@ -7,9 +7,9 @@
 //! is the modification time summarised, so a restart does not repeat an unchanged summary.
 //! lastlog is sparse and indexed by uid, so only the first [`MAX_READ_BYTES`] are read.
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -73,8 +73,8 @@ impl Lastlog {
         self
     }
 
-    fn mtime_us(path: &Path) -> Option<u64> {
-        let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    fn mtime_us(meta: &Metadata) -> Option<u64> {
+        let modified = meta.modified().ok()?;
         u64::try_from(modified.duration_since(UNIX_EPOCH).ok()?.as_micros()).ok()
     }
 
@@ -92,7 +92,21 @@ impl Lastlog {
             }
             Err(e) => return Err(CollectorError(e)),
         };
-        let Some(mtime) = Self::mtime_us(&canonical) else {
+        let file = match File::open(&canonical) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(CollectorError(format!("{}: {e}", self.path.display()))),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| CollectorError(format!("{}: {e}", self.path.display())))?;
+        if !meta.is_file() {
+            return Err(CollectorError(format!(
+                "{}: not a regular file",
+                self.path.display()
+            )));
+        }
+        let Some(mtime) = Self::mtime_us(&meta) else {
             return Ok(None);
         };
         let due = self
@@ -102,8 +116,8 @@ impl Lastlog {
             return Ok(None);
         }
         let mut data = Vec::new();
-        File::open(&canonical)
-            .and_then(|f| f.take(MAX_READ_BYTES).read_to_end(&mut data))
+        file.take(MAX_READ_BYTES)
+            .read_to_end(&mut data)
             .map_err(|e| CollectorError(format!("{}: {e}", self.path.display())))?;
         let passwd = crate::read_bounded(&self.passwd, MAX_PASSWD_BYTES).unwrap_or_default();
         let fields = summary(

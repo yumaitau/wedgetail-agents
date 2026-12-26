@@ -267,6 +267,14 @@ fn hostile_xml() {
     );
     assert_eq!((p.records.len(), p.errors), (0, 1));
 
+    // Extreme timestamp does not overflow when adding milliseconds.
+    let xml = doc(
+        r#"<record version="11" event="45028" modifier="0" time="18446744073709551615" msec="5"><text>ok</text></record>"#,
+    );
+    let p = parse_praudit(&xml, &table, &EventFilter::default());
+    assert_eq!((p.records.len(), p.errors), (1, 0));
+    assert_eq!(p.records[0].ts_us, u64::MAX);
+
     // Not XML at all, and empty output.
     for junk in ["", "garbage", "<audit><record", "</audit></audit>"] {
         assert!(
@@ -456,6 +464,33 @@ mod os_tests {
         let mut c = new();
         let err = c.start(None).expect_err("no trail");
         assert!(err.0.contains("no active audit trail"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn praudit_failure_does_not_skip_records() {
+        let dir = std::env::temp_dir().join(format!("wt-bsm-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let events = dir.join("audit_event");
+        fs::write(&events, AUDIT_EVENT).expect("events");
+        let first = dir.join("20261021080000.not_terminated");
+        append(&first, &records(0..1));
+        link(&dir, "20261021080000.not_terminated");
+
+        let template = EventTemplate::new("macos-audit.trail", "macos.bsm", None, &BTreeMap::new());
+        let mut c = BsmTrail::with_paths(template.clone(), preset(), dir.clone(), events.clone())
+            .with_praudit(dir.join("missing-praudit"));
+        c.start(None).expect("start");
+        append(&first, &records(2..4));
+        // praudit cannot be spawned: error returned and the trail offset must not advance.
+        assert!(c.poll(100, Duration::from_millis(50)).is_err());
+
+        // Switching back to the real praudit (retaining the same trail handle and offset)
+        // reads the exact same records without skipping them.
+        c = c.with_praudit(std::path::PathBuf::from("/usr/sbin/praudit"));
+        let (ids, _) = drain(&mut c);
+        assert_eq!(ids, [45028, 32800]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

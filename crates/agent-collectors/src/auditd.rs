@@ -89,6 +89,9 @@ pub fn parse_record(line: &str) -> Option<Record> {
     let rest = &rest["msg=audit(".len()..];
     let (stamp, body) = rest.split_once("):")?;
     let (time, serial) = stamp.split_once(':')?;
+    if serial.is_empty() || !serial.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let serial: u64 = serial.parse().ok()?;
     let ts_us = parse_time(time)?;
 
@@ -126,7 +129,11 @@ pub fn parse_record(line: &str) -> Option<Record> {
 /// `1729497600.123` as microseconds.
 fn parse_time(s: &str) -> Option<u64> {
     let (secs, frac) = s.split_once('.').unwrap_or((s, ""));
-    if secs.is_empty() || secs.len() > 12 || frac.len() > 9 {
+    if secs.is_empty()
+        || secs.len() > 12
+        || frac.len() > 9
+        || !secs.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let secs: u64 = secs.parse().ok()?;
@@ -244,11 +251,14 @@ fn is_encoded(kind: &str, key: &str) -> bool {
         return true;
     }
     // EXECVE arguments: a0, a1, ... and the chunks of long ones, a1[0], a1[1], ...
-    kind == "EXECVE"
-        && key
-            .strip_prefix('a')
-            .map(|n| n.split_once('[').map_or(n, |(n, _)| n))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    let Some(rest) = (kind == "EXECVE").then(|| key.strip_prefix('a')).flatten() else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match rest.split_once('[') {
+        None => digits(rest),
+        Some((arg, tail)) => digits(arg) && tail.strip_suffix(']').is_some_and(digits),
+    }
 }
 
 /// Decode an unquoted hex value; `None` if it is not hex (`(null)`, `?`, a number).
@@ -356,8 +366,8 @@ impl Assembler {
             }
             return;
         };
-        let idx = match self.pending.iter().position(|g| g.stamp == record.stamp) {
-            Some(i) => i,
+        let (idx, is_new) = match self.pending.iter().position(|g| g.stamp == record.stamp) {
+            Some(i) => (i, false),
             // The end of an event already sent (read again after a restart).
             None if record.kind == "EOE" => return,
             None => {
@@ -375,7 +385,7 @@ impl Assembler {
                     start,
                     last: now,
                 });
-                self.pending.len() - 1
+                (self.pending.len() - 1, true)
             }
         };
         let group = &mut self.pending[idx];
@@ -385,7 +395,9 @@ impl Assembler {
             out.push(self.pending.remove(idx).finish());
             return;
         }
-        if group.records.len() >= MAX_RECORDS || group.bytes + line.len() > self.max_bytes {
+        if group.records.len() >= MAX_RECORDS
+            || group.bytes.saturating_add(line.len()) > self.max_bytes
+        {
             group.truncated = true;
         } else {
             group.bytes += line.len();
@@ -393,7 +405,7 @@ impl Assembler {
         }
         let single =
             record.user_space || record.kind.starts_with("DAEMON_") || record.kind == "ANOM_ABEND";
-        if single && group.records.len() == 1 {
+        if single && is_new {
             out.push(self.pending.remove(idx).finish());
         }
     }
@@ -465,11 +477,13 @@ mod tests {
         assert_eq!(r.fields["a0"], "bash");
         assert_eq!(r.fields["a2"], "echo \"hi there\" &>/dev/null");
         let r = parse_record(
-            "type=EXECVE msg=audit(1.0:1): argc=2 a0=\"x\" a1_len=8 a1[0]=41424344 a1[1]=45464748",
+            "type=EXECVE msg=audit(1.0:1): argc=2 a0=\"x\" a1_len=8 a1[0]=41424344 a1[1]=45464748 a1[bad]=4142 a1[]=4142",
         )
         .expect("record");
         assert_eq!(r.fields["a1[0]"], "ABCD");
         assert_eq!(r.fields["a1_len"], "8");
+        assert_eq!(r.fields["a1[bad]"], "4142");
+        assert_eq!(r.fields["a1[]"], "4142");
         // (null) and odd-length values stay as written.
         let r = parse_record("type=PATH msg=audit(1.0:1): item=0 name=(null) inode=12 cwd=ABC")
             .expect("record");
@@ -523,6 +537,8 @@ mod tests {
             "garbage",
             "type=SYSCALL msg=audit(",
             "type=SYSCALL msg=audit(abc:1): x=1",
+            "type=SYSCALL msg=audit(+1.0:1): x=1",
+            "type=SYSCALL msg=audit(1.0:+1): x=1",
             "type=SYSCALL msg=audit(1.0:x): x=1",
             "msg=audit(1.0:1): no type",
             "type=SYSCALL msg=audit(99999999999999999999.0:1): x=1",
@@ -665,5 +681,15 @@ mod tests {
         assert_eq!(out.len(), 5);
         assert_eq!(out[0].fields["serial"], 0);
         assert_eq!(a.pending_start(), Some(5));
+
+        // An oversized single-record user-space event flushes immediately instead of
+        // holding an empty group pending until FLUSH_AFTER.
+        let mut a = Assembler::new(32);
+        let mut out = Vec::new();
+        let big = b"type=USER_CMD msg=audit(10.000:99): pid=1 msg='cmd=6C73 res=success'";
+        a.push(big, false, 0, now, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].truncated);
+        assert_eq!(a.pending_start(), None);
     }
 }

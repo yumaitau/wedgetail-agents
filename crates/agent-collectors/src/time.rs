@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_micros() as u64)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
@@ -77,12 +77,15 @@ pub fn parse_timestamp_us(s: &str) -> Option<u64> {
     let offset_s = match &b[i..] {
         [] | [b'Z' | b'z'] => 0,
         [sign @ (b'+' | b'-'), rest @ ..] => {
-            let digits: Vec<u8> = rest.iter().copied().filter(|&c| c != b':').collect();
-            if digits.len() != 4 || !digits.iter().all(u8::is_ascii_digit) || rest.len() > 5 {
+            let [h1, h2, m1, m2] = match rest {
+                [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => [*h1, *h2, *m1, *m2],
+                _ => return None,
+            };
+            if ![h1, h2, m1, m2].iter().all(u8::is_ascii_digit) {
                 return None;
             }
-            let h = i64::from((digits[0] - b'0') * 10 + (digits[1] - b'0'));
-            let m = i64::from((digits[2] - b'0') * 10 + (digits[3] - b'0'));
+            let h = i64::from((h1 - b'0') * 10 + (h2 - b'0'));
+            let m = i64::from((m1 - b'0') * 10 + (m2 - b'0'));
             if h > 23 || m > 59 {
                 return None;
             }
@@ -194,6 +197,10 @@ mod tests {
             "2026-10-21T08:00:00.Z",
             "2026-10-21T08:00:00+25:00",
             "2026-10-21T08:00:00+1",
+            "2026-10-21T08:00:00+:1000",
+            "2026-10-21T08:00:00+1:000",
+            "2026-10-21T08:00:00+100:0",
+            "2026-10-21T08:00:00+1000:",
             "2026-10-21T08:00:00Zjunk",
             "+026-10-21T08:00:00Z",
             "1969-12-31T23:59:59Z",
@@ -210,5 +217,8 @@ mod tests {
             let us = day * 86_400_000_000 + 12_345;
             assert_eq!(parse_timestamp_us(&format_rfc3339_us(us)), Some(us));
         }
+        // Extreme timestamps still format cleanly without overflowing.
+        let max = format_rfc3339_us(u64::MAX);
+        assert!(max.ends_with('Z'), "{max}");
     }
 }

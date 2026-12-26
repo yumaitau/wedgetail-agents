@@ -41,7 +41,9 @@ pub fn parse_line(line: &[u8]) -> Option<JournalEntry> {
         _ => return None,
     };
     let ts_us = match obj.get("__REALTIME_TIMESTAMP")? {
-        Value::String(s) => s.parse().ok()?,
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse().ok()?
+        }
         _ => return None,
     };
     let mut fields = Map::new();
@@ -62,9 +64,12 @@ pub fn parse_line(line: &[u8]) -> Option<JournalEntry> {
 fn field_value(value: Value) -> Option<Value> {
     match value {
         Value::String(s) => Some(Value::String(cut(s))),
-        Value::Array(items) if items.iter().all(|v| v.as_u64().is_some_and(|n| n <= 255)) => {
+        Value::Array(items)
+            if !items.is_empty() && items.iter().all(|v| v.as_u64().is_some_and(|n| n <= 255)) =>
+        {
             let bytes: Vec<u8> = items
                 .iter()
+                .take(MAX_LINE_BYTES)
                 .filter_map(Value::as_u64)
                 .map(|n| n as u8)
                 .collect();
@@ -233,10 +238,11 @@ mod tests {
 
     #[test]
     fn binary_and_repeated_fields() {
-        let line = br#"{"__CURSOR":"c","__REALTIME_TIMESTAMP":"1","MESSAGE":[104,105,255],"_COMM":["a","b"]}"#;
+        let line = br#"{"__CURSOR":"c","__REALTIME_TIMESTAMP":"1","MESSAGE":[104,105,255],"_COMM":["a","b"],"SYSLOG_IDENTIFIER":[]}"#;
         let entry = parse_line(line).expect("entry");
         assert_eq!(entry.fields["MESSAGE"], "hi\u{fffd}");
         assert_eq!(entry.fields["_COMM"], serde_json::json!(["a", "b"]));
+        assert!(!entry.fields.contains_key("SYSLOG_IDENTIFIER"));
     }
 
     #[test]
@@ -248,6 +254,7 @@ mod tests {
             b"{}",
             br#"{"__CURSOR":"c"}"#,
             br#"{"__CURSOR":"c","__REALTIME_TIMESTAMP":"-1"}"#,
+            br#"{"__CURSOR":"c","__REALTIME_TIMESTAMP":"+1"}"#,
             br#"{"__CURSOR":"c","__REALTIME_TIMESTAMP":1}"#,
             br#"{"__CURSOR":1,"__REALTIME_TIMESTAMP":"1"}"#,
             br#"{"__CURSOR":"","__REALTIME_TIMESTAMP":"1"}"#,

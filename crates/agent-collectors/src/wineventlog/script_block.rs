@@ -67,7 +67,14 @@ impl ScriptBlocks {
         };
         let mut out = Vec::new();
         let idx = match self.pending.iter().position(|p| p.id == fragment.id) {
-            Some(idx) => idx,
+            Some(idx) => {
+                if fragment.total != self.pending[idx].total
+                    || fragment.number > self.pending[idx].total
+                {
+                    return out;
+                }
+                idx
+            }
             None => {
                 if self.pending.len() >= MAX_PENDING {
                     out.push(self.pending.remove(0).finish());
@@ -167,7 +174,12 @@ fn take_fragment(event: &mut RawEvent) -> Option<Fragment> {
         return None;
     }
     let data = event.fields.get_mut("EventData")?.as_object_mut()?;
-    let number = |key: &str| data.get(key)?.as_str()?.trim().parse::<u32>().ok();
+    let number = |key: &str| {
+        let s = data.get(key)?.as_str()?.trim();
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+    };
     let (number, total) = (number("MessageNumber")?, number("MessageTotal")?);
     if !(2..=MAX_PARTS).contains(&total) || !(1..=total).contains(&number) {
         return None;
@@ -307,6 +319,8 @@ mod tests {
             ("x", "3"),
             ("1", "99999"),
             ("1", "-2"),
+            ("+1", "3"),
+            ("1", "+3"),
         ] {
             let mut e = part("{a}", 1, 3, "x");
             e.fields["EventData"]["MessageNumber"] = json!(number);
@@ -397,5 +411,24 @@ mod tests {
         assert_eq!(out[0].fields["EventData"]["ScriptBlockId"], "{0}");
         assert_eq!(out[0].attrs["truncated"], true);
         assert_eq!(blocks.pending.len(), MAX_PENDING);
+    }
+
+    #[test]
+    fn mismatched_total_for_pending_block_is_ignored() {
+        let mut blocks = ScriptBlocks::default();
+        let now = Instant::now();
+        assert!(blocks.push(part("{a}", 1, 3, "p1"), now).is_empty());
+        // Conflicting total for the same ScriptBlockId must not corrupt or complete it.
+        assert!(blocks.push(part("{a}", 2, 2, "bad"), now).is_empty());
+        assert!(blocks.push(part("{a}", 4, 5, "bad2"), now).is_empty());
+        assert!(blocks.push(part("{a}", 2, 3, "p2"), now).is_empty());
+        let out = blocks.push(part("{a}", 3, 3, "p3"), now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(text(&out[0]), "p1p2p3");
+        assert_eq!(
+            out[0].attrs["script_block_parts"],
+            json!({"received": 3, "total": 3})
+        );
+        assert!(blocks.is_idle());
     }
 }

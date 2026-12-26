@@ -430,7 +430,9 @@ fn finish(record: &mut Option<Record>, table: &EventTable, filter: &EventFilter,
         }
     }
     out.records.push(BsmRecord {
-        ts_us: secs.saturating_mul(1_000_000) + msec.min(999) * 1000,
+        ts_us: secs
+            .saturating_mul(1_000_000)
+            .saturating_add(msec.min(999) * 1000),
         fields,
         truncated: r.truncated,
     });
@@ -484,6 +486,8 @@ mod collector {
     pub const AUDIT_DIR: &str = "/var/audit";
     pub const AUDIT_EVENT: &str = "/etc/security/audit_event";
     const PRAUDIT: &str = "/usr/sbin/praudit";
+    /// Largest `/etc/security/audit_event` file read.
+    const MAX_EVENT_FILE_BYTES: u64 = 4 * 1024 * 1024;
     /// Bytes of trail read per `praudit` run.
     const CHUNK_BYTES: usize = 512 * 1024;
     /// Largest `praudit` output read for one chunk.
@@ -528,6 +532,7 @@ mod collector {
         filter: EventFilter,
         dir: PathBuf,
         event_file: PathBuf,
+        praudit: PathBuf,
         table: EventTable,
         trail: Option<Trail>,
         /// `current` moved on and the old trail has been read once more since.
@@ -552,11 +557,18 @@ mod collector {
                 filter,
                 dir,
                 event_file,
+                praudit: PathBuf::from(PRAUDIT),
                 table: EventTable::default(),
                 trail: None,
                 rotation_drained: false,
                 buf: Vec::new(),
             }
+        }
+
+        #[cfg(test)]
+        pub(super) fn with_praudit(mut self, praudit: PathBuf) -> Self {
+            self.praudit = praudit;
+            self
         }
 
         /// The active trail file, `current` resolved.
@@ -610,11 +622,15 @@ mod collector {
             self.buf.resize(CHUNK_BYTES, 0);
             let mut filled = 0;
             while filled < self.buf.len() {
-                let n = trail.file.read(&mut self.buf[filled..])?;
-                if n == 0 {
-                    break;
+                match trail.file.read(&mut self.buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = trail.file.seek(SeekFrom::Start(trail.offset));
+                        return Err(e.into());
+                    }
                 }
-                filled += n;
             }
             let (table, filter) = (&self.table, &self.filter);
             let frames = frame_records(&self.buf[..filled], max_events.max(1), |event| {
@@ -627,13 +643,26 @@ mod collector {
                     frames.skipped
                 );
             }
+            // Convert before advancing the trail offset so a transient `praudit` failure
+            // retries the same records instead of permanently skipping them.
+            let xml = if frames.records > 0 {
+                match run_praudit(&self.praudit, &frames.data) {
+                    Ok(xml) => Some(xml),
+                    Err(e) => {
+                        let _ = trail.file.seek(SeekFrom::Start(trail.offset));
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
             // Leave the file positioned just after what was used.
-            trail.offset += frames.consumed as u64;
-            trail.file.seek(SeekFrom::Start(trail.offset))?;
-            if frames.records == 0 {
+            let next_offset = trail.offset + frames.consumed as u64;
+            trail.file.seek(SeekFrom::Start(next_offset))?;
+            trail.offset = next_offset;
+            let Some(xml) = xml else {
                 return Ok(frames.consumed > 0);
-            }
-            let xml = run_praudit(&frames.data)?;
+            };
             let parsed = parse_praudit(&xml, &self.table, &self.filter);
             if parsed.errors > 0 {
                 log::warn!(
@@ -670,16 +699,21 @@ mod collector {
     }
 
     /// `praudit -x -r` over `data`, fed on stdin.
-    fn run_praudit(data: &[u8]) -> Result<String, CollectorError> {
-        let mut child = Command::new(PRAUDIT)
+    fn run_praudit(praudit: &Path, data: &[u8]) -> Result<String, CollectorError> {
+        let mut child = Command::new(praudit)
             .args(["-x", "-r"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| CollectorError(format!("cannot start {PRAUDIT}: {e}")))?;
+            .map_err(|e| CollectorError(format!("cannot start {}: {e}", praudit.display())))?;
         let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(CollectorError(format!("{PRAUDIT}: no stdin/stdout pipe")));
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CollectorError(format!(
+                "{}: no stdin/stdout pipe",
+                praudit.display()
+            )));
         };
         let mut out = Vec::new();
         // Write on another thread so a full stdout pipe cannot deadlock the two.
@@ -687,8 +721,14 @@ mod collector {
             s.spawn(move || {
                 let _ = stdin.write_all(data);
             });
-            stdout.take(MAX_OUTPUT_BYTES).read_to_end(&mut out)
+            let mut limited = stdout.take(MAX_OUTPUT_BYTES);
+            let res = limited.read_to_end(&mut out);
+            drop(limited);
+            res
         });
+        if out.len() as u64 >= MAX_OUTPUT_BYTES || read.is_err() {
+            let _ = child.kill();
+        }
         // praudit exits 1 even after a clean read to the end of its input, so the status says
         // nothing; a record it could not decode shows up as unconverted XML instead.
         let _ = child.wait();
@@ -703,7 +743,7 @@ mod collector {
         }
 
         fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
-            let text = fs::read_to_string(&self.event_file)
+            let text = crate::read_bounded(&self.event_file, MAX_EVENT_FILE_BYTES)
                 .map_err(|e| CollectorError(format!("{}: {e}", self.event_file.display())))?;
             self.table = EventTable::parse(&text);
             let current = self.current()?;
