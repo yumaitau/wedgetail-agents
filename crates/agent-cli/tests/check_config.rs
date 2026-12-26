@@ -239,3 +239,26 @@ fn check_config_surfaces_warnings_and_status_detects_stale_state() {
     assert_eq!(parsed["stale"], false);
     assert_eq!(parsed["agent_state"], "stopped");
 }
+
+#[test]
+fn check_config_accepts_bare_relative_config_filename() {
+    let dir = setup("bare-name");
+    let etc = dir.0.join("etc");
+    let log = dir.0.join("app.log");
+    std::fs::write(
+        etc.join("agent.toml"),
+        main_config(&dir.0)
+            + &format!("[[rule]]\nid = \"app\"\ntype = \"file\"\npaths = [{log:?}]\n"),
+    )
+    .expect("write");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_wedgetail-agent"))
+        .current_dir(&etc)
+        .args(["check-config", "--config", "agent.toml"])
+        .output()
+        .expect("run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("OK"), "{stdout}");
+}

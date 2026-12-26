@@ -89,6 +89,9 @@ pub fn glob_root(pattern: &Path) -> PathBuf {
 /// Whether `path` is `dir` or inside it, comparing components (case-insensitively on
 /// Windows, treating `\\?\` verbatim prefixes equivalently to normal paths).
 pub fn is_within(path: &Path, dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
     if cfg!(windows) {
         normalise_windows_path(path).starts_with(normalise_windows_path(dir))
     } else {
@@ -207,6 +210,7 @@ mod tests {
             &abs("/var/lib/wt")
         ));
         assert!(!is_within(&abs("/var/lib/wt2/x"), &abs("/var/lib/wt")));
+        assert!(!is_within(&abs("/var/log/app.log"), Path::new("")));
         if cfg!(windows) {
             assert!(is_within(
                 Path::new(r"C:\ProgramData\WEDGETAIL\state\x"),

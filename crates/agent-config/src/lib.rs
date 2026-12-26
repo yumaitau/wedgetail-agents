@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -835,7 +837,10 @@ impl AgentConfig {
     /// [`load`](Self::load) with a given preset registry and OS (tests, tools).
     pub fn load_with(path: &Path, registry: &[Preset], os: &str) -> Result<Self, ConfigError> {
         let text = read_bounded(path)?;
-        let config_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let config_dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
         let mut rule_texts = Vec::new();
         for file in rule_files(&config_dir.join("rules.d"))? {
             let text = read_bounded(&file)?;
@@ -1232,11 +1237,24 @@ fn check_range(name: &str, value: u64, min: u64, max: u64) -> Result<(), String>
 }
 
 fn read_bounded(path: &Path) -> Result<String, ConfigError> {
-    let meta = std::fs::metadata(path).map_err(|e| ConfigError::in_file(path, e.to_string()))?;
+    let file = File::open(path).map_err(|e| ConfigError::in_file(path, e.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ConfigError::in_file(path, e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ConfigError::in_file(path, "not a regular file"));
+    }
     if meta.len() > MAX_CONFIG_FILE_BYTES {
         return Err(ConfigError::in_file(path, "file is larger than 1 MiB"));
     }
-    std::fs::read_to_string(path).map_err(|e| ConfigError::in_file(path, e.to_string()))
+    let mut text = String::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| ConfigError::in_file(path, e.to_string()))?;
+    if text.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(ConfigError::in_file(path, "file is larger than 1 MiB"));
+    }
+    Ok(text)
 }
 
 /// `*.toml` files in `dir`, in lexical (byte-wise) file name order.
@@ -1252,14 +1270,14 @@ fn rule_files(dir: &Path) -> Result<Vec<PathBuf>, ConfigError> {
             .map_err(|e| ConfigError::in_file(dir, e.to_string()))?
             .path();
         if path.extension().is_some_and(|ext| ext == "toml") && path.is_file() {
+            if files.len() >= MAX_RULE_FILES {
+                return Err(ConfigError::in_file(
+                    dir,
+                    format!("more than {MAX_RULE_FILES} rule files"),
+                ));
+            }
             files.push(path);
         }
-    }
-    if files.len() > MAX_RULE_FILES {
-        return Err(ConfigError::in_file(
-            dir,
-            format!("more than {MAX_RULE_FILES} rule files"),
-        ));
     }
     files.sort();
     Ok(files)
