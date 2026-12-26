@@ -240,14 +240,16 @@ fn hostile_xml() {
     let p = parse_praudit(&xml, &table, &EventFilter::default());
     assert_eq!((p.records.len(), p.errors), (1, 1));
 
-    // No time, a bad time, no event: counted, not sent.
+    // No time, a bad time, leading '+', no event: counted, not sent.
     let xml = doc(concat!(
         r#"<record version="11" event="45028" modifier="0" ><text>x</text></record>"#,
         r#"<record version="11" event="45028" time="soon" ></record>"#,
+        r#"<record version="11" event="45028" time="+1" ></record>"#,
+        r#"<record version="11" event="+45028" time="1" ></record>"#,
         r#"<record version="11" time="1" ></record>"#,
     ));
     let p = parse_praudit(&xml, &table, &EventFilter::default());
-    assert_eq!((p.records.len(), p.errors), (0, 3));
+    assert_eq!((p.records.len(), p.errors), (0, 5));
 
     // Environment variables: names only, values never leave the host.
     let xml = doc(&format!(

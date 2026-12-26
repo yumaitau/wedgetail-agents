@@ -135,6 +135,18 @@ pub fn plist_string(text: &str, key: &str) -> Option<String> {
     Some(value.chars().take(64).collect())
 }
 
+/// Format Windows `ProductName` and optional `CurrentBuildNumber`, capped at 128 characters.
+pub fn format_windows_version(name: &str, build: &str) -> String {
+    let name = name.trim();
+    let build = build.trim();
+    let text = if build.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} (build {build})")
+    };
+    text.chars().take(128).collect()
+}
+
 #[cfg(windows)]
 fn os_version() -> Option<String> {
     let key = windows_registry::LOCAL_MACHINE
@@ -142,7 +154,8 @@ fn os_version() -> Option<String> {
         .ok()?;
     let name = key.get_string("ProductName").ok()?;
     let build = key.get_string("CurrentBuildNumber").unwrap_or_default();
-    Some(format!("{name} (build {build})"))
+    let version = format_windows_version(&name, &build);
+    (!version.is_empty()).then_some(version)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -349,6 +362,19 @@ mod tests {
         // CI runners and developer machines all have one; the value is never printed.
         let id = machine_id().expect("machine id");
         assert!(!id.is_empty() && id.len() <= 36);
+    }
+
+    #[test]
+    fn windows_version_formatting() {
+        assert_eq!(
+            format_windows_version("Windows Server 2025 Standard", "26100"),
+            "Windows Server 2025 Standard (build 26100)"
+        );
+        assert_eq!(
+            format_windows_version("Windows Server 2025", "  "),
+            "Windows Server 2025"
+        );
+        assert_eq!(format_windows_version(&"x".repeat(200), "1").len(), 128);
     }
 
     #[test]

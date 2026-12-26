@@ -183,9 +183,10 @@ impl Collector for Lastlog {
     }
 
     fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
-        if let Some(Checkpoint::Lastlog { mtime_us }) = checkpoint {
-            self.summarised_mtime = Some(mtime_us);
-        }
+        self.summarised_mtime = match checkpoint {
+            Some(Checkpoint::Lastlog { mtime_us }) => Some(mtime_us),
+            _ => None,
+        };
         self.next_check = Instant::now();
         Ok(())
     }

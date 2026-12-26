@@ -127,9 +127,9 @@ fn put_pri(fields: &mut Map<String, Value>, pri: &str) -> Option<()> {
 
 static RFC3164: LazyLock<Regex> = LazyLock::new(|| {
     builtin(concat!(
-        r"(?s)^(?:<(?P<pri>\d{1,3})>)?",
-        r"(?P<timestamp>[A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2}",
-        r"|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2}))",
+        r"(?s)^(?:<(?P<pri>[0-9]{1,3})>)?",
+        r"(?P<timestamp>[A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2}",
+        r"|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:?[0-9]{2}))",
         r" +(?P<hostname>\S+) +(?P<rest>.*)$",
     ))
 });
@@ -471,7 +471,7 @@ static ACCESS_LOG: LazyLock<Regex> = LazyLock::new(|| {
     builtin(concat!(
         r#"^(?P<remote_addr>\S+) (?P<ident>\S+) (?P<remote_user>\S+) "#,
         r#"\[(?P<time_local>[^\]]{1,64})\] "#,
-        r#""(?P<request>(?:[^"\\]|\\.)*)" (?P<status>\d{3}) (?P<bytes>\d+|-) "#,
+        r#""(?P<request>(?:[^"\\]|\\.)*)" (?P<status>[0-9]{3}) (?P<bytes>[0-9]+|-) "#,
         r#""(?P<referer>(?:[^"\\]|\\.)*)" "(?P<user_agent>(?:[^"\\]|\\.)*)""#,
     ))
 });
@@ -560,6 +560,18 @@ mod tests {
         );
         assert_eq!(
             parse(ParserKind::SyslogRfc5424, "<14>+1 - - - - - - hello"),
+            None
+        );
+        // Non-ASCII digits must not match built-in syslog or access-log numeric fields.
+        assert_eq!(
+            parse(ParserKind::SyslogRfc3164, "Oct ٢١ 08:00:00 host sshd: hi"),
+            None
+        );
+        assert_eq!(
+            parse(
+                ParserKind::NginxCombined,
+                r#"192.0.2.1 - - [21/Oct/2026:08:00:00 +0000] "GET / HTTP/1.1" ٢٠٠ 10 "-" "-""#
+            ),
             None
         );
         assert_eq!(parse(ParserKind::Logfmt, r#"a="foo"bar"#), None);

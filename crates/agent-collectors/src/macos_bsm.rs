@@ -28,8 +28,9 @@ pub const MAX_RECORD_BYTES: usize = 256 * 1024;
 /// the event is marked `attrs.truncated`, so a huge command line cannot push the event over
 /// the agent's event size limit and get it dropped whole.
 const MAX_RECORD_STRING_BYTES: usize = 128 * 1024;
-/// Most tokens and most `exec_args`/`exec_env` entries kept per record.
+/// Most tokens, attributes per element and `exec_args`/`exec_env` entries kept per record.
 const MAX_TOKENS: usize = 256;
+const MAX_ATTRS: usize = 64;
 const MAX_ARGS: usize = 1024;
 
 const HEADER_TOKENS: [u8; 4] = [0x14, 0x15, 0x74, 0x79];
@@ -277,6 +278,7 @@ pub fn parse_praudit(xml: &str, table: &EventTable, filter: &EventFilter) -> Par
 
 fn attrs(e: &BytesStart<'_>) -> Vec<(String, String)> {
     e.attributes()
+        .take(MAX_ATTRS)
         .filter_map(Result::ok)
         .filter_map(|a| {
             let key = a.key.as_ref().replace('-', "_");
@@ -284,6 +286,18 @@ fn attrs(e: &BytesStart<'_>) -> Vec<(String, String)> {
             Some((key, value.into_owned()))
         })
         .collect()
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+fn parse_ascii_u32(s: &str) -> Option<u32> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
 }
 
 fn open(record: &mut Option<Record>, depth: usize, e: &BytesStart<'_>) {
@@ -355,12 +369,9 @@ fn finish(record: &mut Option<Record>, table: &EventTable, filter: &EventFilter,
             .find(|(key, _)| key == k)
             .map(|(_, v)| v.trim())
     };
-    let secs = attr("time").and_then(|t| t.parse::<u64>().ok());
-    let msec = attr("msec")
-        .and_then(|t| t.parse::<u64>().ok())
-        .unwrap_or(0);
-    let (Some(secs), Some(event_id)) = (secs, attr("event").and_then(|e| e.parse::<u32>().ok()))
-    else {
+    let secs = attr("time").and_then(parse_ascii_u64);
+    let msec = attr("msec").and_then(parse_ascii_u64).unwrap_or(0);
+    let (Some(secs), Some(event_id)) = (secs, attr("event").and_then(parse_ascii_u32)) else {
         out.errors += 1;
         return;
     };
@@ -380,7 +391,7 @@ fn finish(record: &mut Option<Record>, table: &EventTable, filter: &EventFilter,
         "classes".into(),
         Value::Array(event_classes.into_iter().map(Value::String).collect()),
     );
-    if let Some(m) = attr("modifier").and_then(|m| m.parse::<u64>().ok()) {
+    if let Some(m) = attr("modifier").and_then(parse_ascii_u64) {
         fields.insert("modifier".into(), Value::from(m));
     }
     for token in r.tokens {
