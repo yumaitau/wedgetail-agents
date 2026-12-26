@@ -139,6 +139,17 @@ fn rejects_plain_http_and_odd_endpoints() {
     for endpoint in [
         "http://ingest.example.com",
         "https://",
+        "https://:8443",
+        "https://ingest.example.com:",
+        "https://ingest.example.com:0",
+        "https://ingest.example.com:+443",
+        "https://ingest.example.com:70000",
+        "https://ingest.example.com:abc",
+        "https://[::1",
+        "https://[]",
+        "https://[not-ipv6]:8443",
+        "https://[2001:db8::1]extra",
+        "https://a:b:c",
         "https://user:pw@ingest.example.com",
         "https://ingest.example.com/?x=1",
         "https://ingest.example.com/#x",
@@ -149,6 +160,9 @@ fn rejects_plain_http_and_odd_endpoints() {
     }
     assert!(validate_endpoint("https://ingest-01.example.net").is_ok());
     assert!(validate_endpoint("https://ingest.example.com:8443/base").is_ok());
+    assert!(validate_endpoint("https://[2001:db8::1]").is_ok());
+    assert!(validate_endpoint("https://[2001:db8::1]:8443/ingest").is_ok());
+    assert!(validate_endpoint("https://192.0.2.10:8443").is_ok());
 }
 
 #[test]
@@ -848,5 +862,91 @@ fn disable_rules_also_disables_rules_under_the_id() {
         enabled,
         [("app", false), ("app.journald", false), ("apple", true)]
     );
+    assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+}
+
+#[test]
+fn validates_state_dir_limits_and_reports_all_problems_together() {
+    for (toml_value, want) in [
+        (r#""""#, "absolute path"),
+        (r#""relative/state""#, "absolute path"),
+        (r#""/var/lib/../state""#, ". or .."),
+        (r#""/var/lib/wt\u0007""#, "control characters"),
+    ] {
+        let err = load_text(&format!(
+            "[agent]\nendpoint = \"https://ingest.example.com\"\nstate_dir = {toml_value}\npresets = []\n"
+        ))
+        .expect_err(toml_value)
+        .to_string();
+        assert!(
+            err.contains("agent.toml:3: state_dir") && err.contains(want),
+            "{toml_value}: {err}"
+        );
+    }
+
+    // Setting endpoint twice still validates the rest of the file in the same pass.
+    let err = load_text(
+        "endpoint = \"https://a.example.com\"\n[agent]\nendpoint = \"https://b.example.com\"\nbuffer_max_mb = 4\npresets = []\n",
+    )
+    .expect_err("multiple problems")
+    .to_string();
+    assert!(err.contains("endpoint is set twice"), "{err}");
+    assert!(
+        err.contains("buffer_max_mb must be between 16 and 65536"),
+        "{err}"
+    );
+
+    // Compressed batch limit cannot exceed the uncompressed limit, and max_event_bytes is bounded
+    // by both.
+    let err = parse_err(
+        "[limits]\nmax_batch_bytes = 65536\nmax_batch_uncompressed_bytes = 32768\nmax_event_bytes = 16384\n",
+    );
+    assert!(
+        err.contains("limits.max_batch_bytes (65536) must not exceed limits.max_batch_uncompressed_bytes (32768)"),
+        "{err}"
+    );
+    let err = parse_err(
+        "[limits]\nmax_batch_bytes = 16384\nmax_batch_uncompressed_bytes = 16384\nmax_event_bytes = 32768\n",
+    );
+    assert!(err.contains("limits.max_event_bytes"), "{err}");
+
+    // journald matches are capped at 64.
+    let many_matches: Vec<String> = (0..65)
+        .map(|i| format!("\"SYSLOG_IDENTIFIER=s{i}\""))
+        .collect();
+    let err = parse_err(&typed_rule(
+        "journald",
+        &format!("matches = [{}]", many_matches.join(", ")),
+    ));
+    assert!(err.contains("at most 64 matches"), "{err}");
+}
+
+#[test]
+fn warns_on_shadowed_event_ids_and_oversize_max_line_bytes() {
+    let config = parse_ok(&typed_rule(
+        "wineventlog",
+        "event_ids = [4624]\nxpath = \"*[System[(EventID=4624)]]\"",
+    ));
+    assert!(
+        config
+            .warnings
+            .iter()
+            .any(|w| w.contains("event_ids is ignored when xpath is set")),
+        "{:?}",
+        config.warnings
+    );
+
+    let config = parse_ok(&file_rule("max_line_bytes = 524288"));
+    assert!(
+        config
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_line_bytes (524288) exceeds limits.max_event_bytes (262144)")),
+        "{:?}",
+        config.warnings
+    );
+
+    // Disabled rules do not emit these warnings.
+    let config = parse_ok(&file_rule("enabled = false\nmax_line_bytes = 524288"));
     assert!(config.warnings.is_empty(), "{:?}", config.warnings);
 }
