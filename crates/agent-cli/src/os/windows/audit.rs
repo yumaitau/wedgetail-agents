@@ -43,7 +43,7 @@ fn auditpol() -> Result<String, String> {
             .unwrap_or("no output");
         return Err(format!(
             "auditpol failed: {}",
-            reason.chars().take(200).collect::<String>()
+            agent_core::telemetry::sanitise_text(reason, 200)
         ));
     }
     Ok(stdout)

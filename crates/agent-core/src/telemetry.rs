@@ -19,7 +19,7 @@ const MAX_ERROR_CHARS: usize = 512;
 
 /// Make untrusted error text safe for single-line logs and `status.json`: replace line breaks
 /// and tabs with spaces, drop other control characters (including ANSI escapes) and cap length.
-pub(crate) fn sanitise_text(text: &str, max_chars: usize) -> String {
+pub fn sanitise_text(text: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max_chars));
     let mut count = 0;
     for ch in text.chars() {

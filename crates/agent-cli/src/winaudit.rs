@@ -292,8 +292,8 @@ pub fn parse_auditpol(csv: &str) -> Result<BTreeMap<String, Row>, String> {
         rows.insert(
             fields[i].trim().to_ascii_uppercase(),
             Row {
-                name: name.trim().chars().take(128).collect(),
-                setting_text: setting.trim().chars().take(64).collect(),
+                name: agent_core::telemetry::sanitise_text(name.trim(), 128),
+                setting_text: agent_core::telemetry::sanitise_text(setting.trim(), 64),
                 setting: Setting::parse(setting),
             },
         );
@@ -419,10 +419,24 @@ pub fn format_report(w: &Value) -> String {
         if off.is_empty() && unknown.is_empty() {
             lines.push("  audit policy: every recommended subcategory is on".into());
         } else {
+            let plural = |n: usize| {
+                if n == 1 {
+                    "subcategory"
+                } else {
+                    "subcategories"
+                }
+            };
+            let summary = match (off.len(), unknown.len()) {
+                (1, 0) => "1 recommended subcategory is off".to_owned(),
+                (n, 0) => format!("{n} recommended subcategories are off"),
+                (0, u) => format!("{u} recommended {} could not be verified", plural(u)),
+                (1, u) => format!("1 recommended subcategory is off, {u} could not be verified"),
+                (n, u) => {
+                    format!("{n} recommended subcategories are off, {u} could not be verified")
+                }
+            };
             lines.push(format!(
-                "  audit policy: {} recommended subcategories are off \
-                 (presets/windows/recommended-audit-policy.md):",
-                off.len() + unknown.len()
+                "  audit policy: {summary} (presets/windows/recommended-audit-policy.md):"
             ));
             for r in off.iter().chain(&unknown) {
                 let have = r["setting"].as_str().unwrap_or("not listed");
@@ -593,6 +607,30 @@ mod tests {
         assert!(unknown.iter().any(|r| r["setting"] == "Erfolg und Fehler"));
         assert!(unknown.iter().any(|r| r["setting"].is_null()));
         assert_eq!(w["process_command_line"], Value::Null);
+        let text = format_report(&w);
+        assert!(text.contains("could not be verified"), "{text}");
+        assert!(!text.contains("are off"), "{text}");
+
+        // Control characters in auditpol output are stripped.
+        let ctrl =
+            "M,System,Logon\x1b[31m,{0CCE9215-69AE-11D9-BED3-505054503030},Custom\x1b[0m\tVal,\n";
+        let rows = parse_auditpol(ctrl).expect("parses");
+        let row = &rows["{0CCE9215-69AE-11D9-BED3-505054503030}"];
+        assert!(!row.name.chars().any(char::is_control), "{:?}", row.name);
+        assert!(
+            !row.setting_text.chars().any(char::is_control),
+            "{:?}",
+            row.setting_text
+        );
+
+        // Mixed off and unrecognised subcategories are both counted accurately.
+        let mixed = "M,System,Logon,{0CCE9215-69AE-11D9-BED3-505054503030},No Auditing,\n";
+        let w = report(Ok(mixed), None, &[], &presets(&["windows-security"]));
+        let text = format_report(&w);
+        assert!(
+            text.contains("1 recommended subcategory is off, 14 could not be verified"),
+            "{text}"
+        );
 
         for bad in [
             "",

@@ -4,7 +4,7 @@
 // and file ACL FFI.
 #![deny(unsafe_code)]
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -67,6 +67,8 @@ Reloading the configuration (an invalid one is reported and the running one kept
 
 /// Age in seconds after which a running `status.json` is considered stale.
 const STALE_STATUS_SECS: u64 = 30;
+/// Largest `status.json` read by `wedgetail-agent status`.
+const MAX_STATUS_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct Args {
@@ -172,7 +174,9 @@ fn main() -> ExitCode {
             logger::init_stderr();
             run(&config_path).map(|()| ExitCode::SUCCESS)
         }
-        "enrol" | "enroll" => enrol_command(&config_path, &args).map(|()| ExitCode::SUCCESS),
+        "enrol" | "enroll" => {
+            enrol_command(&config_path, explicit_config, &args).map(|()| ExitCode::SUCCESS)
+        }
         "check-config" => check_config(&config_path, args.json),
         "list-presets" => list_presets(args.json).map(|()| ExitCode::SUCCESS),
         "status" => status(&config_path, explicit_config, args.json).map(|()| ExitCode::SUCCESS),
@@ -249,7 +253,7 @@ fn credential_store(_state_dir: &Path) -> Arc<dyn CredentialStore> {
     Arc::new(keychain::KeychainCredential::system())
 }
 
-fn enrol_command(config_path: &Path, args: &Args) -> Result<(), String> {
+fn enrol_command(config_path: &Path, explicit_config: bool, args: &Args) -> Result<(), String> {
     let config = AgentConfig::load(config_path);
     let (endpoint, state_dir) = match (&args.endpoint, config) {
         (Some(endpoint), Ok(config)) => {
@@ -265,10 +269,17 @@ fn enrol_command(config_path: &Path, args: &Args) -> Result<(), String> {
             }
             (endpoint, config.state_dir)
         }
-        (Some(endpoint), Err(_)) => (
-            endpoint.trim_end_matches('/').to_owned(),
-            agent_config::paths::default_state_dir(),
-        ),
+        (Some(endpoint), Err(e)) => {
+            let default_dir = agent_config::paths::default_state_dir();
+            if explicit_config {
+                warn(&format!(
+                    "cannot load {}: {e}; using default state directory {}",
+                    config_path.display(),
+                    default_dir.display()
+                ));
+            }
+            (endpoint.trim_end_matches('/').to_owned(), default_dir)
+        }
         (None, Ok(config)) => (config.endpoint_base().to_owned(), config.state_dir),
         (None, Err(e)) => {
             return Err(format!(
@@ -569,12 +580,15 @@ fn status(config_path: &Path, explicit_config: bool, json: bool) -> Result<(), S
         out(&enrol::format_status(&enrolment));
     }
     let path = state_dir.join(STATUS_FILE);
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "cannot read {} ({e}); is the agent running, and are you root or an administrator?",
-            path.display()
-        )
-    })?;
+    let mut text = String::new();
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(MAX_STATUS_BYTES).read_to_string(&mut text))
+        .map_err(|e| {
+            format!(
+                "cannot read {} ({e}); is the agent running, and are you root or an administrator?",
+                path.display()
+            )
+        })?;
     let mut s: Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let now_us = time::now_us();

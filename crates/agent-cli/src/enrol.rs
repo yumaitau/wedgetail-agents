@@ -4,9 +4,10 @@
 //! echo, never from the command line (other users can see arguments in the process list, and
 //! they end up in shell history).
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_core::credential::{CredentialStore, Secret, is_enrolment_token};
 use agent_core::enrolment::{ApiError, Client, EnrolRequest, EnrolmentInfo, now_s, rfc3339};
@@ -41,20 +42,20 @@ pub fn read_token(
     stdin_is_terminal: bool,
     prompt: &mut dyn FnMut() -> io::Result<String>,
 ) -> Result<Secret, String> {
-    let env = env.filter(|v| !v.trim().is_empty());
+    let env = env.filter(|v| !v.trim().is_empty()).map(Secret::new);
     let raw = if force_stdin || (env.is_none() && !stdin_is_terminal) {
         let mut text = String::new();
         stdin
             .take(MAX_TOKEN_INPUT)
             .read_to_string(&mut text)
             .map_err(|e| format!("cannot read the enrolment token from standard input: {e}"))?;
-        text
+        Secret::new(text)
     } else if let Some(value) = env {
         value
     } else {
-        prompt().map_err(|e| format!("cannot read the enrolment token: {e}"))?
+        Secret::new(prompt().map_err(|e| format!("cannot read the enrolment token: {e}"))?)
     };
-    let token = raw.trim();
+    let token = raw.expose().trim();
     if token.is_empty() {
         return Err(format!(
             "no enrolment token: pipe it on standard input or set {TOKEN_ENV}"
@@ -135,16 +136,23 @@ pub fn enrol(
 /// Fail before using the token if the state directory cannot be written (not root, or the
 /// agent is not installed).
 fn check_writable(state_dir: &Path) -> Result<(), String> {
-    let probe = state_dir.join(".enrol-check");
-    fs::write(&probe, b"")
-        .and_then(|()| fs::remove_file(&probe))
-        .map_err(|e| {
-            format!(
-                "cannot write to {} ({e}). Run enrol as root (sudo) or an elevated \
-                 administrator, after installing the agent.",
-                state_dir.display()
-            )
-        })
+    static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let probe = state_dir.join(format!(".enrol-check.{}.{seq}", std::process::id()));
+    let res = match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            fs::remove_file(&probe)
+        }
+        Err(e) => Err(e),
+    };
+    res.map_err(|e| {
+        format!(
+            "cannot write to {} ({e}). Run enrol as root (sudo) or an elevated \
+             administrator, after installing the agent.",
+            state_dir.display()
+        )
+    })
 }
 
 /// The message for a failed enrolment.
@@ -401,6 +409,19 @@ mod tests {
         })
         .expect_err("not writable");
         assert!(err.contains("cannot write to"), "{err}");
+    }
+
+    #[test]
+    fn check_writable_leaves_no_probe_files_behind() {
+        let dir = temp_state("writable");
+        check_writable(&dir).expect("first");
+        check_writable(&dir).expect("second");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("readdir")
+            .filter_map(Result::ok)
+            .collect();
+        assert!(entries.is_empty(), "leftover probe files: {entries:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

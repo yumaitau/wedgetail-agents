@@ -40,6 +40,7 @@ fn service_main(_arguments: Vec<OsString>) {
     if let Err(e) = run_service() {
         log::error!("service failed: {e}");
     }
+    log::logger().flush();
 }
 
 fn status(state: ServiceState, exit: u32) -> ServiceStatus {
