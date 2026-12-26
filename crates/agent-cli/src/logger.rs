@@ -75,7 +75,22 @@ fn init(sink: Sink) {
     }
 }
 
+fn is_agent_target(target: &str) -> bool {
+    matches!(
+        target.split("::").next(),
+        Some("wedgetail_agent" | "agent_cli" | "agent_core" | "agent_collectors" | "agent_config")
+    )
+}
+
 impl Logger {
+    fn should_log(&self, level: Level, target: &str) -> bool {
+        if level > self.level {
+            return false;
+        }
+        // Third-party crates log at debug; keep their info chatter out of service logs.
+        !(level > Level::Warn && !is_agent_target(target) && self.level < LevelFilter::Debug)
+    }
+
     fn write_line(&self, line: &str) {
         let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut *sink {
@@ -117,14 +132,7 @@ impl Log for Logger {
     }
 
     fn log(&self, record: &Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        // Third-party crates log at debug; keep their info chatter out of service logs.
-        if record.level() > Level::Warn
-            && !record.target().starts_with("agent")
-            && self.level < LevelFilter::Debug
-        {
+        if !self.should_log(record.level(), record.target()) {
             return;
         }
         let line = format!(
@@ -162,6 +170,36 @@ mod tests {
         assert_eq!(parse_level("debug"), LevelFilter::Debug);
         assert_eq!(parse_level("TRACE"), LevelFilter::Trace);
         assert_eq!(parse_level("unknown"), LevelFilter::Info);
+    }
+
+    #[test]
+    fn filters_third_party_info_but_keeps_agent_and_cli_info() {
+        assert!(is_agent_target(module_path!()));
+        assert!(is_agent_target("wedgetail_agent"));
+        assert!(is_agent_target("wedgetail_agent::os::windows::service"));
+        assert!(is_agent_target("agent_core::shipper"));
+        assert!(is_agent_target("agent_collectors::file_tail"));
+        assert!(is_agent_target("agent_config"));
+        assert!(!is_agent_target("ureq::unit"));
+        assert!(!is_agent_target("rustls::client"));
+        assert!(!is_agent_target("agentfoo::bar"));
+
+        let info_logger = Logger {
+            level: LevelFilter::Info,
+            sink: Mutex::new(Sink::Stderr),
+        };
+        assert!(info_logger.should_log(Level::Info, "wedgetail_agent"));
+        assert!(info_logger.should_log(Level::Info, "agent_core::agent"));
+        assert!(!info_logger.should_log(Level::Info, "ureq::unit"));
+        assert!(info_logger.should_log(Level::Warn, "ureq::unit"));
+        assert!(!info_logger.should_log(Level::Debug, "wedgetail_agent"));
+
+        let debug_logger = Logger {
+            level: LevelFilter::Debug,
+            sink: Mutex::new(Sink::Stderr),
+        };
+        assert!(debug_logger.should_log(Level::Info, "ureq::unit"));
+        assert!(debug_logger.should_log(Level::Debug, "ureq::unit"));
     }
 
     #[test]

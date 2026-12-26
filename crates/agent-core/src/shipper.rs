@@ -151,6 +151,7 @@ pub struct Shipper {
     backoff: Backoff,
     pending_since: Option<Instant>,
     warned_not_enrolled: bool,
+    last_credential_error: Option<String>,
 }
 
 impl Shipper {
@@ -170,6 +171,7 @@ impl Shipper {
             metrics,
             pending_since: None,
             warned_not_enrolled: false,
+            last_credential_error: None,
         })
     }
 
@@ -280,15 +282,17 @@ impl Shipper {
         }
     }
 
-    /// The credential, or `None` (logged and reported in status) when there is none yet or it
-    /// cannot be read.
+    /// The credential, or `None` (logged once per distinct state and reported in status) when
+    /// there is none yet or it cannot be read.
     fn current_credential(&mut self) -> Option<Secret> {
         match self.credential.credential() {
             Ok(Some(s)) => {
                 self.warned_not_enrolled = false;
+                self.last_credential_error = None;
                 Some(s)
             }
             Ok(None) => {
+                self.last_credential_error = None;
                 if !self.warned_not_enrolled {
                     log::warn!(
                         "not enrolled yet: buffering events until a credential is available"
@@ -299,7 +303,11 @@ impl Shipper {
                 None
             }
             Err(e) => {
-                log::error!("credential: {e}");
+                self.warned_not_enrolled = false;
+                if self.last_credential_error.as_deref() != Some(e.as_str()) {
+                    log::error!("credential: {e}");
+                    self.last_credential_error = Some(e.clone());
+                }
                 self.metrics.ship_error(&format!("credential: {e}"));
                 None
             }
@@ -891,5 +899,56 @@ mod tests {
         assert!(s.ship_once(&buf, &Stop::new()).expect("ship valid"));
         assert_eq!(server.requests().len(), 1);
         assert_eq!(server.requests()[0].lines, records(1..3));
+    }
+
+    #[test]
+    fn unreadable_credential_keeps_buffering_deduplicates_errors_and_recovers() {
+        #[derive(Debug)]
+        struct FlakyCred(Mutex<Option<String>>);
+
+        impl CredentialProvider for FlakyCred {
+            fn credential(&self) -> Result<Option<Secret>, String> {
+                match self.0.lock().expect("lock").as_ref() {
+                    Some(err) => Err(err.clone()),
+                    None => Ok(Some(Secret::new(CRED.into()))),
+                }
+            }
+        }
+
+        let server = Server::start(vec![]);
+        let dir = TempDir::new("ship-cred-err");
+        let buf = filled(&dir, 0..2);
+        let cred = Arc::new(FlakyCred(Mutex::new(Some("permission denied".into()))));
+        let metrics = Arc::new(Metrics::default());
+        let mut opts = ShipperOptions::new(&server.url);
+        opts.flush_interval = Duration::ZERO;
+        let mut s = Shipper::new(opts, cred.clone(), Arc::clone(&metrics)).expect("shipper");
+
+        assert!(!s.ship_once(&buf, &Stop::new()).expect("first err"));
+        assert_eq!(
+            s.last_credential_error.as_deref(),
+            Some("permission denied")
+        );
+        assert!(!s.ship_once(&buf, &Stop::new()).expect("repeat err"));
+        assert_eq!(
+            metrics
+                .last_ship
+                .lock()
+                .expect("lock")
+                .last_error
+                .as_deref(),
+            Some("credential: permission denied")
+        );
+        assert!(server.requests().is_empty());
+        assert_eq!(lock(&buf).pending_records(), 2);
+
+        // Once the credential becomes readable, buffered events ship and the error clears.
+        *cred.0.lock().expect("lock") = None;
+        assert!(s.ship_once(&buf, &Stop::new()).expect("recover"));
+        assert_eq!(s.last_credential_error, None);
+        assert_eq!(metrics.last_ship.lock().expect("lock").last_error, None);
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(server.requests()[0].lines, records(0..2));
+        assert_eq!(lock(&buf).pending_records(), 0);
     }
 }

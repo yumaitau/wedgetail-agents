@@ -231,26 +231,28 @@ impl Agent {
         // later (including checkpoint-only) batches cannot skip the unbuffered events on restart.
         let mut append_failed = vec![false; rule_ids.len()];
         loop {
-            let now = Instant::now();
-            if now >= next_heartbeat {
-                let fields = snapshot(&buffer, &metrics, &host, started, &presets);
-                let line = telemetry::heartbeat_event(fields).to_wire_line();
-                if let Err(e) = buffer
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .append(&[line])
-                {
-                    log::error!("cannot buffer the heartbeat: {e}");
+            if !stop.is_stopped() {
+                let now = Instant::now();
+                if now >= next_heartbeat {
+                    let fields = snapshot(&buffer, &metrics, &host, started, &presets);
+                    let line = telemetry::heartbeat_event(fields).to_wire_line();
+                    if let Err(e) = buffer
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .append(&[line])
+                    {
+                        log::error!("cannot buffer the heartbeat: {e}");
+                    }
+                    next_heartbeat = now + interval;
                 }
-                next_heartbeat = now + interval;
-            }
-            if now >= next_status {
-                let fields = snapshot(&buffer, &metrics, &host, started, &presets);
-                write_status(
-                    &state_dir,
-                    &telemetry::status_json_with_state(&fields, &metrics, "running"),
-                );
-                next_status = now + STATUS_INTERVAL;
+                if now >= next_status {
+                    let fields = snapshot(&buffer, &metrics, &host, started, &presets);
+                    write_status(
+                        &state_dir,
+                        &telemetry::status_json_with_state(&fields, &metrics, "running"),
+                    );
+                    next_status = now + STATUS_INTERVAL;
+                }
             }
             if stop.is_stopped() && collectors_done {
                 break;
@@ -281,8 +283,15 @@ impl Agent {
                         }
                         // Without the checkpoint these events are read again after a restart.
                         Err(e) => {
-                            append_failed[collector] = true;
-                            log::error!("cannot write to the disk buffer: {e}");
+                            if !append_failed[collector] {
+                                append_failed[collector] = true;
+                                log::error!(
+                                    "cannot write to the disk buffer: {e}; pausing checkpoint updates for {} until restart",
+                                    rule_ids[collector]
+                                );
+                            } else {
+                                log::error!("cannot write to the disk buffer: {e}");
+                            }
                         }
                     }
                 }
@@ -291,12 +300,18 @@ impl Agent {
             }
         }
 
-        for handle in collector_threads {
-            let _ = handle.join();
+        for (rule_id, handle) in rule_ids.iter().zip(collector_threads) {
+            if handle.join().is_err() {
+                log::error!("collector thread {rule_id} panicked");
+            }
         }
-        let _ = shipper_thread.join();
-        if let Some(handle) = rotation_thread {
-            let _ = handle.join();
+        if shipper_thread.join().is_err() {
+            log::error!("shipper thread panicked");
+        }
+        if let Some(handle) = rotation_thread
+            && handle.join().is_err()
+        {
+            log::error!("rotation thread panicked");
         }
         let fields = snapshot(&buffer, &metrics, &host, started, &presets);
         write_status(

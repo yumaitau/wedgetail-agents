@@ -8,7 +8,7 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
@@ -106,11 +106,21 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
             continue;
         }
         match arg.as_str() {
-            "--config" => parsed.config = Some(args.next().ok_or("--config needs a path")?.into()),
+            "--config" => {
+                let value = args.next().ok_or("--config needs a path")?;
+                if value.is_empty() {
+                    return Err("--config needs a path".into());
+                }
+                parsed.config = Some(value.into());
+            }
             "--json" => parsed.json = true,
             "--service" => parsed.service = true,
             "--endpoint" => {
-                parsed.endpoint = Some(args.next().ok_or("--endpoint needs a URL")?);
+                let value = args.next().ok_or("--endpoint needs a URL")?;
+                if value.is_empty() {
+                    return Err("--endpoint needs a URL".into());
+                }
+                parsed.endpoint = Some(value);
             }
             "--token-stdin" => parsed.token_stdin = true,
             "--force" => parsed.force = true,
@@ -345,14 +355,34 @@ pub(crate) fn supervise(config_path: &Path, control: &Receiver<Control>) -> Resu
             .join()
             .map_err(|_| "the agent thread panicked".to_owned())?
             .map_err(|e| e.to_string());
-        match next {
+        let mut next = match next {
             None => return result,
             Some(next) => {
                 result?;
-                log::info!("configuration reloaded from {}", config_path.display());
-                agent = next;
+                next
+            }
+        };
+        // Drain control messages that arrived while the previous agent was shutting down so a
+        // queued stop does not launch a doomed generation and back-to-back reloads coalesce.
+        let mut reload_again = false;
+        loop {
+            match control.try_recv() {
+                Ok(Control::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
+                Ok(Control::Reload) => reload_again = true,
+                Err(TryRecvError::Empty) => break,
             }
         }
+        if reload_again {
+            match load(config_path).and_then(build_agent) {
+                Ok(latest) => next = latest,
+                Err(e) => log::error!(
+                    "reload: {} is invalid; keeping the reloaded configuration:\n{e}",
+                    config_path.display()
+                ),
+            }
+        }
+        log::info!("configuration reloaded from {}", config_path.display());
+        agent = next;
     }
 }
 
@@ -580,15 +610,12 @@ fn status(config_path: &Path, explicit_config: bool, json: bool) -> Result<(), S
         out(&enrol::format_status(&enrolment));
     }
     let path = state_dir.join(STATUS_FILE);
-    let mut text = String::new();
-    std::fs::File::open(&path)
-        .and_then(|f| f.take(MAX_STATUS_BYTES).read_to_string(&mut text))
-        .map_err(|e| {
-            format!(
-                "cannot read {} ({e}); is the agent running, and are you root or an administrator?",
-                path.display()
-            )
-        })?;
+    let text = read_status_file(&path).map_err(|e| {
+        format!(
+            "cannot read {} ({e}); is the agent running, and are you root or an administrator?",
+            path.display()
+        )
+    })?;
     let mut s: Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let now_us = time::now_us();
@@ -607,6 +634,23 @@ fn status(config_path: &Path, explicit_config: bool, json: bool) -> Result<(), S
         }
     }
     Ok(())
+}
+
+fn read_status_file(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if meta.len() > MAX_STATUS_BYTES {
+        return Err(std::io::Error::other("file is larger than 1 MiB"));
+    }
+    let mut text = String::new();
+    file.take(MAX_STATUS_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_STATUS_BYTES {
+        return Err(std::io::Error::other("file is larger than 1 MiB"));
+    }
+    Ok(text)
 }
 
 /// Returns how many seconds stale `status.json` is when `agent_state` is not `"stopped"` and
@@ -723,6 +767,7 @@ mod tests {
         assert_eq!(args(&["--version"]).expect("ok").command, "version");
         assert!(args(&["run", "--config"]).is_err());
         assert!(args(&["run", "--config="]).is_err());
+        assert!(args(&["run", "--config", ""]).is_err());
         assert!(args(&["run", "--insecure"]).is_err());
         assert!(args(&["run", "extra"]).is_err());
         let a = args(&[
@@ -736,6 +781,7 @@ mod tests {
         assert!(a.token_stdin && a.force);
         assert!(args(&["enrol", "--endpoint"]).is_err());
         assert!(args(&["enrol", "--endpoint="]).is_err());
+        assert!(args(&["enrol", "--endpoint", ""]).is_err());
 
         // Mismatched command/option combinations are rejected.
         assert!(args(&["run", "--force"]).is_err());
@@ -846,6 +892,50 @@ mod tests {
 
         tx.send(Control::Stop).expect("send");
         supervisor.join().expect("join").expect("clean stop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supervise_honours_stop_queued_behind_reload() {
+        let dir = std::env::temp_dir().join(format!("wt-cli-reload-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc")).expect("mkdir");
+        std::fs::create_dir_all(dir.join("logs")).expect("mkdir");
+        let config = dir.join("etc").join("agent.toml");
+        std::fs::write(&config, config_with_rules(&dir, &["a"])).expect("write");
+
+        let (tx, rx) = mpsc::channel();
+        let supervisor = {
+            let config = config.clone();
+            thread::spawn(move || supervise(&config, &rx))
+        };
+        wait_for_rules(&dir, &["a"]);
+
+        std::fs::write(&config, config_with_rules(&dir, &["a", "b"])).expect("write");
+        tx.send(Control::Reload).expect("reload");
+        tx.send(Control::Stop).expect("stop");
+        supervisor.join().expect("join").expect("clean stop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_status_file_rejects_directories_and_oversize_files() {
+        let dir = std::env::temp_dir().join(format!("wt-cli-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir_err = read_status_file(&dir).expect_err("dir");
+        assert!(
+            dir_err.to_string().contains("not a regular file"),
+            "{dir_err}"
+        );
+
+        let huge = dir.join("huge.json");
+        std::fs::write(&huge, vec![b' '; (MAX_STATUS_BYTES + 1) as usize]).expect("write");
+        let huge_err = read_status_file(&huge).expect_err("oversize");
+        assert!(
+            huge_err.to_string().contains("larger than 1 MiB"),
+            "{huge_err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
