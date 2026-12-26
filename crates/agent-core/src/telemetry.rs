@@ -181,7 +181,17 @@ pub fn heartbeat_event(fields: Map<String, Value>) -> RawEvent {
 
 /// `status.json`: the heartbeat fields plus local-only details.
 pub fn status_json(fields: &Map<String, Value>, metrics: &Metrics) -> Value {
+    status_json_with_state(fields, metrics, "running")
+}
+
+/// `status.json` with an explicit agent lifecycle state (`"running"` or `"stopped"`).
+pub fn status_json_with_state(
+    fields: &Map<String, Value>,
+    metrics: &Metrics,
+    agent_state: &str,
+) -> Value {
     let mut status = fields.clone();
+    status.insert("agent_state".into(), agent_state.into());
     status.insert(
         "updated".into(),
         time::format_rfc3339_us(time::now_us()).into(),
