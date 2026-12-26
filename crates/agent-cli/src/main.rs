@@ -73,7 +73,14 @@ struct Args {
     force: bool,
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let argv: Vec<String> = args.collect();
+    // Check every argument first so a secret passed as an option value (e.g. `--config wge_...`
+    // or `--endpoint wgh_...`) is refused and never echoed in downstream error messages.
+    if argv.iter().any(|arg| enrol::is_secret_arg(arg)) {
+        return Err(enrol::TOKEN_IN_ARGV.into());
+    }
+    let mut args = argv.into_iter();
     let mut parsed = Args::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -87,8 +94,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--force" => parsed.force = true,
             "-h" | "--help" | "help" => parsed.command = "help".into(),
             "-V" | "--version" => parsed.command = "version".into(),
-            // Checked before the generic arms so a secret is never echoed in an error.
-            secret if enrol::is_secret_arg(secret) => return Err(enrol::TOKEN_IN_ARGV.into()),
             flag if flag.starts_with('-') => {
                 let name = flag.split('=').next().unwrap_or(flag);
                 return Err(format!("unknown option {name}"));
@@ -530,15 +535,20 @@ mod tests {
     #[test]
     fn refuses_tokens_in_argv_without_echoing_them() {
         let token = "wge_0123456789az_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO-_";
+        let cred = "wgh_abc123def456_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         for argv in [
             vec!["enrol", "--token", token],
             vec!["enrol", &format!("--token={token}")],
             vec!["enrol", token],
             vec![&format!("--unknown={token}"), "enrol"],
+            vec!["enrol", "--endpoint", token],
+            vec!["run", "--config", cred],
+            vec!["--help", token],
         ] {
             let err = args(&argv).expect_err("refused");
             assert_eq!(err, enrol::TOKEN_IN_ARGV, "{argv:?}");
             assert!(!err.contains(token));
+            assert!(!err.contains(cred));
         }
         let err = args(&["--bogus=secret-value"]).expect_err("unknown");
         assert_eq!(err, "unknown option --bogus");

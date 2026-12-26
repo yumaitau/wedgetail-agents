@@ -16,7 +16,7 @@ use crate::batch::{self, BatchLimits, Oversize};
 use crate::buffer::DiskBuffer;
 use crate::credential::{CredentialProvider, Secret};
 use crate::stop::Stop;
-use crate::telemetry::{AGENT_VERSION, Metrics};
+use crate::telemetry::{AGENT_VERSION, Metrics, sanitise_text};
 
 const EVENTS_PATH: &str = "/v1/agent/events";
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
@@ -104,10 +104,7 @@ pub fn classify(status: u16, retry_after: Option<&str>, body: &str) -> Outcome {
             after: None,
             reason: format!("HTTP {status}: redirects are not followed"),
         },
-        _ => Outcome::Rejected(format!(
-            "HTTP {status}: {}",
-            body.chars().take(200).collect::<String>()
-        )),
+        _ => Outcome::Rejected(format!("HTTP {status}: {}", sanitise_text(body, 200))),
     }
 }
 
@@ -261,11 +258,7 @@ impl Shipper {
                     self.metrics.ship_ok();
                     if !reply.errors.is_empty() || reply.skipped > 0 {
                         let first = reply.errors.first().map(|e| {
-                            format!(
-                                " (record {}: {})",
-                                e.index,
-                                e.reason.chars().take(200).collect::<String>()
-                            )
+                            format!(" (record {}: {})", e.index, sanitise_text(&e.reason, 200))
                         });
                         log::warn!(
                             "batch {id}: {} accepted, {} skipped{}",
@@ -385,7 +378,7 @@ impl Shipper {
             // never includes request headers, so the credential cannot leak into logs.
             Err(e) => Outcome::Retry {
                 after: None,
-                reason: e.to_string(),
+                reason: sanitise_text(&e.to_string(), 512),
             },
         }
     }
@@ -861,6 +854,16 @@ mod tests {
         assert!(matches!(classify(413, None, ""), Outcome::TooLarge));
         assert!(matches!(classify(400, None, ""), Outcome::Rejected(_)));
         assert!(matches!(classify(415, None, ""), Outcome::Rejected(_)));
+        match classify(400, None, "bad\nforged\x1b[31m") {
+            Outcome::Rejected(reason) => {
+                assert!(
+                    !reason.contains('\n') && !reason.contains('\x1b'),
+                    "{reason}"
+                );
+                assert_eq!(reason, "HTTP 400: bad forged[31m");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

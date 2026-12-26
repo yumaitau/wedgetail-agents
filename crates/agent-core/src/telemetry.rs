@@ -17,6 +17,26 @@ pub const HEARTBEAT_RULE_ID: &str = "agent";
 pub const STATUS_FILE: &str = "status.json";
 const MAX_ERROR_CHARS: usize = 512;
 
+/// Make untrusted error text safe for single-line logs and `status.json`: replace line breaks
+/// and tabs with spaces, drop other control characters (including ANSI escapes) and cap length.
+pub(crate) fn sanitise_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars));
+    let mut count = 0;
+    for ch in text.chars() {
+        if count >= max_chars {
+            break;
+        }
+        if matches!(ch, '\r' | '\n' | '\t') {
+            out.push(' ');
+            count += 1;
+        } else if !ch.is_control() {
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
 /// Counters shared by the pipeline threads.
 #[derive(Debug, Default)]
 pub struct Metrics {
@@ -90,7 +110,7 @@ impl Metrics {
         {
             h.state = "error".into();
             h.errors += 1;
-            h.last_error = Some(error.chars().take(MAX_ERROR_CHARS).collect());
+            h.last_error = Some(sanitise_text(error, MAX_ERROR_CHARS));
         }
     }
 
@@ -107,7 +127,7 @@ impl Metrics {
         self.last_ship
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .last_error = Some(error.chars().take(MAX_ERROR_CHARS).collect());
+            .last_error = Some(sanitise_text(error, MAX_ERROR_CHARS));
     }
 }
 
@@ -287,5 +307,25 @@ mod tests {
         assert_eq!(line["source_type"], "agent.heartbeat");
         assert_eq!(line["rule_id"], "agent");
         assert_eq!(line["v"], 1);
+    }
+
+    #[test]
+    fn error_text_is_sanitised_for_logs_and_status() {
+        let metrics = Metrics::default();
+        let idx = metrics.register_collector("ssh");
+        metrics.collector_error(idx, "bad\nline\t\x1b[31mred\x00end\r!");
+        metrics.ship_error("HTTP 400: line1\n\x1b]0;title\x07line2");
+
+        let collectors = metrics.collectors.lock().expect("lock");
+        assert_eq!(
+            collectors[0].last_error.as_deref(),
+            Some("bad line [31mredend !")
+        );
+        let ship = metrics.last_ship.lock().expect("lock");
+        assert_eq!(
+            ship.last_error.as_deref(),
+            Some("HTTP 400: line1 ]0;titleline2")
+        );
+        assert_eq!(sanitise_text(&"a".repeat(1000), 10), "aaaaaaaaaa");
     }
 }

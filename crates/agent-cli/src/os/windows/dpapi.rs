@@ -69,15 +69,22 @@ impl CredentialStore for DpapiCredential {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", tmp.display())),
         }
-        // Create the file empty, restrict its ACL, then write through the handle opened before
-        // the change: the blob never sits in a file with the directory's inherited ACL.
-        let mut file = File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        restrict_acl(&tmp)?;
-        file.write_all(&blob)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        drop(file);
-        fs::rename(&tmp, &self.path).map_err(|e| format!("cannot replace {display}: {e}"))
+        let write_and_replace = || -> Result<(), String> {
+            // Create the file empty, restrict its ACL, then write through the handle opened before
+            // the change: the blob never sits in a file with the directory's inherited ACL.
+            let mut file = File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            restrict_acl(&tmp)?;
+            file.write_all(&blob)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            drop(file);
+            fs::rename(&tmp, &self.path).map_err(|e| format!("cannot replace {display}: {e}"))
+        };
+        if let Err(e) = write_and_replace() {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn location(&self) -> String {
