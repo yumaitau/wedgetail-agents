@@ -101,3 +101,79 @@ fn reports_duplicates_across_files_and_accepts_a_valid_config() {
         "{stderr}"
     );
 }
+
+fn run_cli(args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_wedgetail-agent"))
+        .args(args)
+        .output()
+        .expect("run");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn check_config_json_and_equals_flag_syntax() {
+    let dir = setup("json");
+    let etc = dir.0.join("etc");
+    let log = dir.0.join("app.log");
+    let config = etc.join("agent.toml");
+    std::fs::write(
+        &config,
+        main_config(&dir.0)
+            + &format!("[[rule]]\nid = \"app\"\ntype = \"file\"\npaths = [{log:?}]\n"),
+    )
+    .expect("write");
+
+    let config_arg = format!("--config={}", config.display());
+    let (ok, stdout, stderr) = run_cli(&["check-config", "--json", &config_arg]);
+    assert!(ok, "stderr={stderr}\nstdout={stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["endpoint"], "https://ingest.example.com");
+    assert_eq!(parsed["rules"][0]["id"], "app");
+
+    // Invalid config prints structured JSON problems and exits non-zero.
+    std::fs::write(&config, "[agent]\nendpoint = \"http://bad.example.com\"\n").expect("write");
+    let (ok, stdout, stderr) = run_cli(&["check-config", "--json", &config_arg]);
+    assert!(!ok);
+    assert!(stderr.is_empty(), "{stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["problems"][0]["line"], 2);
+}
+
+#[test]
+fn list_presets_and_flag_validation() {
+    let (ok, stdout, stderr) = run_cli(&["list-presets"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("Built-in presets for"), "{stdout}");
+
+    let (ok, stdout, stderr) = run_cli(&["list-presets", "--json"]);
+    assert!(ok, "{stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid json");
+    assert_eq!(parsed["os"], std::env::consts::OS);
+    assert!(
+        !parsed["presets"].as_array().expect("array").is_empty(),
+        "{parsed}"
+    );
+
+    let (ok, _, stderr) = run_cli(&["run", "--force"]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("--force is only valid with enrol"),
+        "{stderr}"
+    );
+
+    let token = "wge_0123456789az_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO-_";
+    let (ok, _, stderr) = run_cli(&["enrol", "--endpoint", token]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("never accepted on the command line"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(token), "must never echo token");
+}

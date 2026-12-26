@@ -3,7 +3,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use agent_collectors::time;
@@ -14,7 +14,12 @@ const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 #[derive(Debug)]
 enum Sink {
     Stderr,
-    File { path: PathBuf, file: Option<File> },
+    File {
+        path: PathBuf,
+        file: Option<File>,
+        written: u64,
+        max_bytes: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -23,19 +28,25 @@ struct Logger {
     sink: Mutex<Sink>,
 }
 
-/// Level from `WEDGETAIL_LOG` (`error`, `warn`, `info`, `debug`), default `info`.
-fn level_from_env() -> LevelFilter {
-    match std::env::var("WEDGETAIL_LOG")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+fn parse_level(value: &str) -> LevelFilter {
+    match value.trim().to_ascii_lowercase().as_str() {
         "error" => LevelFilter::Error,
         "warn" => LevelFilter::Warn,
         "debug" => LevelFilter::Debug,
         "trace" => LevelFilter::Trace,
         _ => LevelFilter::Info,
     }
+}
+
+/// Level from `WEDGETAIL_LOG` (`error`, `warn`, `info`, `debug`), default `info`.
+fn level_from_env() -> LevelFilter {
+    parse_level(&std::env::var("WEDGETAIL_LOG").unwrap_or_default())
+}
+
+fn rotated_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
 }
 
 pub fn init_stderr() {
@@ -45,7 +56,12 @@ pub fn init_stderr() {
 /// Log to `path`, rotating to `<path>.1` at 10 MiB.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn init_file(path: PathBuf) {
-    init(Sink::File { path, file: None });
+    init(Sink::File {
+        path,
+        file: None,
+        written: 0,
+        max_bytes: MAX_LOG_FILE_BYTES,
+    });
 }
 
 fn init(sink: Sink) {
@@ -56,6 +72,40 @@ fn init(sink: Sink) {
     }));
     if log::set_logger(logger).is_ok() {
         log::set_max_level(level);
+    }
+}
+
+impl Logger {
+    fn write_line(&self, line: &str) {
+        let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *sink {
+            Sink::Stderr => {
+                let _ = std::io::stderr().write_all(line.as_bytes());
+            }
+            Sink::File {
+                path,
+                file,
+                written,
+                max_bytes,
+            } => {
+                if file.is_some() && *written >= *max_bytes {
+                    *file = None;
+                    let _ = std::fs::rename(&*path, rotated_path(path));
+                    *written = 0;
+                }
+                if file.is_none()
+                    && let Ok(opened) = OpenOptions::new().create(true).append(true).open(&*path)
+                {
+                    *written = opened.metadata().map(|m| m.len()).unwrap_or(0);
+                    *file = Some(opened);
+                }
+                if let Some(f) = file
+                    && f.write_all(line.as_bytes()).is_ok()
+                {
+                    *written = written.saturating_add(line.len() as u64);
+                }
+            }
+        }
     }
 }
 
@@ -81,33 +131,85 @@ impl Log for Logger {
             record.level(),
             record.args()
         );
+        self.write_line(&line);
+    }
+
+    fn flush(&self) {
         let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut *sink {
             Sink::Stderr => {
-                let _ = std::io::stderr().write_all(line.as_bytes());
+                let _ = std::io::stderr().flush();
             }
-            Sink::File { path, file } => {
-                if file
-                    .as_ref()
-                    .and_then(|f| f.metadata().ok())
-                    .is_some_and(|m| m.len() > MAX_LOG_FILE_BYTES)
-                {
-                    *file = None;
-                    let _ = std::fs::rename(&*path, path.with_extension("log.1"));
-                }
-                if file.is_none() {
-                    *file = OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&*path)
-                        .ok();
-                }
-                if let Some(f) = file {
-                    let _ = f.write_all(line.as_bytes());
-                }
+            Sink::File { file: Some(f), .. } => {
+                let _ = f.flush();
             }
+            Sink::File { file: None, .. } => {}
         }
     }
+}
 
-    fn flush(&self) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_log_level_with_whitespace_and_case() {
+        assert_eq!(parse_level(""), LevelFilter::Info);
+        assert_eq!(parse_level("  WARN \n"), LevelFilter::Warn);
+        assert_eq!(parse_level("Error"), LevelFilter::Error);
+        assert_eq!(parse_level("debug"), LevelFilter::Debug);
+        assert_eq!(parse_level("TRACE"), LevelFilter::Trace);
+        assert_eq!(parse_level("unknown"), LevelFilter::Info);
+    }
+
+    #[test]
+    fn rotated_path_appends_dot_one_for_any_filename() {
+        assert_eq!(
+            rotated_path(Path::new("/var/log/agent.log")),
+            PathBuf::from("/var/log/agent.log.1")
+        );
+        assert_eq!(
+            rotated_path(Path::new("/var/log/agent")),
+            PathBuf::from("/var/log/agent.1")
+        );
+        assert_eq!(
+            rotated_path(Path::new("/var/log/agent.txt")),
+            PathBuf::from("/var/log/agent.txt.1")
+        );
+    }
+
+    #[test]
+    fn file_sink_tracks_size_and_rotates() {
+        let dir = std::env::temp_dir().join(format!("wt-logger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("agent.out");
+
+        let logger = Logger {
+            level: LevelFilter::Info,
+            sink: Mutex::new(Sink::File {
+                path: path.clone(),
+                file: None,
+                written: 0,
+                max_bytes: 20,
+            }),
+        };
+        logger.write_line("first line 123456789\n"); // 21 bytes >= 20
+        logger.flush();
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("first"),
+            "first line 123456789\n"
+        );
+        assert!(!dir.join("agent.out.1").exists());
+
+        // Next write rotates the previous file to <path>.1 and opens a fresh file.
+        logger.write_line("second\n");
+        logger.flush();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("agent.out.1")).expect("rotated"),
+            "first line 123456789\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("current"), "second\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -12,11 +12,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
+use agent_collectors::time;
 use agent_config::AgentConfig;
+use agent_config::presets::{Auto, BUILTIN};
 use agent_core::enrolment::RotationOptions;
 use agent_core::telemetry::{AGENT_VERSION, STATUS_FILE};
 use agent_core::{Agent, CredentialStore, Stop};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 mod enrol;
 #[cfg(target_os = "macos")]
@@ -36,13 +38,14 @@ Commands:
   enrol          Enrol this host with Wedgetail (run as root or an administrator)
   check-config   Validate agent.toml, rules.d and presets, print every problem with its
                  file and line, then exit (non-zero when invalid)
+  list-presets   List built-in presets for this OS and whether \"auto\" selects them
   status         Show enrolment and the running agent's last status (on Windows also
                  audit policy and channels the presets need; read only)
   version        Print the version
 
 Options:
   --config <path>    agent.toml location (default: the OS default path)
-  --json             status: print the raw status JSON
+  --json             status, check-config, list-presets: print JSON output
   --service          run: run as a Windows service (set by the service installer)
   --endpoint <url>   enrol: ingest URL (default: endpoint in agent.toml)
   --token-stdin      enrol: read the token from standard input even if it is a terminal
@@ -61,6 +64,9 @@ Reloading the configuration (an invalid one is reported and the running one kept
   Linux, macOS   send SIGHUP (systemctl reload wedgetail-agent)
   Windows        sc.exe control WedgetailAgent paramchange
 ";
+
+/// Age in seconds after which a running `status.json` is considered stale.
+const STALE_STATUS_SECS: u64 = 30;
 
 #[derive(Debug, Default)]
 struct Args {
@@ -83,6 +89,20 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = argv.into_iter();
     let mut parsed = Args::default();
     while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--config=") {
+            if value.is_empty() {
+                return Err("--config needs a path".into());
+            }
+            parsed.config = Some(value.into());
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--endpoint=") {
+            if value.is_empty() {
+                return Err("--endpoint needs a URL".into());
+            }
+            parsed.endpoint = Some(value.to_owned());
+            continue;
+        }
         match arg.as_str() {
             "--config" => parsed.config = Some(args.next().ok_or("--config needs a path")?.into()),
             "--json" => parsed.json = true,
@@ -102,7 +122,36 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
+    validate_args(&parsed)?;
     Ok(parsed)
+}
+
+fn validate_args(args: &Args) -> Result<(), String> {
+    let cmd = args.command.as_str();
+    if matches!(cmd, "" | "help" | "version") {
+        return Ok(());
+    }
+    if args.service && cmd != "run" {
+        return Err(format!("--service is only valid with run, not {cmd}"));
+    }
+    if args.json && !matches!(cmd, "status" | "check-config" | "list-presets") {
+        return Err(format!(
+            "--json is only valid with status, check-config or list-presets, not {cmd}"
+        ));
+    }
+    if args.endpoint.is_some() && !matches!(cmd, "enrol" | "enroll") {
+        return Err(format!("--endpoint is only valid with enrol, not {cmd}"));
+    }
+    if args.token_stdin && !matches!(cmd, "enrol" | "enroll") {
+        return Err(format!("--token-stdin is only valid with enrol, not {cmd}"));
+    }
+    if args.force && !matches!(cmd, "enrol" | "enroll") {
+        return Err(format!("--force is only valid with enrol, not {cmd}"));
+    }
+    if args.config.is_some() && cmd == "list-presets" {
+        return Err("--config is not used with list-presets".into());
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -112,36 +161,38 @@ fn main() -> ExitCode {
         Err(e) if e == enrol::TOKEN_IN_ARGV => return fail(&e),
         Err(e) => return fail(&format!("{e}\n\n{USAGE}")),
     };
+    let explicit_config = args.config.is_some();
     let config_path = args
         .config
         .clone()
         .unwrap_or_else(agent_config::paths::default_config_path);
     let result = match args.command.as_str() {
-        "run" if args.service => run_service(config_path),
+        "run" if args.service => run_service(config_path).map(|()| ExitCode::SUCCESS),
         "run" => {
             logger::init_stderr();
-            run(&config_path)
+            run(&config_path).map(|()| ExitCode::SUCCESS)
         }
-        "enrol" | "enroll" => enrol_command(&config_path, &args),
-        "check-config" => check_config(&config_path),
-        "status" => status(&config_path, args.json),
+        "enrol" | "enroll" => enrol_command(&config_path, &args).map(|()| ExitCode::SUCCESS),
+        "check-config" => check_config(&config_path, args.json),
+        "list-presets" => list_presets(args.json).map(|()| ExitCode::SUCCESS),
+        "status" => status(&config_path, explicit_config, args.json).map(|()| ExitCode::SUCCESS),
         "version" => {
             out(&format!(
                 "wedgetail-agent {AGENT_VERSION} ({} {})",
                 std::env::consts::OS,
                 std::env::consts::ARCH
             ));
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         "help" => {
             out(USAGE);
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         "" => Err(USAGE.trim_end().to_owned()),
         other => Err(format!("unknown command {other:?}\n\n{USAGE}")),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => fail(&e),
     }
 }
@@ -343,18 +394,80 @@ fn run_service(_config_path: PathBuf) -> Result<(), String> {
     Err("--service is only for Windows; use systemd or launchd elsewhere".into())
 }
 
-fn check_config(config_path: &Path) -> Result<(), String> {
-    let config = AgentConfig::load(config_path).map_err(|e| {
-        let n = e.problems.len();
-        let s = if n == 1 { "" } else { "s" };
-        format!("configuration is invalid ({n} problem{s}):\n{e}")
-    })?;
+fn check_config(config_path: &Path, json: bool) -> Result<ExitCode, String> {
+    let config = match AgentConfig::load(config_path) {
+        Ok(config) => config,
+        Err(e) => {
+            if json {
+                let problems: Vec<Value> = e
+                    .problems
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "file": p.file.as_ref().map(|f| f.display().to_string()),
+                            "line": p.line,
+                            "message": p.message,
+                        })
+                    })
+                    .collect();
+                let payload = json!({
+                    "ok": false,
+                    "config": config_path.display().to_string(),
+                    "problems": problems,
+                    "warnings": [],
+                });
+                out(&serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?);
+                return Ok(ExitCode::FAILURE);
+            }
+            let n = e.problems.len();
+            let s = if n == 1 { "" } else { "s" };
+            return Err(format!("configuration is invalid ({n} problem{s}):\n{e}"));
+        }
+    };
+    // Building the agent checks every rule type is supported on this OS.
+    if let Err(e) = Agent::new(config.clone(), Arc::new(agent_core::StaticCredential(None))) {
+        if json {
+            let payload = json!({
+                "ok": false,
+                "config": config_path.display().to_string(),
+                "problems": [{ "file": null, "line": null, "message": e.to_string() }],
+                "warnings": config.warnings,
+            });
+            out(&serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?);
+            return Ok(ExitCode::FAILURE);
+        }
+        return Err(e.to_string());
+    }
+    if json {
+        let rules: Vec<Value> = config
+            .rules
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "type": r.kind.name(),
+                    "source_type": r.source_type(),
+                    "enabled": r.enabled,
+                    "origin": r.origin.as_ref().map(ToString::to_string),
+                })
+            })
+            .collect();
+        let payload = json!({
+            "ok": true,
+            "config": config_path.display().to_string(),
+            "endpoint": config.endpoint_base(),
+            "state_dir": config.state_dir.display().to_string(),
+            "buffer_max_mb": config.buffer.max_mb,
+            "presets": config.presets,
+            "warnings": config.warnings,
+            "rules": rules,
+        });
+        out(&serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?);
+        return Ok(ExitCode::SUCCESS);
+    }
     for warning in &config.warnings {
         out(&format!("warning: {warning}"));
     }
-    // Building the agent checks every rule type is supported on this OS.
-    Agent::new(config.clone(), Arc::new(agent_core::StaticCredential(None)))
-        .map_err(|e| e.to_string())?;
     let enabled = config.rules.iter().filter(|r| r.enabled).count();
     let presets = if config.presets.is_empty() {
         "none".to_owned()
@@ -383,11 +496,65 @@ fn check_config(config_path: &Path) -> Result<(), String> {
             rule.source_type()
         ));
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn list_presets(json_output: bool) -> Result<(), String> {
+    let os = std::env::consts::OS;
+    let items: Vec<(&str, &str, bool)> = BUILTIN
+        .iter()
+        .filter(|p| p.os == os)
+        .map(|p| match p.auto {
+            Auto::Default => (p.id, "default", true),
+            Auto::Detect(detect) => (p.id, "detect", detect()),
+            Auto::OptIn => (p.id, "opt-in", false),
+        })
+        .collect();
+    if json_output {
+        let presets: Vec<Value> = items
+            .iter()
+            .map(|(id, mode, selected)| {
+                json!({
+                    "id": id,
+                    "mode": mode,
+                    "selected_by_auto": selected,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "os": os,
+            "presets": presets,
+        });
+        out(&serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    if items.is_empty() {
+        out(&format!("No built-in presets for {os}."));
+        return Ok(());
+    }
+    let width = items.iter().map(|(id, _, _)| id.len()).max().unwrap_or(0);
+    out(&format!("Built-in presets for {os}:"));
+    for (id, mode, selected) in items {
+        let auto = if selected { "yes" } else { "no" };
+        out(&format!("  {id:<width$}  {mode:<7}  auto: {auto}"));
+    }
     Ok(())
 }
 
-fn status(config_path: &Path, json: bool) -> Result<(), String> {
-    let config = AgentConfig::load(config_path).ok();
+fn status(config_path: &Path, explicit_config: bool, json: bool) -> Result<(), String> {
+    let config = match AgentConfig::load(config_path) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            if explicit_config {
+                warn(&format!(
+                    "cannot load {}: {e}; using default state directory {}",
+                    config_path.display(),
+                    agent_config::paths::default_state_dir().display()
+                ));
+            }
+            None
+        }
+    };
     let state_dir = config
         .as_ref()
         .map_or_else(agent_config::paths::default_state_dir, |c| {
@@ -410,20 +577,33 @@ fn status(config_path: &Path, json: bool) -> Result<(), String> {
     })?;
     let mut s: Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let now_us = time::now_us();
     let windows = windows_checks(config.as_ref());
     if json {
+        s["stale"] = Value::Bool(stale_age_secs(&s, now_us).is_some());
         s["enrolment"] = enrolment;
         if let Some(w) = windows {
             s["windows"] = w;
         }
         out(&serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?);
     } else {
-        out(&format_status(&s));
+        out(&format_status_at(&s, now_us));
         if let Some(w) = &windows {
             out(&winaudit::format_report(w));
         }
     }
     Ok(())
+}
+
+/// Returns how many seconds stale `status.json` is when `agent_state` is not `"stopped"` and
+/// `updated` is older than [`STALE_STATUS_SECS`].
+fn stale_age_secs(s: &Value, now_us: u64) -> Option<u64> {
+    if s["agent_state"].as_str() == Some("stopped") {
+        return None;
+    }
+    let updated_us = s["updated"].as_str().and_then(time::parse_timestamp_us)?;
+    let age_s = now_us.saturating_sub(updated_us) / 1_000_000;
+    (age_s > STALE_STATUS_SECS).then_some(age_s)
 }
 
 /// Audit policy, process command line and channel checks (Windows only, read only).
@@ -437,19 +617,26 @@ fn windows_checks(_config: Option<&AgentConfig>) -> Option<Value> {
     None
 }
 
-fn format_status(s: &Value) -> String {
+fn format_status_at(s: &Value, now_us: u64) -> String {
     let text = |v: &Value| match v {
         Value::String(s) => s.clone(),
         Value::Null => "-".to_owned(),
         other => other.to_string(),
     };
+    let agent_state = s["agent_state"]
+        .as_str()
+        .map(|st| format!(", {st}"))
+        .unwrap_or_default();
+    let stale_note = stale_age_secs(s, now_us)
+        .map(|age| format!(" (stale: {age} s old; agent may not be running)"))
+        .unwrap_or_default();
     let mut lines = vec![
         format!(
-            "agent:       {} (pid {})",
+            "agent:       {} (pid {}{agent_state})",
             text(&s["agent_version"]),
             text(&s["pid"])
         ),
-        format!("updated:     {}", text(&s["updated"])),
+        format!("updated:     {}{stale_note}", text(&s["updated"])),
         format!("uptime:      {} s", text(&s["uptime_s"])),
         format!(
             "host:        {} ({}, {})",
@@ -513,16 +700,20 @@ mod tests {
         let a = args(&["run", "--config", "/etc/x.toml"]).expect("ok");
         assert_eq!(a.command, "run");
         assert_eq!(a.config, Some(PathBuf::from("/etc/x.toml")));
+        let a = args(&["run", "--config=/etc/y.toml"]).expect("ok");
+        assert_eq!(a.config, Some(PathBuf::from("/etc/y.toml")));
         assert!(args(&["status", "--json"]).expect("ok").json);
+        assert!(args(&["check-config", "--json"]).expect("ok").json);
+        assert!(args(&["list-presets", "--json"]).expect("ok").json);
         assert!(args(&["run", "--service"]).expect("ok").service);
         assert_eq!(args(&["--version"]).expect("ok").command, "version");
         assert!(args(&["run", "--config"]).is_err());
+        assert!(args(&["run", "--config="]).is_err());
         assert!(args(&["run", "--insecure"]).is_err());
         assert!(args(&["run", "extra"]).is_err());
         let a = args(&[
             "enrol",
-            "--endpoint",
-            "https://ingest.example.com",
+            "--endpoint=https://ingest.example.com",
             "--token-stdin",
             "--force",
         ])
@@ -530,6 +721,22 @@ mod tests {
         assert_eq!(a.endpoint.as_deref(), Some("https://ingest.example.com"));
         assert!(a.token_stdin && a.force);
         assert!(args(&["enrol", "--endpoint"]).is_err());
+        assert!(args(&["enrol", "--endpoint="]).is_err());
+
+        // Mismatched command/option combinations are rejected.
+        assert!(args(&["run", "--force"]).is_err());
+        assert!(args(&["run", "--token-stdin"]).is_err());
+        assert!(args(&["run", "--json"]).is_err());
+        assert!(args(&["status", "--service"]).is_err());
+        assert!(args(&["status", "--endpoint", "https://ingest.example.com"]).is_err());
+        assert!(args(&["enrol", "--json"]).is_err());
+        assert!(args(&["enrol", "--service"]).is_err());
+        assert!(args(&["list-presets", "--config", "/etc/x.toml"]).is_err());
+        // Help always wins even with command flags.
+        assert_eq!(
+            args(&["run", "--service", "--help"]).expect("help").command,
+            "help"
+        );
     }
 
     #[test]
@@ -630,16 +837,34 @@ mod tests {
 
     #[test]
     fn status_text() {
+        let now_us = time::parse_timestamp_us("2026-10-21T08:05:00.000000Z").expect("ts");
         let s = serde_json::json!({
-            "agent_version": "0.1.0", "pid": 42, "uptime_s": 61, "hostname": "web-01", "os": "linux",
-            "os_version": "Ubuntu 24.04", "buffer_events": 3, "buffer_bytes": 300,
+            "agent_version": "0.1.0", "agent_state": "running", "pid": 42,
+            "updated": "2026-10-21T08:04:55.000000Z", "uptime_s": 61, "hostname": "web-01",
+            "os": "linux", "os_version": "Ubuntu 24.04", "buffer_events": 3, "buffer_bytes": 300,
             "dropped": {"buffer_full": 0, "oversize": 1, "sampled": 0, "rate_limited": 0},
             "sent_events": 10, "sent_batches": 2, "ship": {"last_success": null, "last_error": "HTTP 503"},
             "collectors": [{"rule_id": "ssh", "state": "error", "errors": 2, "last_error": "journalctl exited"}]
         });
-        let text = format_status(&s);
+        let text = format_status_at(&s, now_us);
+        assert!(text.contains("0.1.0 (pid 42, running)"), "{text}");
+        assert!(!text.contains("stale"), "{text}");
         assert!(text.contains("web-01 (linux, Ubuntu 24.04)"));
         assert!(text.contains("last error:  HTTP 503"));
         assert!(text.contains("journalctl exited"));
+
+        // An old running status is flagged as stale; a cleanly stopped status is not.
+        let mut stale = s.clone();
+        stale["updated"] = Value::from("2026-10-21T08:03:00.000000Z");
+        let stale_text = format_status_at(&stale, now_us);
+        assert!(stale_text.contains("stale: 120 s old"), "{stale_text}");
+
+        stale["agent_state"] = Value::from("stopped");
+        let stopped_text = format_status_at(&stale, now_us);
+        assert!(
+            stopped_text.contains("0.1.0 (pid 42, stopped)"),
+            "{stopped_text}"
+        );
+        assert!(!stopped_text.contains("stale"), "{stopped_text}");
     }
 }
