@@ -96,6 +96,9 @@ pub struct CompiledRule {
 
 impl CompiledRule {
     pub fn new(rule: &Rule) -> Result<Self, String> {
+        if rule.redact.len() > MAX_PATTERNS {
+            return Err(format!("redact: at most {MAX_PATTERNS} entries"));
+        }
         let redact = rule
             .redact
             .iter()
@@ -106,9 +109,6 @@ impl CompiledRule {
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        if redact.len() > MAX_PATTERNS {
-            return Err(format!("redact: at most {MAX_PATTERNS} entries"));
-        }
         Ok(Self {
             include: regex_set("include_match", &rule.include_match)?,
             exclude: regex_set("exclude_match", &rule.exclude_match)?,
@@ -207,6 +207,12 @@ exclude_match = ['/healthz']"#,
             vec!["'a'"; MAX_PATTERNS + 1].join(",")
         );
         assert!(CompiledRule::new(&rule(&many)).is_err());
+        let many_redact = format!(
+            "redact = [{}]",
+            vec!["{ pattern = '(' }"; MAX_PATTERNS + 1].join(",")
+        );
+        let err = CompiledRule::new(&rule(&many_redact)).expect_err("too many redact entries");
+        assert!(err.contains("at most"), "{err}");
         // A huge repetition blows the compiled size cap rather than memory.
         let huge = "include_match = ['(\\w{1000}){1000}']";
         assert!(CompiledRule::new(&rule(huge)).is_err());

@@ -46,6 +46,10 @@ pub fn presets_value(property: &str) -> Result<Option<String>, String> {
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
+        if id.eq_ignore_ascii_case("auto") {
+            ids.push(toml_string("auto"));
+            continue;
+        }
         let valid = id
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'));
@@ -120,6 +124,9 @@ fn bracket_depth(line: &str) -> i32 {
 /// before the first table. Line endings follow the file; applying the same keys twice gives
 /// the same file.
 pub fn set_agent_keys(original: &str, keys: &[(&str, String)]) -> String {
+    if keys.is_empty() {
+        return original.to_owned();
+    }
     let newline = if original.contains("\r\n") {
         "\r\n"
     } else {
@@ -144,7 +151,7 @@ pub fn set_agent_keys(original: &str, keys: &[(&str, String)]) -> String {
 
     for line in original.lines() {
         if skip_depth > 0 {
-            skip_depth += bracket_depth(line);
+            skip_depth = (skip_depth + bracket_depth(line)).max(0);
             continue;
         }
         let trimmed = line.trim();
@@ -341,7 +348,7 @@ mod tests {
         );
         assert_eq!(presets_value("none").expect("ok").as_deref(), Some("[]"));
         assert_eq!(
-            presets_value("windows-security, auto,")
+            presets_value("windows-security, AUTO,")
                 .expect("ok")
                 .as_deref(),
             Some("[\"windows-security\", \"auto\"]")
@@ -349,5 +356,11 @@ mod tests {
         assert!(presets_value("windows security").is_err());
         assert!(presets_value("a\"]").is_err());
         assert!(presets_value(",").is_err());
+    }
+
+    #[test]
+    fn empty_keys_leaves_config_unchanged() {
+        assert_eq!(set_agent_keys(PACKAGED, &[]), PACKAGED);
+        assert_eq!(set_agent_keys("", &[]), "");
     }
 }

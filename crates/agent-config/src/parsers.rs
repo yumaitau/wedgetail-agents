@@ -183,6 +183,9 @@ fn syslog_rfc5424(line: &str) -> Option<Map<String, Value>> {
     let mut fields = Map::new();
     put_pri(&mut fields, pri)?;
     let (version, rest) = token(rest)?;
+    if !version.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let version: u32 = version
         .parse()
         .ok()
@@ -413,6 +416,9 @@ fn logfmt(line: &str) -> Option<Map<String, Value>> {
         let value = if let Some(r) = rest.strip_prefix('=') {
             if let Some(q) = r.strip_prefix('"') {
                 let (value, after) = quoted_logfmt(q)?;
+                if !after.is_empty() && !after.starts_with([' ', '\t']) {
+                    return None;
+                }
                 rest = after;
                 Value::from(value)
             } else {
@@ -551,6 +557,15 @@ mod tests {
                 &format!("<1>1 - - - - - {}", "[a".repeat(5000))
             ),
             None
+        );
+        assert_eq!(
+            parse(ParserKind::SyslogRfc5424, "<14>+1 - - - - - - hello"),
+            None
+        );
+        assert_eq!(parse(ParserKind::Logfmt, r#"a="foo"bar"#), None);
+        assert_eq!(
+            parse(ParserKind::Logfmt, r#"a="foo" bar=1"#),
+            Some(json!({"a": "foo", "bar": "1"}))
         );
         for kind in ParserKind::ALL.iter().filter(|k| **k != ParserKind::Regex) {
             for line in [

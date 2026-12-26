@@ -87,14 +87,28 @@ pub fn glob_root(pattern: &Path) -> PathBuf {
 }
 
 /// Whether `path` is `dir` or inside it, comparing components (case-insensitively on
-/// Windows).
+/// Windows, treating `\\?\` verbatim prefixes equivalently to normal paths).
 pub fn is_within(path: &Path, dir: &Path) -> bool {
     if cfg!(windows) {
-        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-        lower(path).starts_with(lower(dir))
+        normalise_windows_path(path).starts_with(normalise_windows_path(dir))
     } else {
         path.starts_with(dir)
     }
+}
+
+fn normalise_windows_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    PathBuf::from(stripped.to_lowercase())
 }
 
 /// Whether the path has `.` or `..` components.
@@ -103,9 +117,30 @@ pub fn has_dot_components(path: &Path) -> bool {
         .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
 }
 
-/// `dir` canonicalised when it exists, as written otherwise.
+/// `dir` canonicalised when it exists; otherwise the nearest existing ancestor is
+/// canonicalised and the missing tail is reattached, so symlinks such as `/var -> /private/var`
+/// and Windows `\\?\` prefixes still match protected-directory checks before a directory is
+/// created.
 pub fn canonical_or_same(dir: &Path) -> PathBuf {
-    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    if let Ok(c) = std::fs::canonicalize(dir) {
+        return c;
+    }
+    let mut tail = Vec::new();
+    let mut cur = dir;
+    while let Some(name) = cur.file_name() {
+        tail.push(name);
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    dir.to_path_buf()
 }
 
 /// Check a matched file against the policy in the module docs. Returns the canonical path
@@ -177,7 +212,19 @@ mod tests {
                 Path::new(r"C:\ProgramData\WEDGETAIL\state\x"),
                 Path::new(r"c:\programdata\wedgetail")
             ));
+            assert!(is_within(
+                Path::new(r"\\?\C:\ProgramData\Wedgetail\state\credential"),
+                Path::new(r"C:\ProgramData\Wedgetail\state")
+            ));
         }
+        assert_eq!(
+            normalise_windows_path(Path::new(r"\\?\C:\ProgramData\Wedgetail\state")),
+            normalise_windows_path(Path::new(r"c:\programdata\wedgetail\state"))
+        );
+        assert_eq!(
+            normalise_windows_path(Path::new(r"\\?\UNC\Server\Share\Logs")),
+            normalise_windows_path(Path::new(r"\\server\share\logs"))
+        );
     }
 
     struct Dir(PathBuf);
@@ -221,6 +268,16 @@ mod tests {
             assert!(err.contains("outside"), "{err}");
             assert!(check_file(&logs.join("cred.log"), &dir.0, &protected).is_err());
             assert!(check_file(&logs.join("current.log"), &logs, &protected).is_ok());
+
+            // canonical_or_same resolves symlinked ancestors even when the target
+            // directory does not exist yet.
+            let link_parent = dir.0.join("link-parent");
+            std::os::unix::fs::symlink(&state, &link_parent).expect("symlink");
+            let canonical_state = std::fs::canonicalize(&state).expect("canonical");
+            assert_eq!(
+                canonical_or_same(&link_parent.join("future").join("nested")),
+                canonical_state.join("future").join("nested")
+            );
         }
     }
 }
