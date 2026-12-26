@@ -1,10 +1,11 @@
 //! The custom action entry points and their Windows Installer and Win32 calls.
 
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{ERROR_MEMBER_IN_ALIAS, ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::NetManagement::{
@@ -26,6 +27,9 @@ use crate::config;
 const FAILURE: u32 = 1603;
 /// `CREATE_NO_WINDOW`: the agent runs without a console window.
 const NO_WINDOW: u32 = 0x0800_0000;
+/// Largest `agent.toml` the installer will read and rewrite.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+static CANDIDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// `[agent] endpoint` and `presets` from ENDPOINT and PRESETS.
 /// CustomActionData: `<wedgetail-agent.exe>|<agent.toml>|<PRESETS>|<ENDPOINT>`.
@@ -123,8 +127,15 @@ fn configure(
     if let Some(value) = config::presets_value(presets)? {
         keys.push(("presets", value));
     }
-    let (bom, original) = match fs::read(config_path) {
-        Ok(bytes) => {
+    let (bom, original) = match File::open(config_path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(MAX_CONFIG_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("{}: {e}", config_path.display()))?;
+            if bytes.len() as u64 > MAX_CONFIG_BYTES {
+                return Err(format!("{} is larger than 1 MiB", config_path.display()));
+            }
             let bom = bytes.starts_with(b"\xEF\xBB\xBF");
             let text = String::from_utf8(bytes[if bom { 3 } else { 0 }..].to_vec())
                 .map_err(|_| format!("{} is not UTF-8", config_path.display()))?;
@@ -139,9 +150,19 @@ fn configure(
     }
 
     // Check the new file next to the old one (so rules.d is read too) before replacing it.
-    let candidate = config_path.with_extension("toml.msi-new");
-    fs::write(&candidate, &updated).map_err(|e| format!("{}: {e}", candidate.display()))?;
-    let checked = run(exe, &["check-config", "--config"], &candidate, None);
+    let seq = CANDIDATE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut candidate_os = config_path.as_os_str().to_os_string();
+    candidate_os.push(format!(".{}.{seq}.msi-new", std::process::id()));
+    let candidate = PathBuf::from(candidate_os);
+    let mut file =
+        File::create_new(&candidate).map_err(|e| format!("{}: {e}", candidate.display()))?;
+    let checked = (|| {
+        file.write_all(&updated)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("{}: {e}", candidate.display()))?;
+        drop(file);
+        run(exe, &["check-config", "--config"], &candidate, None)
+    })();
     let _ = fs::remove_file(&candidate);
     let output = checked?;
     log_output(install, "check-config", &output);

@@ -129,12 +129,13 @@ impl Subscription {
     }
 
     /// Up to `max` events, waiting up to `wait` for the first. `each` gets every rendered
-    /// event in order and returns whether the bookmark may move past it.
+    /// event in order (`None` when the event XML exceeds [`MAX_EVENT_XML_BYTES`]) and returns
+    /// whether the bookmark may move past it.
     fn next(
         &mut self,
         max: usize,
         wait: Duration,
-        mut each: impl FnMut(String) -> bool,
+        mut each: impl FnMut(Option<String>) -> bool,
     ) -> windows::core::Result<usize> {
         let mut out = 0;
         let mut waited = false;
@@ -159,7 +160,14 @@ impl Subscription {
                             .map(|&h| EvtHandle(EVT_HANDLE(h)))
                             .collect();
                         for event in events {
-                            let xml = render(event.0, EvtRenderEventXml)?;
+                            // Any UTF-16 XML beyond `(MAX_EVENT_XML_BYTES + 1) * 2` bytes
+                            // necessarily exceeds `MAX_EVENT_XML_BYTES` in UTF-8; skip it
+                            // cleanly so a single huge event cannot stall the bookmark.
+                            let xml = render_bounded(
+                                event.0,
+                                EvtRenderEventXml,
+                                (MAX_EVENT_XML_BYTES + 1) * 2,
+                            )?;
                             let release = each(xml);
                             self.last = Some(event);
                             out += 1;
@@ -197,24 +205,35 @@ impl Subscription {
         if !self.moved {
             return Ok(None);
         }
-        let xml = render(self.bookmark.0, EvtRenderBookmark)?;
+        let xml =
+            render_bounded(self.bookmark.0, EvtRenderBookmark, 64 * 1024)?.ok_or_else(|| {
+                windows::core::Error::from_hresult(ERROR_INSUFFICIENT_BUFFER.to_hresult())
+            })?;
         self.moved = false;
         Ok(Some(xml))
     }
 }
 
-/// Render an event or bookmark as XML.
-fn render(fragment: EVT_HANDLE, flags: EVT_RENDER_FLAGS) -> windows::core::Result<String> {
+/// Render an event or bookmark as XML, returning `Ok(None)` without allocating if its UTF-16
+/// representation exceeds `max_utf16_bytes`.
+fn render_bounded(
+    fragment: EVT_HANDLE,
+    flags: EVT_RENDER_FLAGS,
+    max_utf16_bytes: usize,
+) -> windows::core::Result<Option<String>> {
     let mut used = 0u32;
     let mut count = 0u32;
     // SAFETY: a zero-sized query for the needed buffer size; the out pointers are valid.
     match unsafe { EvtRender(None, fragment, flags.0, 0, None, &mut used, &mut count) } {
-        Ok(()) => return Ok(String::new()),
+        Ok(()) => return Ok(Some(String::new())),
         Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
         Err(e) => return Err(e),
     }
+    if (used as usize) > max_utf16_bytes {
+        return Ok(None);
+    }
     // `used` is in bytes of UTF-16, including the terminating NUL.
-    let units = (used as usize).div_ceil(2).min(MAX_EVENT_XML_BYTES * 2);
+    let units = (used as usize).div_ceil(2);
     let mut buf = vec![0u16; units];
     // SAFETY: `buf` is writable for `units * 2` bytes, which is the size passed.
     unsafe {
@@ -231,7 +250,7 @@ fn render(fragment: EVT_HANDLE, flags: EVT_RENDER_FLAGS) -> windows::core::Resul
     let len = ((used as usize) / 2).min(units);
     let text = &buf[..len];
     let text = text.strip_suffix(&[0]).unwrap_or(text);
-    Ok(String::from_utf16_lossy(text))
+    Ok(Some(String::from_utf16_lossy(text)))
 }
 
 #[derive(Debug)]
@@ -287,7 +306,11 @@ impl Collector for EventLog {
         let (template, blocks) = (&self.template, &mut self.script_blocks);
         let mut events = Vec::new();
         sub.next(max_events, wait, |xml| {
-            match event_xml_to_wef(&xml) {
+            let parsed = match xml {
+                Some(xml) => event_xml_to_wef(&xml),
+                None => Err("event XML is larger than 1 MiB".into()),
+            };
+            match parsed {
                 Ok(wef) => {
                     let ts = wef_time_us(&wef).unwrap_or_else(time::now_us);
                     events.extend(blocks.push(template.event(ts, None, wef), Instant::now()));

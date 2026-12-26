@@ -1,6 +1,24 @@
 //! Facts about the host for the heartbeat and for enrolment (including the machine id).
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::fs::File;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::io::Read;
 use std::net::UdpSocket;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::Path;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_HOST_FILE_BYTES: u64 = 64 * 1024;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_bounded(path: &Path) -> std::io::Result<String> {
+    let mut text = String::new();
+    File::open(path)?
+        .take(MAX_HOST_FILE_BYTES)
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
 
 /// OS, version, architecture and host name, plus details the server attaches to the host's
 /// events (distribution, kernel, addresses).
@@ -22,6 +40,7 @@ pub struct HostInfo {
 
 impl HostInfo {
     pub fn detect() -> Self {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut info = Self {
             hostname: gethostname::gethostname()
                 .to_string_lossy()
@@ -34,11 +53,12 @@ impl HostInfo {
             ips: primary_ips(),
             ..Self::default()
         };
-        if cfg!(target_os = "linux") {
+        #[cfg(target_os = "linux")]
+        {
             let release = agent_config::linux::OsRelease::read();
             info.os_id = Some(release.id).filter(|s| !s.is_empty());
             info.os_version_id = Some(release.version_id).filter(|s| !s.is_empty());
-            info.kernel_version = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            info.kernel_version = read_bounded(Path::new("/proc/sys/kernel/osrelease"))
                 .ok()
                 .map(|v| v.trim().chars().take(128).collect())
                 .filter(|v: &String| !v.is_empty());
@@ -63,16 +83,26 @@ pub fn primary_ips() -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 fn os_version() -> Option<String> {
-    let text = std::fs::read_to_string("/etc/os-release").ok()?;
-    os_release_version(&text)
+    ["/etc/os-release", "/usr/lib/os-release"]
+        .iter()
+        .find_map(|p| read_bounded(Path::new(p)).ok())
+        .and_then(|text| os_release_version(&text))
 }
 
 /// `PRETTY_NAME`, else `NAME VERSION_ID`, from os-release text.
 pub fn os_release_version(text: &str) -> Option<String> {
+    fn unquote(v: &str) -> &str {
+        for q in ['"', '\''] {
+            if let Some(inner) = v.strip_prefix(q).and_then(|s| s.strip_suffix(q)) {
+                return inner;
+            }
+        }
+        v
+    }
     let get = |key: &str| {
         text.lines()
-            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
-            .map(|v| v.trim().trim_matches('"').to_owned())
+            .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+            .map(|v| unquote(v.trim()).to_owned())
     };
     get("PRETTY_NAME")
         .or_else(|| {
@@ -87,7 +117,10 @@ pub fn os_release_version(text: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn os_version() -> Option<String> {
-    let text = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
+    let text = read_bounded(Path::new(
+        "/System/Library/CoreServices/SystemVersion.plist",
+    ))
+    .ok()?;
     plist_string(&text, "ProductVersion").map(|v| format!("macOS {v}"))
 }
 
@@ -128,7 +161,7 @@ pub fn machine_id() -> Result<String, String> {
 fn detect_machine_id() -> Result<String, String> {
     let mut errors = Vec::new();
     for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
-        match std::fs::read_to_string(path) {
+        match read_bounded(Path::new(path)) {
             Ok(text) => match parse_linux_machine_id(&text) {
                 Some(id) => return Ok(id),
                 None => errors.push(format!("{path} does not hold a machine id")),
@@ -221,6 +254,10 @@ mod tests {
         assert_eq!(
             os_release_version("NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"9.4\"").as_deref(),
             Some("Red Hat Enterprise Linux 9.4")
+        );
+        assert_eq!(
+            os_release_version("  PRETTY_NAME='Alpine Linux v3.20'\n").as_deref(),
+            Some("Alpine Linux v3.20")
         );
         assert_eq!(os_release_version("garbage"), None);
     }

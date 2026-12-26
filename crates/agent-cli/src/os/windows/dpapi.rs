@@ -7,7 +7,7 @@
 //! file ACL keeps other local accounts from reading it.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -45,18 +45,27 @@ pub struct DpapiCredential {
 impl CredentialProvider for DpapiCredential {
     fn credential(&self) -> Result<Option<Secret>, String> {
         let display = self.path.display();
-        let blob = match fs::read(&self.path) {
-            Ok(blob) => blob,
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{display}: {e}")),
         };
+        let mut blob = Vec::new();
+        file.take(MAX_BLOB_BYTES + 1)
+            .read_to_end(&mut blob)
+            .map_err(|e| format!("{display}: {e}"))?;
         if blob.len() as u64 > MAX_BLOB_BYTES {
             return Err(format!("{display} is not a credential file"));
         }
         let plain = unprotect(&blob).map_err(|e| format!("{display}: {e}"))?;
-        let text = String::from_utf8(plain)
-            .map_err(|_| format!("{display} does not hold a host credential"))?;
-        parse_host_credential(&text)
+        let text = match String::from_utf8(plain) {
+            Ok(text) => Secret::new(text),
+            Err(e) => {
+                wipe_bytes(&mut e.into_bytes());
+                return Err(format!("{display} does not hold a host credential"));
+            }
+        };
+        parse_host_credential(text.expose())
             .map(Some)
             .map_err(|e| format!("{display} {e}"))
     }
@@ -142,6 +151,14 @@ pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
     Ok(take_blob(output, true))
 }
 
+/// Overwrite a plaintext byte slice using volatile stores so the compiler cannot elide it.
+fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes {
+        // SAFETY: valid, aligned, exclusive reference to an element of `bytes`.
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+}
+
 /// Copy a DPAPI output buffer and free it, wiping it first when it held plaintext.
 fn take_blob(blob: CRYPT_INTEGER_BLOB, wipe: bool) -> Vec<u8> {
     if blob.pbData.is_null() {
@@ -152,7 +169,7 @@ fn take_blob(blob: CRYPT_INTEGER_BLOB, wipe: bool) -> Vec<u8> {
     let bytes = unsafe { std::slice::from_raw_parts_mut(blob.pbData, blob.cbData as usize) };
     let copy = bytes.to_vec();
     if wipe {
-        bytes.fill(0);
+        wipe_bytes(bytes);
     }
     // SAFETY: the buffer was allocated with LocalAlloc by DPAPI, is freed exactly once here,
     // and `bytes` is not used after this point.

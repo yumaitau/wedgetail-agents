@@ -147,8 +147,9 @@ impl Client {
     pub fn enrol(&self, token: &Secret, request: &EnrolRequest) -> Result<Enrolled, ApiError> {
         let body = serde_json::to_vec(request).map_err(|e| ApiError::BadResponse(e.to_string()))?;
         let text = self.post(ENROL_PATH, token, Some(&body))?;
-        let reply: EnrolReply = serde_json::from_str(&text)
+        let reply: EnrolReply = serde_json::from_str(text.expose())
             .map_err(|_| ApiError::BadResponse("not the enrolment JSON".into()))?;
+        let credential = checked_credential(reply.credential)?;
         if !is_host_id(&reply.host_id) {
             return Err(ApiError::BadResponse(
                 "host_id is missing or malformed".into(),
@@ -156,7 +157,7 @@ impl Client {
         }
         Ok(Enrolled {
             host_id: reply.host_id,
-            credential: checked_credential(reply.credential)?,
+            credential,
             rotate_after_days: rotate_after_days(reply.rotate_after_days),
         })
     }
@@ -165,19 +166,20 @@ impl Client {
     /// window (24 h) so requests already sent with it still land.
     pub fn rotate(&self, current: &Secret) -> Result<Rotated, ApiError> {
         let text = self.post(ROTATE_PATH, current, None)?;
-        let reply: RotateReply = serde_json::from_str(&text)
+        let reply: RotateReply = serde_json::from_str(text.expose())
             .map_err(|_| ApiError::BadResponse("not the rotation JSON".into()))?;
         Ok(Rotated {
             credential: checked_credential(reply.credential)?,
-            previous_valid_until: reply.previous_valid_until.map(|v| clean_text(&v, 64)),
+            previous_valid_until: reply.previous_valid_until.map(|v| sanitise_text(&v, 64)),
         })
     }
 
-    fn post(&self, path: &str, bearer: &Secret, json: Option<&[u8]>) -> Result<String, ApiError> {
+    fn post(&self, path: &str, bearer: &Secret, json: Option<&[u8]>) -> Result<Secret, ApiError> {
+        let auth = Secret::new(format!("Bearer {}", bearer.expose()));
         let request = self
             .agent
             .post(format!("{}{path}", self.endpoint))
-            .header("Authorization", &format!("Bearer {}", bearer.expose()))
+            .header("Authorization", auth.expose())
             .header("Accept", "application/json");
         let result = match json {
             Some(body) => request
@@ -200,7 +202,7 @@ impl Client {
             .read_to_string()
             .unwrap_or_default();
         match status {
-            200..=299 => Ok(text),
+            200..=299 => Ok(Secret::new(text)),
             401 => Err(ApiError::Unauthorized),
             408 | 425 | 429 | 500..=599 => Err(ApiError::Unavailable {
                 status,
@@ -231,8 +233,9 @@ fn transport_error(e: ureq::Error) -> ApiError {
 }
 
 fn checked_credential(value: String) -> Result<Secret, ApiError> {
-    if is_host_credential(&value) {
-        Ok(Secret::new(value))
+    let secret = Secret::new(value);
+    if is_host_credential(secret.expose()) {
+        Ok(secret)
     } else {
         Err(ApiError::BadResponse(
             "credential is missing or malformed".into(),
@@ -261,11 +264,7 @@ fn error_message(body: &str) -> String {
         .ok()
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
         .unwrap_or_default();
-    clean_text(&error, 200)
-}
-
-fn clean_text(text: &str, max: usize) -> String {
-    text.chars().filter(|c| !c.is_control()).take(max).collect()
+    sanitise_text(&error, 200)
 }
 
 /// The non-secret enrolment facts kept in `enrolment.json`.

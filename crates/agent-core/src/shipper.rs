@@ -350,10 +350,11 @@ impl Shipper {
     }
 
     fn post(&self, id: &str, body: &[u8], credential: &str) -> Outcome {
+        let auth = Secret::new(format!("Bearer {credential}"));
         let result = self
             .agent
             .post(&self.url)
-            .header("Authorization", &format!("Bearer {credential}"))
+            .header("Authorization", auth.expose())
             .header("Content-Type", "application/x-ndjson")
             .header("Content-Encoding", "gzip")
             .header("X-Wedgetail-Batch-Id", id)
