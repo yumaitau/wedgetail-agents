@@ -221,7 +221,13 @@ pub fn show_level_flags(level: LogLevel) -> &'static [&'static str] {
 
 pub fn log_show_start(us: u64) -> String {
     let s = time::format_rfc3339_us(us);
-    format!("{} {}+0000", &s[..10], &s[11..19])
+    match s.split_once('T') {
+        Some((date, time)) => {
+            let hms = time.split_once('.').map_or(time, |(hms, _)| hms);
+            format!("{date} {hms}+0000")
+        }
+        None => s,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -318,7 +324,10 @@ mod collector {
                         Ok(Some(line)) => (line, true),
                         Ok(None) => break,
                         // `log show` has finished: carry on with the stream.
-                        Err(_) => {
+                        Err(e) => {
+                            if !e.0.contains("exit status: 0") {
+                                log::warn!("{}: catch-up {e}", self.template.rule_id);
+                            }
                             self.catch_up = None;
                             continue;
                         }
@@ -487,6 +496,9 @@ mod tests {
             log_show_start(1_792_569_600_123_456),
             "2026-10-21 08:00:00+0000"
         );
+        // Large timestamps with 5+ digit years format cleanly without slicing panics.
+        let max = log_show_start(u64::MAX);
+        assert!(max.ends_with("+0000") && max.contains(' '), "{max}");
     }
 
     #[test]

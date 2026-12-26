@@ -177,3 +177,65 @@ fn list_presets_and_flag_validation() {
     );
     assert!(!stderr.contains(token), "must never echo token");
 }
+
+#[test]
+fn check_config_surfaces_warnings_and_status_detects_stale_state() {
+    let dir = setup("status-warn");
+    let etc = dir.0.join("etc");
+    let state = dir.0.join("state");
+    std::fs::create_dir_all(&state).expect("state");
+    let log = dir.0.join("app.log");
+    let config = etc.join("agent.toml");
+    // max_line_bytes larger than max_event_bytes produces a non-fatal warning.
+    std::fs::write(
+        &config,
+        main_config(&dir.0)
+            + &format!(
+                "[limits]\nmax_event_bytes = 8192\n[[rule]]\nid = \"app\"\ntype = \"file\"\npaths = [{log:?}]\nmax_line_bytes = 16384\n"
+            ),
+    )
+    .expect("write");
+
+    let config_arg = format!("--config={}", config.display());
+    let (ok, stdout, stderr) = run_cli(&["check-config", &config_arg]);
+    assert!(ok, "stderr={stderr}");
+    assert!(stdout.contains("warning:"), "{stdout}");
+
+    let (ok, stdout, stderr) = run_cli(&["check-config", "--json", &config_arg]);
+    assert!(ok, "stderr={stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(parsed["ok"], true);
+    assert!(
+        !parsed["warnings"].as_array().expect("warnings").is_empty(),
+        "{parsed}"
+    );
+
+    // A stale "running" status.json is flagged in both text and JSON output.
+    let status_file = state.join("status.json");
+    std::fs::write(
+        &status_file,
+        r#"{"agent_version":"0.1.0","agent_state":"running","pid":999,"updated":"2020-01-01T00:00:00.000000Z","uptime_s":10,"hostname":"web-01","os":"linux","os_version":"Ubuntu","buffer_events":0,"buffer_bytes":0,"dropped":{"buffer_full":0,"oversize":0,"sampled":0,"rate_limited":0},"sent_events":0,"sent_batches":0,"ship":{"last_success":null,"last_error":null},"collectors":[]}"#,
+    )
+    .expect("status");
+    let (ok, stdout, stderr) = run_cli(&["status", &config_arg]);
+    assert!(ok, "stderr={stderr}");
+    assert!(stdout.contains("(stale:"), "{stdout}");
+
+    let (ok, stdout, stderr) = run_cli(&["status", "--json", &config_arg]);
+    assert!(ok, "stderr={stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(parsed["stale"], true);
+    assert_eq!(parsed["agent_state"], "running");
+
+    // Cleanly stopped status.json is never flagged as stale.
+    std::fs::write(
+        &status_file,
+        r#"{"agent_version":"0.1.0","agent_state":"stopped","pid":999,"updated":"2020-01-01T00:00:00.000000Z","uptime_s":10,"hostname":"web-01","os":"linux","os_version":"Ubuntu","buffer_events":0,"buffer_bytes":0,"dropped":{"buffer_full":0,"oversize":0,"sampled":0,"rate_limited":0},"sent_events":0,"sent_batches":0,"ship":{"last_success":null,"last_error":null},"collectors":[]}"#,
+    )
+    .expect("status");
+    let (ok, stdout, stderr) = run_cli(&["status", "--json", &config_arg]);
+    assert!(ok, "stderr={stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(parsed["stale"], false);
+    assert_eq!(parsed["agent_state"], "stopped");
+}

@@ -98,7 +98,11 @@ impl LineProcess {
                 let mut reader = BufReader::new(stderr_pipe);
                 let mut buf = Vec::new();
                 while let Ok(Some(_)) = read_line_bounded(&mut reader, &mut buf, 512) {
-                    let line = String::from_utf8_lossy(&buf).trim().to_owned();
+                    let line: String = String::from_utf8_lossy(&buf)
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
                     if !line.is_empty()
                         && let Ok(mut state) = stderr_state.0.lock()
                     {
@@ -185,7 +189,7 @@ mod tests {
     #[test]
     fn streams_stdout_and_captures_last_stderr_line_on_exit() {
         let mut proc = LineProcess::spawn(sh(
-            "printf 'alpha\\nbeta\\n'; printf 'first warning\\npermission denied\\n' >&2; exit 2",
+            "printf 'alpha\\nbeta\\n'; printf 'first warning\\n\\033[31mpermission denied\\033[0m\\n' >&2; exit 2",
         ))
         .expect("spawn");
         let mut lines = Vec::new();
@@ -198,6 +202,7 @@ mod tests {
         };
         assert_eq!(lines, ["alpha", "beta"]);
         assert!(err.0.contains("permission denied"), "{err}");
+        assert!(!err.0.chars().any(char::is_control), "{:?}", err.0);
     }
 
     #[test]

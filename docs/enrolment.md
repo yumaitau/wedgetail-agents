@@ -158,8 +158,8 @@ credential, events keep buffering on disk (up to the buffer cap) and `status` sh
 `not enrolled`.
 
 Neither the token nor the credential is ever logged or printed: their types redact
-themselves in `Debug` and `Display` output, error messages never repeat them, and the HTTP
-client's errors never include request headers.
+themselves in `Debug` and `Display` output, zeroise their buffers in memory on drop, error
+messages never repeat them, and the HTTP client's errors never include request headers.
 
 ## Rotation
 
@@ -229,7 +229,8 @@ rotation:    issued 2026-10-21T08:00:00Z (3 days old), next rotation 2026-11-20T
 `status --json` adds the same facts as an `enrolment` object (`enrolled`, `host_id`,
 `endpoint`, `enrolled_at`, `credential_issued_at`, `credential_age_days`,
 `rotate_after_days`, `next_rotation`, `credential` = `stored`, `missing` or
-`unreadable: ...`, and `credential_store`).
+`unreadable: ...`, and `credential_store`), along with `agent_state` (`running` or `stopped`)
+and `stale` (`true` if a running `status.json` has not been updated within 30 seconds).
 
 ## Removing a host
 
