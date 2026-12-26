@@ -692,3 +692,75 @@ fn retired_evicts_oldest_fifo_instead_of_clearing_all() {
     assert_eq!(retired.remove(&(1, 3)), Some(30));
     assert_eq!(retired.remove(&(1, 4)), Some(40));
 }
+
+#[test]
+fn utmp_rotation_and_resume_preserve_record_alignment() {
+    let dir = Dir::new("utmp-align");
+    let path = dir.0.join("wtmp");
+    let rec = |user: &str, sec: i32| {
+        let mut r = vec![0u8; 384];
+        r[0..2].copy_from_slice(&7i16.to_le_bytes());
+        r[44..44 + user.len()].copy_from_slice(user.as_bytes());
+        r[340..344].copy_from_slice(&sec.to_le_bytes());
+        r
+    };
+    let first = rec("alice", 1_792_569_600);
+    let second = rec("bob", 1_792_569_660);
+    let mut data = first.clone();
+    data.extend_from_slice(&second[..100]);
+    std::fs::write(&path, &data).expect("write");
+
+    let mut spec = format_spec(&path, FileFormat::Utmp);
+    spec.utmp_layout = utmp::Layout::X86_64;
+    let mut t = tail_spec(spec.clone(), CollectorEnv::default());
+    t.start(None).expect("start");
+    let batch = t.poll(100, Duration::ZERO).expect("poll 1");
+    assert_eq!(batch.events.len(), 1);
+    assert_eq!(batch.events[0].fields["user"], "alice");
+
+    // Rotate away while 100 partial bytes of `second` were read; harvester retires at offset 384.
+    let rotated = dir.0.join("wtmp.1");
+    std::fs::rename(&path, &rotated).expect("rename");
+    assert!(
+        t.poll(100, Duration::ZERO)
+            .expect("retire")
+            .events
+            .is_empty()
+    );
+
+    // Finish writing `second` and rename back into the watched path: must resume at 384, not 484.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&rotated)
+        .and_then(|mut f| f.write_all(&second[100..]))
+        .expect("finish second");
+    std::fs::rename(&rotated, &path).expect("rename back");
+    let batch = t.poll(100, Duration::ZERO).expect("poll 2");
+    let users: Vec<_> = batch
+        .events
+        .iter()
+        .map(|e| e.fields["user"].clone())
+        .collect();
+    assert_eq!(users, ["bob"]);
+
+    // Even a misaligned saved checkpoint offset aligns down to the record boundary on resume.
+    let id = path_id(&path).expect("id").expect("exists").0;
+    let mut files = BTreeMap::new();
+    files.insert(
+        path.clone(),
+        FilePosition {
+            dev: id.0,
+            ino: id.1,
+            offset: 384 + 100,
+        },
+    );
+    let mut t2 = tail_spec(spec, CollectorEnv::default());
+    t2.start(Some(Checkpoint::File { files })).expect("restart");
+    let batch = t2.poll(100, Duration::ZERO).expect("poll aligned");
+    let users: Vec<_> = batch
+        .events
+        .iter()
+        .map(|e| e.fields["user"].clone())
+        .collect();
+    assert_eq!(users, ["bob"]);
+}

@@ -3,6 +3,8 @@
 //! compiled size of every expression is capped, so a rule cannot make the agent hang or
 //! balloon.
 
+use std::borrow::Cow;
+
 use regex::{NoExpand, Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 
 use crate::{Parser, Rule};
@@ -137,8 +139,8 @@ impl CompiledRule {
         let mut out: Option<String> = None;
         for (re, replace) in &self.redact {
             let current = out.as_deref().unwrap_or(text);
-            if re.is_match(current) {
-                out = Some(re.replace_all(current, NoExpand(replace)).into_owned());
+            if let Cow::Owned(replaced) = re.replace_all(current, NoExpand(replace)) {
+                out = Some(replaced);
             }
         }
         out

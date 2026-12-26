@@ -557,7 +557,15 @@ impl FileTail {
     }
 
     fn initial_offset(&mut self, path: &Path, id: FileId, len: u64) -> u64 {
-        let resume = |offset: u64| if offset <= len { offset } else { 0 };
+        let align = |offset: u64| {
+            if self.format == FileFormat::Utmp {
+                let size = self.utmp_layout.utmp_size() as u64;
+                offset - offset % size
+            } else {
+                offset
+            }
+        };
+        let resume = |offset: u64| if offset <= len { align(offset) } else { 0 };
         if let Some(offset) = self.retired.remove(&id) {
             return resume(offset);
         }
@@ -570,10 +578,7 @@ impl FileTail {
         }
         match (self.first_scan, self.start_at) {
             // Binary records start at a record boundary.
-            (true, StartAt::End) if self.format == FileFormat::Utmp => {
-                len - len % self.utmp_layout.utmp_size() as u64
-            }
-            (true, StartAt::End) => len,
+            (true, StartAt::End) => align(len),
             // New since the agent started, or start_at = "beginning".
             _ => 0,
         }
@@ -757,6 +762,11 @@ impl Harvester {
 
     /// Hand over a partial last line of a file that will not grow any more.
     fn flush_partial(&mut self, out: &mut Vec<Line>, max_line_bytes: usize) {
+        if self.record_size.is_some() {
+            // Keep binary utmp offsets on a record boundary; never emit a truncated record.
+            self.partial.clear();
+            return;
+        }
         if self.pending_cr {
             self.push_partial(b"\r", max_line_bytes);
             self.pending_cr = false;
@@ -801,7 +811,8 @@ impl Harvester {
             self.offset = 0;
             self.read_pos = 0;
         }
-        let eof = self.read_lines(chunk, max, max_line_bytes, &mut lines)?;
+        let read_result = self.read_lines(chunk, max, max_line_bytes, &mut lines);
+        let eof = matches!(read_result, Ok(true));
         if !self.seen && eof {
             // Rotated away or deleted, and drained.
             self.flush_partial(&mut lines, max_line_bytes);
@@ -816,7 +827,7 @@ impl Harvester {
                 a.flush_all(audit_out);
             }
         }
-        Ok(())
+        read_result.map(|_| ())
     }
 
     fn assemble(
@@ -884,19 +895,19 @@ impl Collector for FileTail {
             if count > 0 {
                 let start = self.next_harvester % count;
                 let mut visited = 0;
+                let mut failed_warnings: Vec<(PathBuf, String)> = Vec::new();
                 while visited < count && events.len() < max_events {
                     let i = (start + visited) % count;
                     visited += 1;
                     let h = &mut self.harvesters[i];
-                    h.poll(
+                    let poll_result = h.poll(
                         &mut self.chunk,
                         max_events - events.len(),
                         self.max_line_bytes,
                         self.multiline.as_ref(),
                         &mut assembled,
                         &mut audit,
-                    )
-                    .map_err(|e| CollectorError(format!("{}: {e}", h.path.display())))?;
+                    );
                     if h.last_line.elapsed() >= self.flush_after
                         && let Some(a) = &mut h.assembler
                     {
@@ -906,18 +917,38 @@ impl Collector for FileTail {
                         a.flush_idle(Instant::now(), &mut audit);
                     }
                     let path = h.path.clone();
+                    let had_error = poll_result.is_err();
+                    if let Err(e) = poll_result {
+                        // In a multi-file rule (or after already collecting events), isolate the
+                        // failing handle so sibling files keep draining and nothing is lost.
+                        if count == 1
+                            && events.is_empty()
+                            && assembled.is_empty()
+                            && audit.is_empty()
+                        {
+                            return Err(CollectorError(format!("{}: {e}", path.display())));
+                        }
+                        h.closed = true;
+                        failed_warnings.push((path.clone(), format!("{}: {e}", path.display())));
+                    }
                     self.to_events(
                         &path,
                         std::mem::take(&mut assembled),
                         std::mem::take(&mut audit),
                         &mut events,
                     );
+                    if had_error {
+                        continue;
+                    }
                 }
                 self.next_harvester = (start + visited) % count;
+                for (path, message) in failed_warnings {
+                    self.warn_once(&path, &message);
+                }
             }
             for h in self.harvesters.iter().filter(|h| h.closed) {
                 log::info!("{} was rotated or removed; done with it", h.path.display());
-                self.retired.insert(h.id, h.read_pos, MAX_RETIRED);
+                self.retired.insert(h.id, h.offset, MAX_RETIRED);
             }
             self.harvesters.retain(|h| !h.closed);
             if self.harvesters.is_empty() {
