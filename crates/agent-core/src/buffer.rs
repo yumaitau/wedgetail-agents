@@ -73,6 +73,9 @@ pub struct Peeked {
     /// Set when these records are a batch that was in flight before a restart: it must be
     /// resent with this id.
     pub inflight_id: Option<String>,
+    /// Position after corrupt data skipped during the peek. When `lines` is empty and this is
+    /// set, pass it to [`DiskBuffer::skip_corrupt`] so the queue moves past the corrupt bytes.
+    pub skipped_to: Option<Position>,
 }
 
 #[derive(Debug)]
@@ -130,7 +133,7 @@ impl DiskBuffer {
         let mut buffer = Self {
             dir: dir.to_path_buf(),
             max_bytes,
-            segment_max: (max_bytes / 16).clamp(1024 * 1024, 16 * 1024 * 1024),
+            segment_max: (max_bytes / 16).clamp(64 * 1024, 16 * 1024 * 1024),
             meta,
             segments,
             writer: None,
@@ -305,35 +308,80 @@ impl DiskBuffer {
     /// Read up to `max_records` records or `max_bytes` of payload from the cursor. If a batch
     /// was in flight, returns exactly that batch.
     pub fn peek(&self, max_records: usize, max_bytes: u64) -> io::Result<Peeked> {
-        let (limit_records, inflight_id) = match &self.meta.inflight {
+        let (limit_records, inflight_end, inflight_id) = match &self.meta.inflight {
             Some(i) => (
                 usize::try_from(i.records).unwrap_or(usize::MAX),
+                Some(i.end),
                 Some(i.id.clone()),
             ),
-            None => (max_records, None),
+            None => (max_records, None, None),
         };
         let start = self.meta.cursor;
         let mut lines = Vec::new();
         let mut ends = Vec::new();
+        let mut skipped_to = None;
         let mut total = 0u64;
         'segments: for seg in self.segments.iter().filter(|s| s.id >= start.segment) {
+            if inflight_end.is_some_and(|end| seg.id > end.segment) {
+                break;
+            }
             let from = if seg.id == start.segment {
                 start.offset
             } else {
                 0
             };
-            if from >= seg.len {
+            let seg_limit = match inflight_end {
+                Some(end) if seg.id == end.segment => seg.len.min(end.offset),
+                _ => seg.len,
+            };
+            if from >= seg_limit {
                 continue;
             }
             let mut file = File::open(segment_path(&self.dir, seg.id))?;
             file.seek(SeekFrom::Start(from))?;
-            let mut reader = io::BufReader::new(file.take(seg.len - from));
+            let mut reader = io::BufReader::new(file.take(seg_limit - from));
             let mut offset = from;
-            while offset < seg.len && lines.len() < limit_records {
+            while offset < seg_limit && lines.len() < limit_records {
+                if offset + HEADER > seg_limit {
+                    log::warn!(
+                        "disk buffer: truncated header in segment {:016x} at offset {offset}; skipping remainder",
+                        seg.id
+                    );
+                    skipped_to = Some(Position {
+                        segment: seg.id,
+                        offset: seg_limit,
+                    });
+                    break;
+                }
                 let mut header = [0u8; 8];
-                reader.read_exact(&mut header)?;
+                match reader.read_exact(&mut header) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        log::warn!(
+                            "disk buffer: unexpected end of segment {:016x} at offset {offset}; skipping remainder",
+                            seg.id
+                        );
+                        skipped_to = Some(Position {
+                            segment: seg.id,
+                            offset: seg_limit,
+                        });
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
                 let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
                 let crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+                if len > MAX_RECORD || offset + HEADER + u64::from(len) > seg_limit {
+                    log::warn!(
+                        "disk buffer: corrupt record length ({len}) in segment {:016x} at offset {offset}; skipping remainder",
+                        seg.id
+                    );
+                    skipped_to = Some(Position {
+                        segment: seg.id,
+                        offset: seg_limit,
+                    });
+                    break;
+                }
                 if inflight_id.is_none()
                     && !lines.is_empty()
                     && total + u64::from(len) + 1 > max_bytes
@@ -341,14 +389,33 @@ impl DiskBuffer {
                     break 'segments;
                 }
                 let mut payload = vec![0u8; len as usize];
-                reader.read_exact(&mut payload)?;
+                match reader.read_exact(&mut payload) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        log::warn!(
+                            "disk buffer: truncated payload in segment {:016x} at offset {offset}; skipping remainder",
+                            seg.id
+                        );
+                        skipped_to = Some(Position {
+                            segment: seg.id,
+                            offset: seg_limit,
+                        });
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+                let record_start = offset;
                 offset += HEADER + u64::from(len);
                 if crc32fast::hash(&payload) != crc {
                     // Bit rot: skip the record rather than ship garbage.
                     log::warn!(
-                        "disk buffer: skipped a corrupt record in segment {:016x}",
+                        "disk buffer: skipped a corrupt record in segment {:016x} at offset {record_start}",
                         seg.id
                     );
+                    skipped_to = Some(Position {
+                        segment: seg.id,
+                        offset,
+                    });
                     continue;
                 }
                 total += u64::from(len) + 1;
@@ -367,7 +434,18 @@ impl DiskBuffer {
             lines,
             ends,
             inflight_id,
+            skipped_to,
         })
+    }
+
+    /// Advance the cursor past corrupt bytes skipped during [`peek`](Self::peek) when no valid
+    /// records could be read. A no-op if the cursor moved since the peek.
+    pub fn skip_corrupt(&mut self, start: Position, end: Position) -> io::Result<()> {
+        if start != self.meta.cursor || end <= start {
+            return Ok(());
+        }
+        self.meta.inflight = None;
+        self.advance_cursor(end)
     }
 
     /// Record that the first `records` peeked records are about to be sent, ending at `end`.
@@ -412,19 +490,24 @@ impl DiskBuffer {
             // The batch's records were dropped for space while it was being sent.
             return Ok(());
         };
-        self.meta.cursor = inflight.end;
-        // Move to the next segment when the cursor is at the end of a closed one.
-        while let Some(seg) = self
+        self.advance_cursor(inflight.end)
+    }
+
+    fn advance_cursor(&mut self, to: Position) -> io::Result<()> {
+        self.meta.cursor = to;
+        // Move to the next existing segment when the cursor is at the end of a closed one.
+        while let Some(idx) = self
             .segments
             .iter()
-            .find(|s| s.id == self.meta.cursor.segment)
+            .position(|s| s.id == self.meta.cursor.segment)
         {
-            let is_tail = self.segments.back().is_some_and(|t| t.id == seg.id);
+            let seg = &self.segments[idx];
+            let is_tail = idx + 1 == self.segments.len();
             if is_tail || self.meta.cursor.offset < seg.len {
                 break;
             }
             self.meta.cursor = Position {
-                segment: seg.id + 1,
+                segment: self.segments[idx + 1].id,
                 offset: 0,
             };
         }
@@ -724,5 +807,90 @@ pub(crate) mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn corrupt_crc_at_tail_advances_via_skip_corrupt() {
+        let dir = TempDir::new("corrupt-crc");
+        let mut buf = DiskBuffer::open(&dir.0, 16 << 20).expect("open");
+        buf.append(&lines(0..2)).expect("append");
+        // Flip a byte in the second record's payload on disk while the buffer is open.
+        let seg = segment_path(&dir.0, 0);
+        let mut data = fs::read(&seg).expect("read");
+        let last = data.len() - 1;
+        data[last] ^= 0xff;
+        fs::write(&seg, &data).expect("corrupt");
+
+        // First peek delivers the valid record; ack moves the cursor to the corrupt second record.
+        let (id, got) = take_batch(&mut buf, 10);
+        assert_eq!(got, lines(0..1));
+        buf.ack(&id).expect("ack");
+
+        // Second peek sees only the corrupt record and tells the caller where to advance.
+        let peeked = buf.peek(10, u64::MAX).expect("peek");
+        assert!(peeked.lines.is_empty());
+        let to = peeked.skipped_to.expect("skipped_to");
+        buf.skip_corrupt(peeked.start, to).expect("skip_corrupt");
+        assert_eq!(buf.pending_records(), 0);
+        let again = buf.peek(10, u64::MAX).expect("peek again");
+        assert!(again.lines.is_empty() && again.skipped_to.is_none());
+    }
+
+    #[test]
+    fn corrupt_length_header_in_older_segment_does_not_oom_or_stall() {
+        let dir = TempDir::new("corrupt-len");
+        // 1 MiB cap -> 64 KiB segments so we quickly span two segments.
+        let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+        let big = vec![b'a'; 40 * 1024];
+        buf.append(&[&big, &big]).expect("append two segments");
+        assert_eq!(buf.segments.len(), 2);
+
+        // Corrupt the first record's length field in segment 0 to claim 2 GiB.
+        let seg0 = segment_path(&dir.0, 0);
+        let mut data = fs::read(&seg0).expect("read");
+        data[0..4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+        fs::write(&seg0, &data).expect("corrupt");
+
+        // Peek skips the unreadable remainder of segment 0 and returns segment 1's valid record.
+        let peeked = buf.peek(10, u64::MAX).expect("peek");
+        assert_eq!(peeked.lines, vec![big]);
+        let end = *peeked.ends.last().expect("end");
+        let id = buf.begin(peeked.start, 1, end).expect("begin").expect("id");
+        buf.ack(&id).expect("ack");
+        assert_eq!(buf.pending_records(), 0);
+        assert_eq!(buf.segments.len(), 1);
+    }
+
+    #[test]
+    fn inflight_batch_with_corrupt_record_does_not_pull_past_inflight_end() {
+        let dir = TempDir::new("corrupt-inflight");
+        let mut buf = DiskBuffer::open(&dir.0, 16 << 20).expect("open");
+        buf.append(&lines(0..5)).expect("append");
+        // Put the first 2 records in flight.
+        let (_id, sent) = take_batch(&mut buf, 2);
+        assert_eq!(sent, lines(0..2));
+
+        // Corrupt the first record's payload on disk (still in flight).
+        let seg = segment_path(&dir.0, 0);
+        let mut data = fs::read(&seg).expect("read");
+        data[HEADER as usize] ^= 0xff;
+        fs::write(&seg, &data).expect("corrupt");
+
+        // Re-peeking the in-flight batch must return only record 1 (not record 2!).
+        let peeked = buf.peek(100, u64::MAX).expect("peek");
+        assert_eq!(peeked.lines, lines(1..2));
+
+        // If every record in the in-flight batch is corrupt, skip_corrupt clears inflight
+        // and lets record 2..5 proceed.
+        let second_start = buf.segments[0].starts[1] as usize;
+        data[second_start + HEADER as usize] ^= 0xff;
+        fs::write(&seg, &data).expect("corrupt second");
+        let peeked = buf.peek(100, u64::MAX).expect("peek");
+        assert!(peeked.lines.is_empty());
+        let to = peeked.skipped_to.expect("skipped_to");
+        buf.skip_corrupt(peeked.start, to).expect("skip");
+        let next = buf.peek(100, u64::MAX).expect("peek next");
+        assert!(next.inflight_id.is_none());
+        assert_eq!(next.lines, lines(2..5));
     }
 }

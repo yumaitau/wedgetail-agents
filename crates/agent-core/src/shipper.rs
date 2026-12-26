@@ -199,6 +199,10 @@ impl Shipper {
         let limits = self.opts.limits;
         let peeked = lock(buffer).peek(limits.max_records, limits.max_uncompressed_bytes as u64)?;
         if peeked.lines.is_empty() {
+            if let Some(to) = peeked.skipped_to {
+                lock(buffer).skip_corrupt(peeked.start, to)?;
+                return Ok(true);
+            }
             self.pending_since = None;
             return Ok(false);
         }
@@ -209,8 +213,8 @@ impl Shipper {
         }
         let since = *self.pending_since.get_or_insert_with(Instant::now);
         let raw: usize = peeked.lines.iter().map(|l| l.len() + 1).sum();
-        let full =
-            peeked.lines.len() >= limits.max_records || raw * 2 >= limits.max_uncompressed_bytes;
+        let full = peeked.lines.len() >= limits.max_records
+            || raw.saturating_mul(2) >= limits.max_uncompressed_bytes;
         if peeked.inflight_id.is_none() && !full && since.elapsed() < self.opts.flush_interval {
             return Ok(false);
         }
@@ -244,6 +248,9 @@ impl Shipper {
                     continue;
                 }
                 Some(Outcome::TooLarge) => {
+                    log::warn!(
+                        "server rejected single event in batch {id} as too large (HTTP 413); dropping it"
+                    );
                     lock(buffer).ack(&id)?;
                     Metrics::add(&self.metrics.dropped_oversize, 1);
                 }
@@ -531,6 +538,8 @@ pub(crate) mod test_server {
                     resp.push_str("\r\n");
                     resp.push_str(&body);
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
             });
             server
@@ -852,5 +861,31 @@ mod tests {
         assert!(matches!(classify(413, None, ""), Outcome::TooLarge));
         assert!(matches!(classify(400, None, ""), Outcome::Rejected(_)));
         assert!(matches!(classify(415, None, ""), Outcome::Rejected(_)));
+    }
+
+    #[test]
+    fn shipper_advances_past_corrupt_buffer_record_without_stalling() {
+        let server = Server::start(vec![]);
+        let dir = TempDir::new("ship-corrupt");
+        let buf = filled(&dir, 0..1);
+        // Flip a byte in the only buffered record so CRC verification fails.
+        let seg = dir.0.join("0000000000000000.seg");
+        let mut data = std::fs::read(&seg).expect("read");
+        let last = data.len() - 1;
+        data[last] ^= 0xff;
+        std::fs::write(&seg, &data).expect("corrupt");
+
+        let mut s = shipper(&server.url, 100);
+        // First pass advances past the corrupt record; second pass sees an empty buffer.
+        assert!(s.ship_once(&buf, &Stop::new()).expect("skip corrupt"));
+        assert_eq!(lock(&buf).pending_records(), 0);
+        assert!(!s.ship_once(&buf, &Stop::new()).expect("empty"));
+        assert!(server.requests().is_empty());
+
+        // Subsequent healthy records still ship normally.
+        lock(&buf).append(&records(1..3)).expect("append");
+        assert!(s.ship_once(&buf, &Stop::new()).expect("ship valid"));
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(server.requests()[0].lines, records(1..3));
     }
 }
