@@ -4,8 +4,8 @@
 //! period) are kept in `enrolment.json` in the state directory; the credential itself only in
 //! the [`CredentialStore`].
 
-use std::fs;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use crate::credential::{CredentialStore, Secret, is_host_credential, write_priva
 use crate::host::{self, HostInfo};
 use crate::shipper::http_agent;
 use crate::stop::Stop;
-use crate::telemetry::AGENT_VERSION;
+use crate::telemetry::{AGENT_VERSION, sanitise_text};
 
 pub const ENROL_PATH: &str = "/v1/agent/enrol";
 pub const ROTATE_PATH: &str = "/v1/agent/rotate";
@@ -28,6 +28,7 @@ pub const ENROLMENT_FILE: &str = "enrolment.json";
 pub const DEFAULT_ROTATE_AFTER_DAYS: u32 = 30;
 const MAX_ROTATE_AFTER_DAYS: u32 = 365;
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+const MAX_ENROLMENT_BYTES: u64 = 64 * 1024;
 const DAY_S: u64 = 86_400;
 
 /// The enrolment request body.
@@ -221,10 +222,11 @@ fn transport_error(e: ureq::Error) -> ApiError {
             .is_some_and(|inner| inner.is::<rustls::Error>()),
         _ => false,
     };
+    let msg = sanitise_text(&e.to_string(), 512);
     if tls {
-        ApiError::Tls(e.to_string())
+        ApiError::Tls(msg)
     } else {
-        ApiError::Network(e.to_string())
+        ApiError::Network(msg)
     }
 }
 
@@ -299,11 +301,18 @@ impl EnrolmentInfo {
     /// `Ok(None)` when the host has not been enrolled.
     pub fn load(state_dir: &Path) -> Result<Option<Self>, String> {
         let path = Self::path(state_dir);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
+        let file = match File::open(&path) {
+            Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
+        let mut text = String::new();
+        file.take(MAX_ENROLMENT_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if text.len() as u64 > MAX_ENROLMENT_BYTES {
+            return Err(format!("{}: file is too large", path.display()));
+        }
         serde_json::from_str(&text)
             .map(Some)
             .map_err(|e| format!("{}: {e}", path.display()))
@@ -337,9 +346,12 @@ pub fn now_s() -> u64 {
 
 /// `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn rfc3339(s: u64) -> String {
-    let full = time::format_rfc3339_us(s * 1_000_000);
-    // Drop the always-zero microseconds.
-    format!("{}Z", &full[..19])
+    let full = time::format_rfc3339_us(s.saturating_mul(1_000_000));
+    // Drop the always-zero microseconds without assuming a 4-digit year.
+    match full.split_once('.') {
+        Some((head, _)) => format!("{head}Z"),
+        None => full,
+    }
 }
 
 /// When to check and how to retry.
@@ -372,6 +384,9 @@ pub struct Rotator {
     state_dir: PathBuf,
     opts: RotationOptions,
     backoff: Backoff,
+    /// Updated metadata waiting to be saved after a credential was already rotated and stored,
+    /// so a transient disk error on `enrolment.json` does not trigger a second rotation.
+    pending_info: Option<EnrolmentInfo>,
 }
 
 impl Rotator {
@@ -387,6 +402,7 @@ impl Rotator {
             state_dir: state_dir.to_owned(),
             backoff: Backoff::new(opts.retry_base, opts.retry_cap),
             opts,
+            pending_info: None,
         })
     }
 
@@ -401,6 +417,14 @@ impl Rotator {
 
     /// Rotate if due. Returns how long to wait before the next check.
     pub fn check(&mut self, now: u64) -> Duration {
+        if let Some(pending) = self.pending_info.take() {
+            if let Err(e) = pending.save(&self.state_dir) {
+                log::error!("rotation: {e}");
+                self.pending_info = Some(pending);
+                return self.retry_delay(None);
+            }
+            self.backoff.reset();
+        }
         let info = match EnrolmentInfo::load(&self.state_dir) {
             Ok(Some(info)) => info,
             // Not enrolled (or enrolled by hand without enrolment.json): nothing to rotate.
@@ -436,6 +460,8 @@ impl Rotator {
                 info.credential_issued_at = rfc3339(now);
                 if let Err(e) = info.save(&self.state_dir) {
                     log::error!("rotation: {e}");
+                    self.pending_info = Some(info);
+                    return self.retry_delay(None);
                 }
                 log::info!(
                     "host credential rotated; the previous one is accepted until {}",
@@ -474,6 +500,7 @@ impl Rotator {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -957,6 +984,71 @@ mod tests {
             "the old credential is not used after the new one is stored"
         );
         assert_eq!(stored(&store), CRED_B);
+    }
+
+    #[test]
+    fn rfc3339_handles_large_timestamps_without_panicking() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        // Beyond year 9999 and u64::MAX must not overflow or slice-panic.
+        assert!(rfc3339(u64::MAX).ends_with('Z'));
+        assert!(rfc3339(300_000_000_000).ends_with('Z'));
+    }
+
+    #[test]
+    fn rotator_retries_saving_enrolment_info_without_double_rotating() {
+        let server = Server::start(vec![json_reply(
+            200,
+            &format!(r#"{{"credential":"{CRED_B}"}}"#),
+        )]);
+        let dir = TempDir::new("rotator-pending-info");
+        fs::create_dir_all(&dir.0).expect("mkdir");
+        // Store the credential in a separate writable directory so we can make the metadata
+        // write fail without blocking the credential store itself.
+        let cred_dir = TempDir::new("rotator-pending-cred");
+        fs::create_dir_all(&cred_dir.0).expect("mkdir cred");
+        let store = Arc::new(FileCredential {
+            path: cred_dir.0.join("credential"),
+        });
+        store.store(&Secret::new(CRED_A.into())).expect("store A");
+        let issued = 1_790_000_000;
+        EnrolmentInfo::new("h0st00000001", &server.url, 30, issued)
+            .save(&dir.0)
+            .expect("save");
+        let mut rotator = Rotator::new(
+            &server.url,
+            store.clone(),
+            &dir.0,
+            RotationOptions {
+                check_interval: Duration::from_secs(60),
+                retry_base: Duration::from_millis(100),
+                retry_cap: Duration::from_millis(400),
+            },
+        )
+        .expect("rotator");
+
+        // Pre-seed pending_info as if store.store succeeded right before enrolment.json failed
+        // to save, then block enrolment.json temporarily.
+        let due = issued + 31 * DAY_S;
+        let updated = EnrolmentInfo {
+            credential_issued_at: rfc3339(due),
+            ..EnrolmentInfo::new("h0st00000001", &server.url, 30, issued)
+        };
+        rotator.pending_info = Some(updated.clone());
+        fs::remove_file(EnrolmentInfo::path(&dir.0)).expect("rm old");
+        fs::create_dir_all(EnrolmentInfo::path(&dir.0)).expect("mkdir blocker");
+
+        // Retry fails to persist metadata and must NOT call /v1/agent/rotate.
+        let delay = rotator.check(due);
+        assert!(delay <= Duration::from_millis(400), "{delay:?}");
+        assert!(server.requests().is_empty());
+        assert!(rotator.pending_info.is_some());
+
+        // Once the metadata path is writable again, pending_info flushes without rotating.
+        fs::remove_dir(EnrolmentInfo::path(&dir.0)).expect("rmdir blocker");
+        let wait = rotator.check(due + 10);
+        assert_eq!(wait, Duration::from_secs(60));
+        assert!(server.requests().is_empty());
+        assert_eq!(EnrolmentInfo::load(&dir.0).expect("load"), Some(updated));
     }
 
     /// A TLS server with a self-signed certificate for `localhost`, which no OS trusts.

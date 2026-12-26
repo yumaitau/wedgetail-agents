@@ -53,10 +53,11 @@ pub fn encode(lines: &[Vec<u8>], limits: &BatchLimits) -> Result<Encoded, Oversi
     let mut n = 0;
     let mut raw = 0usize;
     for line in lines.iter().take(limits.max_records) {
-        if raw + line.len() + 1 > limits.max_uncompressed_bytes {
+        let next = raw.saturating_add(line.len()).saturating_add(1);
+        if next > limits.max_uncompressed_bytes {
             break;
         }
-        raw += line.len() + 1;
+        raw = next;
         n += 1;
     }
     if n == 0 {

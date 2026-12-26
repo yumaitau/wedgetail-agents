@@ -2,7 +2,8 @@
 //! they cover are in the disk buffer.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use agent_collectors::Checkpoint;
@@ -10,6 +11,8 @@ use agent_collectors::Checkpoint;
 use crate::buffer::write_atomic;
 
 const FILE: &str = "checkpoints.json";
+/// Largest `checkpoints.json` read on startup so a corrupt file cannot exhaust memory.
+const MAX_CHECKPOINTS_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct CheckpointStore {
@@ -22,11 +25,21 @@ impl CheckpointStore {
     /// their default start position rather than the agent refusing to start.
     pub fn open(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let map = match std::fs::read(dir.join(FILE)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                log::warn!("ignoring unreadable {FILE}: {e}");
-                BTreeMap::new()
-            }),
+        let map = match File::open(dir.join(FILE)) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(MAX_CHECKPOINTS_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_CHECKPOINTS_BYTES {
+                    log::warn!("ignoring oversized {FILE} (exceeds {MAX_CHECKPOINTS_BYTES} bytes)");
+                    BTreeMap::new()
+                } else {
+                    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                        log::warn!("ignoring unreadable {FILE}: {e}");
+                        BTreeMap::new()
+                    })
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e),
         };
@@ -40,14 +53,28 @@ impl CheckpointStore {
         self.map.get(rule_id).cloned()
     }
 
-    /// Set and persist one rule's checkpoint.
+    /// Set and persist one rule's checkpoint. If persistence fails, the in-memory map is rolled
+    /// back so a retry with the same checkpoint will attempt the write again.
     pub fn save(&mut self, rule_id: &str, checkpoint: Checkpoint) -> io::Result<()> {
         if self.map.get(rule_id) == Some(&checkpoint) {
             return Ok(());
         }
-        self.map.insert(rule_id.to_owned(), checkpoint);
-        let bytes = serde_json::to_vec(&self.map).map_err(io::Error::other)?;
-        write_atomic(&self.dir, FILE, &bytes)
+        let previous = self.map.insert(rule_id.to_owned(), checkpoint);
+        let result = serde_json::to_vec(&self.map)
+            .map_err(io::Error::other)
+            .and_then(|bytes| write_atomic(&self.dir, FILE, &bytes));
+        if let Err(e) = result {
+            match previous {
+                Some(old) => {
+                    self.map.insert(rule_id.to_owned(), old);
+                }
+                None => {
+                    self.map.remove(rule_id);
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -81,5 +108,27 @@ mod tests {
             None
         );
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn failed_save_rolls_back_in_memory_state_so_retry_persists() {
+        let dir = std::env::temp_dir().join(format!("wt-cp-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = CheckpointStore::open(&dir).expect("open");
+        // Block the rename target with a directory so write_atomic fails.
+        std::fs::create_dir_all(dir.join(FILE)).expect("mkdir blocker");
+        let cp = Checkpoint::Journald {
+            cursor: "s=42".into(),
+        };
+        assert!(store.save("ssh", cp.clone()).is_err());
+        assert_eq!(store.get("ssh"), None);
+
+        std::fs::remove_dir(dir.join(FILE)).expect("rmdir blocker");
+        store.save("ssh", cp.clone()).expect("retry succeeds");
+        assert_eq!(
+            CheckpointStore::open(&dir).expect("reopen").get("ssh"),
+            Some(cp)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

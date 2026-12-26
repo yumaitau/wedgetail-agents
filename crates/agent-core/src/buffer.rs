@@ -20,13 +20,16 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 const HEADER: u64 = 8;
 const META: &str = "meta.json";
+const MAX_META_BYTES: u64 = 64 * 1024;
 /// A record can never be larger than this; anything claiming more is corruption.
 const MAX_RECORD: u32 = 16 * 1024 * 1024;
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A point in the buffer: a segment and a byte offset within it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -97,9 +100,16 @@ impl DiskBuffer {
     /// Open or create the buffer in `dir`, capped at `max_bytes`.
     pub fn open(dir: &Path, max_bytes: u64) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let meta = match fs::read(dir.join(META)) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| io::Error::other(format!("buffer meta.json: {e}")))?,
+        let meta = match File::open(dir.join(META)) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(MAX_META_BYTES + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_META_BYTES {
+                    return Err(io::Error::other("buffer meta.json is too large"));
+                }
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| io::Error::other(format!("buffer meta.json: {e}")))?
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Meta {
                 nonce: format!("{:016x}", fastrand::u64(..)),
                 cursor: Position {
@@ -171,6 +181,16 @@ impl DiskBuffer {
         if lines.is_empty() {
             return Ok(());
         }
+        // Validate every record length before writing so an oversized item never leaves a partial
+        // batch in the active segment.
+        for line in lines {
+            if !u32::try_from(line.as_ref().len()).is_ok_and(|l| l <= MAX_RECORD) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "record larger than the buffer allows",
+                ));
+            }
+        }
         if self.writer.is_none()
             && let Some(tail) = self.segments.back()
         {
@@ -180,35 +200,47 @@ impl DiskBuffer {
                 .open(segment_path(&self.dir, tail.id))?;
             self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
         }
-        for line in lines {
-            let payload = line.as_ref();
-            let len = u32::try_from(payload.len())
-                .ok()
-                .filter(|&l| l <= MAX_RECORD)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "record larger than the buffer allows",
-                    )
-                })?;
-            let tail_full = self
-                .segments
-                .back()
-                .is_none_or(|s| s.len > 0 && s.len + HEADER + u64::from(len) > self.segment_max);
-            if tail_full {
-                self.roll()?;
+        let mut synced = self.segments.back().map(|t| (t.id, t.len, t.starts.len()));
+        let write_result: io::Result<()> = (|| {
+            for line in lines {
+                let payload = line.as_ref();
+                let len = payload.len() as u32;
+                let tail_full = self.segments.back().is_none_or(|s| {
+                    s.len > 0 && s.len + HEADER + u64::from(len) > self.segment_max
+                });
+                if tail_full {
+                    self.roll()?;
+                    synced = self.segments.back().map(|t| (t.id, t.len, t.starts.len()));
+                }
+                let (writer, tail) = match (self.writer.as_mut(), self.segments.back_mut()) {
+                    (Some(w), Some(t)) => (w, t),
+                    _ => return Err(io::Error::other("buffer has no open segment")),
+                };
+                writer.write_all(&len.to_le_bytes())?;
+                writer.write_all(&crc32fast::hash(payload).to_le_bytes())?;
+                writer.write_all(payload)?;
+                tail.starts.push(tail.len);
+                tail.len += HEADER + u64::from(len);
             }
-            let (writer, tail) = match (self.writer.as_mut(), self.segments.back_mut()) {
-                (Some(w), Some(t)) => (w, t),
-                _ => return Err(io::Error::other("buffer has no open segment")),
-            };
-            writer.write_all(&len.to_le_bytes())?;
-            writer.write_all(&crc32fast::hash(payload).to_le_bytes())?;
-            writer.write_all(payload)?;
-            tail.starts.push(tail.len);
-            tail.len += HEADER + u64::from(len);
+            self.sync_writer()
+        })();
+        if let Err(e) = write_result {
+            // Discard any buffered partial bytes and truncate the tail segment back to the last
+            // synced boundary so a transient write error cannot corrupt later appends.
+            self.writer = None;
+            if let Some((seg_id, len, starts_len)) = synced
+                && let Some(tail) = self.segments.back_mut()
+                && tail.id == seg_id
+            {
+                tail.len = len;
+                tail.starts.truncate(starts_len);
+                let _ = OpenOptions::new()
+                    .write(true)
+                    .open(segment_path(&self.dir, seg_id))
+                    .and_then(|f| f.set_len(len));
+            }
+            return Err(e);
         }
-        self.sync_writer()?;
         self.enforce_cap()
     }
 
@@ -584,15 +616,22 @@ fn scan_segment(dir: &Path, id: u64, newest: bool) -> io::Result<Segment> {
     })
 }
 
-/// Write `name` in `dir` via a temporary file, fsync and rename.
+/// Write `name` in `dir` via a call-specific temporary file, fsync and rename.
 pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let tmp = dir.join(format!("{name}.tmp"));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.{}.{seq}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let write_and_replace = || -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, dir.join(name))?;
+        Ok(())
+    };
+    if let Err(e) = write_and_replace() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, dir.join(name))?;
     sync_dir(dir)
 }
 
@@ -915,5 +954,31 @@ pub(crate) mod tests {
         let next = buf.peek(100, u64::MAX).expect("peek next");
         assert!(next.inflight_id.is_none());
         assert_eq!(next.lines, lines(4..5));
+    }
+
+    #[test]
+    fn append_rejects_oversize_record_without_partial_write() {
+        let dir = TempDir::new("oversize-append");
+        let mut buf = DiskBuffer::open(&dir.0, 16 << 20).expect("open");
+        let huge = vec![b'x'; MAX_RECORD as usize + 1];
+        let err = buf
+            .append(&[b"valid".as_slice(), huge.as_slice()])
+            .expect_err("oversize");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(buf.pending_records(), 0);
+        assert_eq!(buf.bytes(), 0);
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_temp_file_on_failure() {
+        let dir = TempDir::new("atomic-cleanup");
+        fs::create_dir_all(dir.0.join("meta.json")).expect("mkdir blocker");
+        assert!(write_atomic(&dir.0, "meta.json", b"{}").is_err());
+        let leftovers: Vec<_> = fs::read_dir(&dir.0)
+            .expect("readdir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }
