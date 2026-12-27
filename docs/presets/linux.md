@@ -49,8 +49,9 @@ service uses the journal.
 
 Authentication (`linux-core.sshd`, `linux-core.auth`):
 
-1. The family's own file, when it exists (rsyslog is installed) and the agent can open it:
-   Debian and Ubuntu
+1. The family's own file, when it exists, the agent can open it, and (on a host with a
+   journal) a syslog service is enabled: rsyslog, syslog-ng or syslogd. Removing, disabling or
+   masking rsyslog leaves its files behind, so they are not read then. Debian and Ubuntu
    (`ID`/`ID_LIKE` `debian`, `ubuntu`) `/var/log/auth.log`; RHEL, Fedora, CentOS, Rocky,
    Alma, Oracle and Amazon Linux (`rhel`, `fedora`, `centos`, `rocky`, `almalinux`, `ol`,
    `amzn`) `/var/log/secure`; others either.
@@ -66,6 +67,7 @@ Authentication (`linux-core.sshd`, `linux-core.auth`):
 | Ubuntu minimal / cloud images without rsyslog | journal | journal | journal |
 | Debian 12 (no rsyslog by default) | journal | journal | journal |
 | Debian 12 with rsyslog | `/var/log/auth.log` | journal | journal |
+| Any systemd host once rsyslog is disabled or removed | journal | journal | journal |
 | RHEL 9 (rsyslog), packaged service | journal (`/var/log/secure` is `0600 root`) | journal | journal |
 | RHEL 9 with `CAP_DAC_READ_SEARCH` (or as root) | `/var/log/secure` | journal | `/var/log/cron` |
 | Amazon Linux 2023 (no rsyslog) | journal | journal | journal |

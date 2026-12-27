@@ -9,10 +9,12 @@
 //! [`checks`] wrappers look at the running host and are registered in
 //! [`crate::presets::RULE_CHECKS`]. On a host a log file counts only when the agent can open
 //! it: RHEL's `/var/log/secure` is `0600 root`, so the packaged (unprivileged) service reads
-//! the journal there unless it was granted `CAP_DAC_READ_SEARCH`.
+//! the journal there unless it was granted `CAP_DAC_READ_SEARCH`. Next to a journal it also
+//! counts only while a syslog service is enabled: removing or disabling rsyslog leaves its
+//! files behind, and nothing would ever arrive from them.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const AUTH_LOG: &str = "/var/log/auth.log";
 pub const SECURE_LOG: &str = "/var/log/secure";
@@ -25,6 +27,16 @@ pub const JOURNAL_RUNTIME_DIR: &str = "/run/systemd/journal";
 pub const JOURNALCTL: &str = "/usr/bin/journalctl";
 /// Fallback location on older non-usrmerge Linux distributions.
 pub const JOURNALCTL_FALLBACK: &str = "/bin/journalctl";
+
+/// Services that write `/var/log/auth.log`, `secure` and `cron`.
+const SYSLOG_UNITS: &[&str] = &["rsyslog.service", "syslog-ng.service", "syslogd.service"];
+/// Where systemd keeps units and the links of enabled ones: the administrator's directory
+/// first, then the distribution's.
+const SYSTEMD_DIRS: &[&str] = &[
+    "/etc/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+];
 
 /// Longest os-release file read.
 const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
@@ -158,21 +170,39 @@ pub fn has_journal(exists: &dyn Fn(&str) -> bool) -> bool {
     exists(JOURNAL_RUNTIME_DIR) && journalctl_path(exists).is_some()
 }
 
+/// Whether a syslog service is enabled in the systemd unit directories `dirs` (the
+/// administrator's first): it has a `multi-user.target.wants` link that resolves, so its
+/// package is still installed, and it is not masked. Not whether it is running, which would
+/// depend on the order services start in.
+pub fn syslog_enabled(dirs: &[PathBuf]) -> bool {
+    SYSLOG_UNITS.iter().any(|unit| {
+        let masked = dirs.first().is_some_and(|etc| {
+            std::fs::read_link(etc.join(unit)).is_ok_and(|to| to == Path::new("/dev/null"))
+        });
+        !masked
+            && dirs
+                .iter()
+                .any(|dir| dir.join("multi-user.target.wants").join(unit).exists())
+    })
+}
+
 /// Where authentication messages (sshd, sudo, su, PAM, logind, useradd, ...) are read.
 ///
-/// The family's own file wins when it exists (rsyslog is installed); otherwise the journal;
-/// on a host without one, any auth file, then busybox `/var/log/messages`. With nothing at
-/// all the file rule is kept so the file is picked up if it appears.
-pub fn auth_source(os: &OsRelease, exists: &dyn Fn(&str) -> bool) -> Source {
+/// The family's own file wins when it exists and is still written (`syslog`: a syslog service
+/// is enabled); otherwise the journal, which has the same messages; on a host without one,
+/// any auth file, then busybox `/var/log/messages`. With nothing at all the file rule is kept
+/// so the file is picked up if it appears.
+pub fn auth_source(os: &OsRelease, exists: &dyn Fn(&str) -> bool, syslog: bool) -> Source {
     let any_file = || exists(AUTH_LOG) || exists(SECURE_LOG);
     let own_file = match os.family() {
         Family::Debian => exists(AUTH_LOG),
         Family::RedHat => exists(SECURE_LOG),
         Family::Suse | Family::Alpine | Family::Other => any_file(),
     };
-    if own_file {
+    let journal = has_journal(exists);
+    if own_file && (syslog || !journal) {
         Source::File
-    } else if has_journal(exists) {
+    } else if journal {
         Source::Journald
     } else if any_file() {
         Source::File
@@ -183,12 +213,13 @@ pub fn auth_source(os: &OsRelease, exists: &dyn Fn(&str) -> bool) -> Source {
     }
 }
 
-/// Where cron messages are read: `/var/log/cron` (RHEL family with rsyslog), else the
-/// journal, else busybox `/var/log/messages`.
-pub fn cron_source(exists: &dyn Fn(&str) -> bool) -> Source {
-    if exists(CRON_LOG) {
+/// Where cron messages are read: `/var/log/cron` (RHEL family with rsyslog, while a syslog
+/// service is enabled), else the journal, else busybox `/var/log/messages`.
+pub fn cron_source(exists: &dyn Fn(&str) -> bool, syslog: bool) -> Source {
+    let journal = has_journal(exists);
+    if exists(CRON_LOG) && (syslog || !journal) {
         Source::File
-    } else if has_journal(exists) {
+    } else if journal {
         Source::Journald
     } else {
         Source::Messages
@@ -244,8 +275,21 @@ pub mod checks {
         Path::new(path).exists()
     }
 
+    fn syslog() -> bool {
+        super::syslog_enabled(
+            &super::SYSTEMD_DIRS
+                .iter()
+                .map(Into::into)
+                .collect::<Vec<_>>(),
+        )
+    }
+
     fn auth(source: Source) -> bool {
-        super::auth_source(&OsRelease::read(), &exists) == source
+        super::auth_source(&OsRelease::read(), &exists, syslog()) == source
+    }
+
+    fn cron(source: Source) -> bool {
+        super::cron_source(&exists, syslog()) == source
     }
 
     pub fn auth_file() -> bool {
@@ -261,15 +305,15 @@ pub mod checks {
     }
 
     pub fn cron_file() -> bool {
-        super::cron_source(&exists) == Source::File
+        cron(Source::File)
     }
 
     pub fn cron_journald() -> bool {
-        super::cron_source(&exists) == Source::Journald
+        cron(Source::Journald)
     }
 
     pub fn cron_messages() -> bool {
-        super::cron_source(&exists) == Source::Messages
+        cron(Source::Messages)
     }
 
     pub fn kernel_messages() -> bool {
@@ -404,7 +448,7 @@ mod tests {
         ];
         for (name, os_release, paths, want) in cases {
             let os = OsRelease::parse(os_release);
-            assert_eq!(auth_source(&os, &host(paths)), want, "{name}");
+            assert_eq!(auth_source(&os, &host(paths), true), want, "{name}");
         }
         // A Debian host with a leftover /var/log/secure still prefers the journal; a RHEL host
         // with auth.log only (custom rsyslog) as well.
@@ -412,15 +456,16 @@ mod tests {
         assert_eq!(
             auth_source(
                 &debian,
-                &host(&[SECURE_LOG, JOURNAL_RUNTIME_DIR, JOURNALCTL])
+                &host(&[SECURE_LOG, JOURNAL_RUNTIME_DIR, JOURNALCTL]),
+                true
             ),
             Source::Journald
         );
         // Nothing at all: keep the file rule waiting for a file.
-        assert_eq!(auth_source(&debian, &host(&[])), Source::File);
+        assert_eq!(auth_source(&debian, &host(&[]), false), Source::File);
         // A journal directory without journalctl cannot be read.
         assert_eq!(
-            auth_source(&debian, &host(&[JOURNAL_RUNTIME_DIR, MESSAGES_LOG])),
+            auth_source(&debian, &host(&[JOURNAL_RUNTIME_DIR, MESSAGES_LOG]), false),
             Source::Messages
         );
         // Non-usrmerge hosts with /bin/journalctl are also detected.
@@ -434,7 +479,11 @@ mod tests {
         );
         assert_eq!(journalctl_path(&host(&[])), None);
         assert_eq!(
-            auth_source(&debian, &host(&[JOURNAL_RUNTIME_DIR, JOURNALCTL_FALLBACK])),
+            auth_source(
+                &debian,
+                &host(&[JOURNAL_RUNTIME_DIR, JOURNALCTL_FALLBACK]),
+                false
+            ),
             Source::Journald
         );
     }
@@ -442,13 +491,71 @@ mod tests {
     #[test]
     fn cron_and_kernel_sources() {
         assert_eq!(
-            cron_source(&host(&[CRON_LOG, JOURNAL_RUNTIME_DIR, JOURNALCTL])),
+            cron_source(&host(&[CRON_LOG, JOURNAL_RUNTIME_DIR, JOURNALCTL]), true),
             Source::File
         );
-        assert_eq!(cron_source(&host(&SYSTEMD)), Source::Journald);
-        assert_eq!(cron_source(&host(&[MESSAGES_LOG])), Source::Messages);
+        assert_eq!(cron_source(&host(&SYSTEMD), true), Source::Journald);
+        assert_eq!(cron_source(&host(&[MESSAGES_LOG]), false), Source::Messages);
         assert_eq!(kernel_source(&host(&SYSTEMD)), Source::Journald);
         assert_eq!(kernel_source(&host(&[MESSAGES_LOG])), Source::Messages);
+    }
+
+    /// Removing or disabling rsyslog leaves its files behind. Nothing writes to them, so on a
+    /// host with a journal they must not be chosen over it.
+    #[test]
+    fn leftover_syslog_files_are_not_chosen_over_the_journal() {
+        let ubuntu = OsRelease::parse(UBUNTU_2404);
+        let rhel = OsRelease::parse(RHEL_9);
+        let left = host(&[
+            AUTH_LOG,
+            SECURE_LOG,
+            CRON_LOG,
+            JOURNAL_RUNTIME_DIR,
+            JOURNALCTL,
+        ]);
+        for os in [&ubuntu, &rhel] {
+            assert_eq!(auth_source(os, &left, true), Source::File);
+            assert_eq!(auth_source(os, &left, false), Source::Journald);
+        }
+        assert_eq!(cron_source(&left, false), Source::Journald);
+        // Without a journal the files are all there is, whatever writes them.
+        let no_journal = host(&[AUTH_LOG, CRON_LOG]);
+        assert_eq!(auth_source(&ubuntu, &no_journal, false), Source::File);
+        assert_eq!(cron_source(&no_journal, false), Source::File);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn syslog_service_states() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("wt-syslog-units-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (etc, lib) = (root.join("etc"), root.join("lib"));
+        let wants = etc.join("multi-user.target.wants");
+        std::fs::create_dir_all(&wants).expect("mkdir");
+        std::fs::create_dir_all(&lib).expect("mkdir");
+        let dirs = [etc.clone(), lib.clone()];
+        let unit = lib.join("rsyslog.service");
+        let link = wants.join("rsyslog.service");
+
+        assert!(!syslog_enabled(&dirs), "not installed");
+        std::fs::write(&unit, "[Service]\n").expect("unit");
+        assert!(!syslog_enabled(&dirs), "installed, not enabled");
+        symlink(&unit, &link).expect("enable");
+        assert!(syslog_enabled(&dirs), "enabled");
+        // `systemctl mask` leaves the wants link in place.
+        symlink("/dev/null", etc.join("rsyslog.service")).expect("mask");
+        assert!(!syslog_enabled(&dirs), "masked");
+        std::fs::remove_file(etc.join("rsyslog.service")).expect("unmask");
+        // A removed package can leave a dangling link.
+        std::fs::remove_file(&unit).expect("remove");
+        assert!(!syslog_enabled(&dirs), "removed");
+        // syslog-ng instead, enabled by the distribution.
+        let vendor = lib.join("multi-user.target.wants");
+        std::fs::create_dir_all(&vendor).expect("mkdir");
+        std::fs::write(vendor.join("syslog-ng.service"), "").expect("vendor link");
+        assert!(syslog_enabled(&dirs), "syslog-ng");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
