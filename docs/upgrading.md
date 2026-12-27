@@ -9,6 +9,15 @@ soon as you can: 0.1.0 has a security problem on both.
   Intel Macs, and other software may as well. That user, or a program they run, could replace the
   agent.
 
+On every system, 0.1.0 sent some secrets that a `redact` pattern should have removed:
+
+- in log files written in UTF-16, as SQL Server and Windows PowerShell 5.1 do, patterns did not match;
+- with `parser = "json"`, a secret in the name of a field was missed if it was written with an
+  escape such as `\u0068`.
+
+If you have a `file` rule with `redact` for such logs, treat the secrets in them as sent: change
+them, and look for them in the events you already have. Upgrading does not remove those.
+
 `agent.toml`, `rules.d`, the disk buffer and the agent's position in every log are kept on all
 systems, so events written during the upgrade are collected once. Linux and Windows hosts stay
 enrolled. **Macs have to be enrolled again** (see [macOS](#macos)).
@@ -75,6 +84,13 @@ sudo wedgetail-agent enrol --force < token.txt
 - An event over 256 KiB is cut to fit and marked `attrs.truncated`, not dropped.
 - When redaction finds a secret in a parsed line that the raw line only held escaped, the raw line
   is left out: `body` is null and `attrs.body_removed` is set.
+- UTF-16 log files arrive as readable text, so filters and parsers for them start to match.
+- Only one agent runs with a state directory. `wedgetail-agent run` by hand ends with `another agent
+  is running` until the service is stopped.
+- A `4xx` reply that is not JSON, such as a proxy's or firewall's error page, no longer makes the
+  agent drop the batch. It keeps the events and tries again, and `status` shows the reason.
+- A damaged file in the disk buffer no longer keeps the agent from starting. The log says
+  which, and events may be sent twice or, if they were in that file, be lost.
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), and package changes from dnf 5.
 - Windows 11 is reported as Windows 11, and the addresses in the heartbeat follow the host.
