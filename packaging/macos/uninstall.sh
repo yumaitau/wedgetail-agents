@@ -5,6 +5,7 @@ set -euo pipefail
 LABEL=au.com.yumait.wedgetail-agent
 launchctl bootout system "/Library/LaunchDaemons/$LABEL.plist" 2>/dev/null || true
 rm -f "/Library/LaunchDaemons/$LABEL.plist" /usr/local/bin/wedgetail-agent
+rm -rf "/Library/Application Support/Wedgetail/bin"
 if [ "${1:-}" = "--purge" ]; then
     rm -rf "/Library/Application Support/Wedgetail" /Library/Logs/Wedgetail
     # The host credential (System keychain item); revoke the host in the console too.

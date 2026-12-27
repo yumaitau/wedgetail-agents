@@ -4,15 +4,23 @@ set -e
 LABEL=au.com.yumait.wedgetail-agent
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 CONFIG_DIR="/Library/Application Support/Wedgetail"
+BIN="$CONFIG_DIR/bin/wedgetail-agent"
+LINK=/usr/local/bin/wedgetail-agent
 
-chown root:wheel /usr/local/bin/wedgetail-agent "$PLIST"
-chmod 755 /usr/local/bin/wedgetail-agent
+install -d -o root -g wheel -m 0755 "$CONFIG_DIR" "$CONFIG_DIR/bin" "$CONFIG_DIR/rules.d"
+chown root:wheel "$BIN" "$PLIST"
+chmod 755 "$BIN"
 chmod 644 "$PLIST"
-install -d -o root -g wheel -m 0755 "$CONFIG_DIR" "$CONFIG_DIR/rules.d"
 install -d -o root -g wheel -m 0700 "$CONFIG_DIR/state"
 install -d -o root -g wheel -m 0750 /Library/Logs/Wedgetail
 if [ ! -f "$CONFIG_DIR/agent.toml" ]; then
     install -o root -g wheel -m 0640 "$CONFIG_DIR/agent.toml.example" "$CONFIG_DIR/agent.toml"
+fi
+
+# For the command line only. launchd runs $BIN itself: /usr/local/bin may belong to a user
+# (Homebrew on an Intel Mac). It replaces the binary that 0.1.0 installed there.
+if ! { mkdir -p /usr/local/bin && ln -sfn "$BIN" "$LINK"; }; then
+    echo "cannot link $LINK; run $BIN instead"
 fi
 
 # (Re)load only once an endpoint is configured; a fresh install waits for configuration.

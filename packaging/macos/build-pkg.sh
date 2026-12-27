@@ -27,13 +27,16 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 ROOT="$WORK/root"
-install -d "$ROOT/usr/local/bin" "$ROOT/Library/LaunchDaemons" "$ROOT/Library/Application Support/Wedgetail"
+# postinstall links /usr/local/bin/wedgetail-agent to BIN. The payload leaves /usr/local alone, as
+# the installer would change who owns it.
+BIN="$ROOT/Library/Application Support/Wedgetail/bin/wedgetail-agent"
+install -d "$ROOT/Library/LaunchDaemons" "$(dirname "$BIN")"
 if [ "${#BINARIES[@]}" -gt 1 ]; then
-    lipo -create -output "$ROOT/usr/local/bin/wedgetail-agent" "${BINARIES[@]}"
+    lipo -create -output "$BIN" "${BINARIES[@]}"
 else
-    cp "${BINARIES[0]}" "$ROOT/usr/local/bin/wedgetail-agent"
+    cp "${BINARIES[0]}" "$BIN"
 fi
-chmod 755 "$ROOT/usr/local/bin/wedgetail-agent"
+chmod 755 "$BIN"
 install -m 644 "$HERE/$IDENTIFIER.plist" "$ROOT/Library/LaunchDaemons/$IDENTIFIER.plist"
 install -m 644 "$HERE/../common/agent.toml" "$ROOT/Library/Application Support/Wedgetail/agent.toml.example"
 
@@ -41,7 +44,7 @@ if [ -n "${APPLE_APP_IDENTITY:-}" ]; then
     # A fixed signing identifier keeps the code requirement in MDM PPPC profiles stable
     # (wedgetail-agent-pppc.mobileconfig).
     codesign --force --options runtime --timestamp --identifier "$IDENTIFIER" \
-        --sign "$APPLE_APP_IDENTITY" "$ROOT/usr/local/bin/wedgetail-agent"
+        --sign "$APPLE_APP_IDENTITY" "$BIN"
 else
     echo "APPLE_APP_IDENTITY not set: binary is not signed"
 fi

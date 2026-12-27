@@ -57,8 +57,8 @@ device enrolment), not profiles installed by hand. A sample is in
 [`packaging/macos/wedgetail-agent-pppc.mobileconfig`](../../packaging/macos/wedgetail-agent-pppc.mobileconfig):
 
 - `Services` → `SystemPolicyAllFiles` (Full Disk Access), `Authorization` `Allow`.
-- `Identifier` `/usr/local/bin/wedgetail-agent`, `IdentifierType` `path`: launchd starts the
-  agent binary directly, so the binary itself is the "responsible" process TCC checks, and
+- `Identifier` `/Library/Application Support/Wedgetail/bin/wedgetail-agent`, `IdentifierType`
+  `path`: launchd starts the agent binary directly, so the binary itself is the "responsible" process TCC checks, and
   the `log` and `praudit` processes it starts inherit that.
 - `CodeRequirement`: macOS grants access only to a binary that satisfies this designated
   requirement, so a different binary copied to the same path gets nothing. The sample's
@@ -66,7 +66,7 @@ device enrolment), not profiles installed by hand. A sample is in
   `REPLACE_WITH_TEAM_ID`. **Replace it** with the team id of the Developer ID certificate the
   agent is signed with; with the placeholder nothing matches and no access is granted. After
   installing a signed build, print the exact requirement with
-  `codesign --display --requirements - /usr/local/bin/wedgetail-agent`.
+  `codesign --display --requirements - "/Library/Application Support/Wedgetail/bin/wedgetail-agent"`.
   [`build-pkg.sh`](../../packaging/macos/build-pkg.sh) signs with the fixed identifier
   `au.com.yumait.wedgetail-agent` so the requirement does not change between releases.
 - Unsigned builds (development, CI) have no stable requirement and cannot be granted access
@@ -74,8 +74,13 @@ device enrolment), not profiles installed by hand. A sample is in
 - `PayloadOrganization`, `PayloadIdentifier` and the `PayloadUUID`s are examples; give the
   profile your own.
 
-Without MDM, an administrator can add `/usr/local/bin/wedgetail-agent` in System Settings →
-Privacy & Security → Full Disk Access.
+Without MDM, an administrator can add `/Library/Application Support/Wedgetail/bin/wedgetail-agent`
+in System Settings → Privacy & Security → Full Disk Access.
+
+Version 0.1.0 ran from `/usr/local/bin/wedgetail-agent`. With Homebrew on an Intel Mac that folder
+belongs to the user who installed Homebrew, who could replace a program that root runs, so later
+versions run from the path above and only leave a link for the command line. Access granted to the
+old path has to be granted again.
 
 ## `macos-core` rules
 

@@ -4,9 +4,13 @@
 <dict>
     <key>Label</key>
     <string>au.com.yumait.wedgetail-agent</string>
+    <!--
+        Not /usr/local/bin: with Homebrew on an Intel Mac that folder belongs to a user, who
+        could replace a program that root runs.
+    -->
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/wedgetail-agent</string>
+        <string>/Library/Application Support/Wedgetail/bin/wedgetail-agent</string>
         <string>run</string>
         <string>--config</string>
         <string>/Library/Application Support/Wedgetail/agent.toml</string>

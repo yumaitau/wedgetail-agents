@@ -11,7 +11,7 @@
     requirement; with the placeholder nothing matches and no access is granted. After installing
     a signed build, the exact requirement is printed by:
 
-        codesign --display --requirements - /usr/local/bin/wedgetail-agent
+        codesign --display --requirements - "/Library/Application Support/Wedgetail/bin/wedgetail-agent"
 
     An unsigned (development or CI) build has no stable code requirement and cannot be granted
     access this way. See docs/presets/macos.md ("Full Disk Access and MDM").
@@ -47,7 +47,7 @@
                         <key>Comment</key>
                         <string>Wedgetail agent launchd daemon (au.com.yumait.wedgetail-agent)</string>
                         <key>Identifier</key>
-                        <string>/usr/local/bin/wedgetail-agent</string>
+                        <string>/Library/Application Support/Wedgetail/bin/wedgetail-agent</string>
                         <key>IdentifierType</key>
                         <string>path</string>
                         <key>StaticCode</key>
