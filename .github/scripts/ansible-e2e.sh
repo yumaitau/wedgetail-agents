@@ -13,6 +13,8 @@
 # 4. A second run, and a run from a package file on the controller, change nothing.
 # 5. state=absent purge=true removes the package, configuration, state and user; a second
 #    absent run changes nothing.
+# 6. The published 0.1.0, installed and enrolled with the role, is upgraded with it to this
+#    package: the host stays enrolled and goes on sending.
 set -euo pipefail
 
 dist=$(realpath "$1")
@@ -151,6 +153,36 @@ for path in /etc/wedgetail-agent /var/lib/wedgetail-agent /usr/bin/wedgetail-age
     test ! -e "$path" || fail "$path is still there"
 done
 unchanged -e wedgetail_agent_state=absent -e wedgetail_agent_purge=true
+
+section 'Upgrade an enrolled 0.1.0'
+curl -fsSL --retry 5 -o "$work/old.deb" \
+    https://github.com/yumaitau/wedgetail-agents/releases/download/v0.1.0/wedgetail-agent_0.1.0-1_amd64.deb
+# This package again with a version that is newer whatever the workspace says.
+dpkg-deb -R "$work/release/$deb" "$work/repack"
+sed -i 's/^Version: .*/Version: 999.0.0-1/' "$work/repack/DEBIAN/control"
+dpkg-deb --root-owner-group -b "$work/repack" "$work/new.deb"
+: > "$received"
+playbook -e wedgetail_agent_package_src="$work/old.deb" \
+    -e wedgetail_agent_sha256=8cfa33807c11e415e69e57a027911030688e58bca480082c9d9d1ec053a60b3a
+test "$(dpkg-query -W -f '${Version}' wedgetail-agent)" = 0.1.0-1
+# What the host holds after enrolling, without printing it.
+enrolment() { sudo sh -c 'cd /var/lib/wedgetail-agent && sha256sum enrolment.json credential'; }
+before=$(enrolment)
+new=(-e wedgetail_agent_package_src="$work/new.deb" -e wedgetail_agent_sha256="$(sha256sum "$work/new.deb" | cut -d' ' -f1)")
+playbook "${new[@]}"
+test "$(dpkg-query -W -f '${Version}' wedgetail-agent)" = 999.0.0-1
+systemctl is-active wedgetail-agent
+sudo cmp "/proc/$(systemctl show -p MainPID --value wedgetail-agent)/exe" "$work/repack/usr/bin/wedgetail-agent"
+test "$(enrolment)" = "$before" || fail 'the upgrade changed the enrolment'
+: > "$received"
+for _ in $(seq 60); do
+    [ -s "$received" ] && break
+    sleep 2
+done
+[ -s "$received" ] || { cat "$work/mock.log"; fail 'nothing received after the upgrade'; }
+sudo wedgetail-agent status | grep -E '^enrolment: +host h0st0000ci01 '
+unchanged "${new[@]}"
+playbook -e wedgetail_agent_state=absent -e wedgetail_agent_purge=true
 
 section 'Clean up'
 kill "$mock" "$http" || true

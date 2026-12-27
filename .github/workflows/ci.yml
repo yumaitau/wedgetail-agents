@@ -255,6 +255,31 @@ jobs:
             rpm -e wedgetail-agent
             test ! -e /usr/bin/wedgetail-agent
           '
+      - name: Upgrade the .rpm from 0.1.0 (RHEL 9 UBI container)
+        run: |
+          arch=$(uname -m)
+          mkdir -p "$RUNNER_TEMP/rpm"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/rpm/old.rpm" "https://github.com/yumaitau/wedgetail-agents/releases/download/v0.1.0/wedgetail-agent-0.1.0-1.$arch.rpm"
+          case "$arch" in
+            x86_64) sum=3d36215d342fc76bff96a2650110be0f9b1cf10da45ff6dc27a2dbd6e93d11af ;;
+            aarch64) sum=13da770837a5f66bc492ab18a6bf44544aff430f4cddba38877018725219c784 ;;
+          esac
+          echo "$sum  $RUNNER_TEMP/rpm/old.rpm" | sha256sum -c
+          # This package again with a version that is newer whatever the workspace says.
+          cargo generate-rpm -p crates/agent-cli --target ${{ matrix.target }} -s 'version = "999.0.0"' -o "$RUNNER_TEMP/rpm/new.rpm"
+          cp target/${{ matrix.target }}/release/wedgetail-agent "$RUNNER_TEMP/rpm/"
+          docker run --rm -v "$RUNNER_TEMP/rpm:/rpm:ro" registry.access.redhat.com/ubi9/ubi:latest bash -euxc '
+            dnf install -y /rpm/old.rpm
+            printf "endpoint = \"https://ingest.example.invalid\"\n" > /etc/wedgetail-agent/agent.toml
+            echo kept > /var/lib/wedgetail-agent/kept
+            dnf install -y /rpm/new.rpm
+            test "$(rpm -q --qf "%{VERSION}" wedgetail-agent)" = 999.0.0
+            cmp /usr/bin/wedgetail-agent /rpm/wedgetail-agent
+            grep -q ingest.example.invalid /etc/wedgetail-agent/agent.toml
+            test "$(stat -c "%a %U %G" /etc/wedgetail-agent/agent.toml)" = "640 root wedgetail-agent"
+            test "$(cat /var/lib/wedgetail-agent/kept)" = kept
+            id wedgetail-agent
+          '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-${{ matrix.target }}
@@ -264,6 +289,7 @@ jobs:
   # Full end-to-end role checks are in .github/scripts/ansible-e2e.sh.
   ansible:
     name: ansible (role, ubuntu 24.04)
+    needs: linux-packages
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -277,6 +303,12 @@ jobs:
       - name: ansible-lint (production profile)
         working-directory: ansible
         run: ansible-lint
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x86_64-unknown-linux-musl
+          path: dist
+      - name: Install, enrol, upgrade and remove with the role
+        run: .github/scripts/ansible-e2e.sh dist
 
   windows-msi:
     name: windows (msi, ${{ matrix.runner }})
