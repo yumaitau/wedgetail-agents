@@ -64,6 +64,10 @@ const CASES: &[(&str, Option<Files>)] = &[
         "linux-core.dnf",
         Some(&[("dnf.rpm.log", "/var/log/dnf.rpm.log")]),
     ),
+    (
+        "linux-core.dnf5",
+        Some(&[("dnf5.log", "/var/log/dnf5.log")]),
+    ),
     ("linux-core.yum", Some(&[("yum.log", "/var/log/yum.log")])),
     (
         "linux-core.zypp",

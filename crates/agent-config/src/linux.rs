@@ -336,6 +336,10 @@ pub mod checks {
         installed("/var/log/dnf.rpm.log") || installed("/usr/bin/dnf")
     }
 
+    pub fn dnf5() -> bool {
+        installed("/var/log/dnf5.log") || installed("/usr/bin/dnf5")
+    }
+
     /// yum itself (RHEL 7, Amazon Linux 2); on RHEL 8+ `yum` is dnf and logs as dnf.
     pub fn yum() -> bool {
         installed("/var/log/yum.log") || (installed("/usr/bin/yum") && !installed("/usr/bin/dnf"))

@@ -128,9 +128,10 @@ id = "linux-core.timers"
 type = "journald"
 source_type = "linux.cron"
 # systemd (PID 1) starting timer units, and transient units made by systemd-run
-# (run-<id>.service / .timer), a common persistence technique.
+# (run-u<id>.service / .timer, since systemd 257 run-p<pid>-i<id>.service), a common
+# persistence technique.
 matches = ["_PID=1"]
-include_match = ['"MESSAGE":"[^"]*\.timer\b', '"MESSAGE":"[^"]*\brun-[A-Za-z0-9]+\.(?:service|timer)\b']
+include_match = ['"MESSAGE":"[^"]*\.timer\b', '"MESSAGE":"[^"]*\brun-[A-Za-z0-9-]+\.(?:service|timer)\b']
 
 # --- Firewall services ----------------------------------------------------------------------
 
@@ -171,6 +172,17 @@ paths = ["/var/log/dnf.rpm.log"]
 include_match = ['^\S+ [A-Z]+ (?:Installed|Upgrade|Upgraded|Downgrade|Downgraded|Erase|Reinstall|Reinstalled|Obsolete|Obsoleted): ']
 parser = "regex"
 regex = '^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:?\d{2})) (?P<level>[A-Z]+) (?P<action>[A-Za-z]+): (?P<package>\S+?)-(?P<version>(?:\d+:)?[^-\s]+-[^-\s]+)\.(?P<arch>[^.\s]+)$'
+
+[[rule]]
+id = "linux-core.dnf5"
+type = "file"
+source_type = "linux.package"
+# dnf 5 (Fedora 41 and later). An upgrade is an install of the new version and an uninstall of
+# the old one.
+paths = ["/var/log/dnf5.log"]
+include_match = ['^\S+ \[\d+\] [A-Z]+ RPM callback (?:install|uninstall) stop "']
+parser = "regex"
+regex = '^(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:?\d{2})) \[(?P<proc_id>\d+)\] (?P<level>[A-Z]+) RPM callback (?P<action>install|uninstall) stop "(?P<package>\S+?)-(?P<version>(?:\d+:)?[^-\s"]+-[^-\s"]+)\.(?P<arch>[^.\s"]+)"'
 
 [[rule]]
 id = "linux-core.yum"

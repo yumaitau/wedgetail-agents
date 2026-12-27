@@ -239,6 +239,10 @@ pub static RULE_CHECKS: &[RuleCheck] = &[
         check: linux::checks::dnf,
     },
     RuleCheck {
+        rule_id: "linux-core.dnf5",
+        check: linux::checks::dnf5,
+    },
+    RuleCheck {
         rule_id: "linux-core.yum",
         check: linux::checks::yum,
     },

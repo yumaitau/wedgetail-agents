@@ -94,11 +94,12 @@ manager is installed (`/var/lib/dpkg/status`, `/var/log/apt`, `/usr/bin/dnf`, `y
 | `linux-core.cron` | file | `/var/log/cron` (CROND, crontab, run-parts, anacron) | `linux.cron` | `syslog_rfc3164` | `/var/log/cron` exists |
 | `linux-core.cron.journald` | journald | `SYSLOG_FACILITY=9` (cron): CRON/crond jobs, crontab edits | `linux.cron` | journal fields | journal, no cron file |
 | `linux-core.cron.messages` | file | `/var/log/messages`, `cron.*` lines | `linux.cron` | busybox regex | no journal |
-| `linux-core.timers` | journald | systemd (`_PID=1`) messages about `.timer` units and transient `run-*.service`/`.timer` units (`systemd-run`) | `linux.cron` | journal fields | journal |
+| `linux-core.timers` | journald | systemd (`_PID=1`) messages about `.timer` units and transient `run-*.service`/`.timer` units (`systemd-run`, with the names of systemd 257 as well) | `linux.cron` | journal fields | journal |
 | `linux-core.firewall` | journald | units `firewalld.service`, `ufw.service` (packet LOG lines are kernel messages) | `journald` | journal fields | journal |
 | `linux-core.dpkg` | file | `/var/log/dpkg.log`: install, upgrade, remove, purge | `linux.package` | regex | dpkg installed |
 | `linux-core.apt` | file | `/var/log/apt/history.log`, one event per `Start-Date` ... `End-Date` entry | `linux.package` | multiline + regex | apt installed |
 | `linux-core.dnf` | file | `/var/log/dnf.rpm.log` (dnf 4: RHEL 8/9, Amazon Linux 2023): Installed, Upgrade(d), Downgrade(d), Erase, Reinstall(ed), Obsolete(d) | `linux.package` | regex | dnf installed |
+| `linux-core.dnf5` | file | `/var/log/dnf5.log` (dnf 5: Fedora 41 and later): install, uninstall; an upgrade is one of each | `linux.package` | regex | dnf 5 installed |
 | `linux-core.yum` | file | `/var/log/yum.log` (yum 3: RHEL 7, Amazon Linux 2) | `linux.package` | regex | yum (not dnf) installed |
 | `linux-core.zypp` | file | `/var/log/zypp/history`: install, remove | `linux.package` | regex | zypper installed |
 | `linux-core.wtmp` | file | `/var/log/wtmp`: logins, logouts, boots, shutdowns, run levels, clock changes | `linux.login` | `format = "utmp"` | always |
@@ -192,14 +193,15 @@ A field the journal holds several times becomes an array of strings.
 
 | Key | Rules | Type | Example |
 | --- | --- | --- | --- |
-| `timestamp` | dpkg, dnf, yum, zypp | string as written | `2026-10-21 08:20:01`, `2026-10-21T08:30:02+0000`, `Oct 21 08:40:01` |
-| `action` | dpkg, dnf, yum, zypp | string as written | dpkg `install` `upgrade` `remove` `purge`; dnf `Installed` `Upgrade` `Upgraded` `Downgrade` `Downgraded` `Erase` `Reinstall` `Reinstalled` `Obsolete` `Obsoleted`; yum `Installed` `Updated` `Erased` `Dep-Installed`; zypp `install` `remove` |
-| `package` | dpkg, dnf, yum, zypp | string, the name | `tree`, `openssl-libs` |
-| `version` | dpkg, dnf, yum, zypp | string: dpkg and zypp the new version; dnf `[epoch:]version-release`; yum `version-release` (missing for name-only `Erased:` lines) | `2.1.1-2ubuntu3.24.04.2`, `1:3.2.2-6.el9_5` |
+| `timestamp` | dpkg, dnf, dnf5, yum, zypp | string as written | `2026-10-21 08:20:01`, `2026-10-21T08:30:02+0000`, `Oct 21 08:40:01` |
+| `action` | dpkg, dnf, dnf5, yum, zypp | string as written | dpkg `install` `upgrade` `remove` `purge`; dnf5 `install` `uninstall`; dnf `Installed` `Upgrade` `Upgraded` `Downgrade` `Downgraded` `Erase` `Reinstall` `Reinstalled` `Obsolete` `Obsoleted`; yum `Installed` `Updated` `Erased` `Dep-Installed`; zypp `install` `remove` |
+| `package` | dpkg, dnf, dnf5, yum, zypp | string, the name | `tree`, `openssl-libs` |
+| `version` | dpkg, dnf, dnf5, yum, zypp | string: dpkg and zypp the new version; dnf and dnf5 `[epoch:]version-release`; yum `version-release` (missing for name-only `Erased:` lines) | `2.1.1-2ubuntu3.24.04.2`, `1:3.2.2-6.el9_5` |
 | `old_version` | dpkg | string, for upgrade, remove, purge | `1.5.3-5ubuntu5` |
-| `arch` | dpkg, dnf, yum, zypp | string | `amd64`, `x86_64`, `aarch64` |
+| `arch` | dpkg, dnf, dnf5, yum, zypp | string | `amd64`, `x86_64`, `aarch64` |
 | `epoch` | yum | string, when written | `1` |
-| `level` | dnf | string | `SUBDEBUG` |
+| `level` | dnf, dnf5 | string | `SUBDEBUG`, `INFO` |
+| `proc_id` | dnf5 | string, the same for every package of one run | `5120` |
 | `requested_by` | zypp, apt | string: zypp `user@host`; apt `user (uid)` | `root@web-01`, `alice (1000)` |
 | `repository` | zypp | string, install only | `repo-sle-update` |
 | `start_date`, `end_date` | apt | string `YYYY-MM-DD  hh:mm:ss` (two spaces, local time) | `2026-10-21  08:20:01` |
@@ -322,8 +324,8 @@ and no capabilities. That reads:
   rule;
 - `/var/log/auth.log`, `/var/log/dpkg.log`, `/var/log/apt/history.log` on Debian and Ubuntu
   (group `adm`);
-- `/var/log/wtmp`, `/var/log/lastlog`, `/var/log/dnf.rpm.log`, `/var/log/zypp/history`
-  (world-readable on most distributions).
+- `/var/log/wtmp`, `/var/log/lastlog`, `/var/log/dnf.rpm.log`, `/var/log/dnf5.log`,
+  `/var/log/zypp/history` (world-readable on most distributions).
 
 These need more. A rule that can open none of its files is shown as `error`, with the reason, in
 `wedgetail-agent status` and in the heartbeat's `collectors`, and once in the agent log
@@ -378,7 +380,7 @@ itself.
 [`presets/linux/fixtures/`](../../presets/linux/fixtures) holds raw samples for every source:
 `auth.log` (Ubuntu 24.04), `secure` and `cron` (RHEL 9), `messages` (Alpine busybox),
 `journal.json` (`journalctl -o json` entries for every journal rule), `dpkg.log`,
-`apt-history.log`, `dnf.rpm.log`, `yum.log`, `zypp-history`, `audit.log`, `k8s-audit.log`,
+`apt-history.log`, `dnf.rpm.log`, `dnf5.log`, `yum.log`, `zypp-history`, `audit.log`, `k8s-audit.log`,
 binary `wtmp` and `btmp` written by util-linux `utmpdump -r` on Ubuntu 24.04 x86_64 (and
 `wtmp-aarch64`, `btmp-aarch64`; the text input is `*.utmpdump`), binary `lastlog` (and
 `lastlog-aarch64`), checked with `lastlog(8)`, and `passwd`. All names and addresses are
