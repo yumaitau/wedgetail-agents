@@ -219,7 +219,9 @@ Every request (enrol, rotate, events) uses the same HTTP client:
   under the same id.
 - Events leave the disk buffer only when the ingest API itself confirms them. A `200` from
   something else (a proxy's block page, the wrong site) is retried like an outage, and `status`
-  shows `HTTP 200 without the ingest reply: check the endpoint`.
+  shows `HTTP 200 without the ingest reply: check the endpoint`. An empty `200` is asked about
+  again under the same batch id. After three in a row the batch counts as delivered, and `status`
+  shows `empty reply from the server; taken as delivered`.
 
 ## status
 

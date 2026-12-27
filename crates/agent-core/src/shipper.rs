@@ -20,6 +20,8 @@ use crate::telemetry::{AGENT_VERSION, Metrics, sanitise_text};
 
 const EVENTS_PATH: &str = "/v1/agent/events";
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+/// Empty `2xx` replies in a row to one batch before it counts as delivered.
+const EMPTY_REPLIES: u32 = 3;
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Polling interval while waiting for enrolment or a readable credential.
 const CREDENTIAL_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -58,6 +60,9 @@ pub struct Accepted {
     pub skipped: u64,
     #[serde(default)]
     pub errors: Vec<RecordError>,
+    /// The server never said so in its own format: every reply was empty.
+    #[serde(skip)]
+    pub unconfirmed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +81,9 @@ pub enum Outcome {
     Rejected(String),
     /// 413: split the batch.
     TooLarge,
+    /// A `2xx` with nothing in it. Most likely the server took the batch, but it may not have
+    /// come from the server.
+    Empty,
     /// Try again later, after `after` if the server said so.
     Retry {
         after: Option<Duration>,
@@ -92,11 +100,8 @@ pub fn classify(status: u16, retry_after: Option<&str>, json: bool, body: &str) 
             Ok(reply) => Outcome::Accepted(reply),
             // Too long to read whole, or cut off: it still came from the ingest API.
             Err(_) if json => Outcome::Accepted(Accepted::default()),
-            // A proxy's block page or another site. The events are not stored anywhere yet.
-            Err(_) => Outcome::Retry {
-                after: None,
-                reason: format!("HTTP {status} without the ingest reply: check the endpoint"),
-            },
+            Err(_) if body.trim().is_empty() => Outcome::Empty,
+            Err(_) => not_the_ingest_api(status),
         },
         413 => Outcome::TooLarge,
         // Auth failures keep the data: the host may be re-enrolled or the credential rotated.
@@ -118,6 +123,15 @@ pub fn classify(status: u16, retry_after: Option<&str>, json: bool, body: &str) 
             reason: format!("HTTP {status}: redirects are not followed"),
         },
         _ => Outcome::Rejected(format!("HTTP {status}: {}", sanitise_text(body, 200))),
+    }
+}
+
+/// A proxy's block page, another site, or a reply that was cut off. The events are not stored
+/// anywhere yet.
+fn not_the_ingest_api(status: u16) -> Outcome {
+    Outcome::Retry {
+        after: None,
+        reason: format!("HTTP {status} without the ingest reply: check the endpoint"),
     }
 }
 
@@ -163,6 +177,8 @@ pub struct Shipper {
     rate: RateLimiter,
     backoff: Backoff,
     pending_since: Option<Instant>,
+    /// The server's last word was an empty reply, and asking again did not change that.
+    answers_empty: bool,
     warned_not_enrolled: bool,
     last_credential_error: Option<String>,
 }
@@ -183,6 +199,7 @@ impl Shipper {
             credential,
             metrics,
             pending_since: None,
+            answers_empty: false,
             warned_not_enrolled: false,
             last_credential_error: None,
         })
@@ -267,7 +284,7 @@ impl Shipper {
             };
             match self.send_with_retry(&id, &encoded.body, initial_credential.take(), stop) {
                 // Stopped: the batch stays in flight and is resent with the same id next time.
-                None | Some(Outcome::Retry { .. }) => return Ok(false),
+                None | Some(Outcome::Retry { .. } | Outcome::Empty) => return Ok(false),
                 Some(Outcome::TooLarge) if n > 1 => {
                     log::warn!("server said batch {id} was too large; splitting it");
                     lines.truncate(n / 2);
@@ -285,6 +302,10 @@ impl Shipper {
                     Metrics::add(&self.metrics.sent_events, n as u64);
                     Metrics::add(&self.metrics.sent_batches, 1);
                     self.metrics.ship_ok();
+                    if reply.unconfirmed {
+                        self.metrics
+                            .ship_error("empty reply from the server; taken as delivered");
+                    }
                     if !reply.errors.is_empty() || reply.skipped > 0 {
                         let first = reply.errors.first().map(|e| {
                             format!(" (record {}: {})", e.index, sanitise_text(&e.reason, 200))
@@ -341,7 +362,12 @@ impl Shipper {
         }
     }
 
-    /// POST until the outcome is final (never `Retry`). `None` if stopped first.
+    /// POST until the outcome is final (never `Retry` or `Empty`). `None` if stopped first.
+    ///
+    /// An empty `2xx` is asked about again, which is harmless as the batch keeps its id and the
+    /// server drops repeats. Once that has brought nothing but [`EMPTY_REPLIES`] of them, the
+    /// batch counts as delivered, and so do later ones at once until the server answers
+    /// anything else.
     fn send_with_retry(
         &mut self,
         id: &str,
@@ -349,6 +375,7 @@ impl Shipper {
         mut initial_credential: Option<Secret>,
         stop: &Stop,
     ) -> Option<Outcome> {
+        let mut empty = 0;
         loop {
             if stop.is_stopped() {
                 return None;
@@ -372,7 +399,34 @@ impl Shipper {
                 continue;
             };
             self.rate.record(Instant::now());
-            match self.post(id, body, secret.expose()) {
+            let outcome = match self.post(id, body, secret.expose()) {
+                Outcome::Empty => {
+                    empty += 1;
+                    if self.answers_empty || empty >= EMPTY_REPLIES {
+                        if !self.answers_empty {
+                            log::warn!(
+                                "batch {id}: the server only sends empty replies; taking that as delivered"
+                            );
+                        }
+                        self.answers_empty = true;
+                        Outcome::Accepted(Accepted {
+                            unconfirmed: true,
+                            ..Accepted::default()
+                        })
+                    } else {
+                        Outcome::Retry {
+                            after: None,
+                            reason: "empty reply from the server; asking again".into(),
+                        }
+                    }
+                }
+                other => {
+                    empty = 0;
+                    self.answers_empty = false;
+                    other
+                }
+            };
+            match outcome {
                 Outcome::Retry { after, reason } => {
                     let delay = match after {
                         Some(a) => self.backoff.retry_after(a),
@@ -422,9 +476,13 @@ impl Shipper {
                     .body_mut()
                     .with_config()
                     .limit(MAX_RESPONSE_BYTES)
-                    .read_to_string()
-                    .unwrap_or_default();
-                classify(status, retry_after.as_deref(), json, &text)
+                    .read_to_string();
+                match text {
+                    Ok(text) => classify(status, retry_after.as_deref(), json, &text),
+                    // Cut off or too long, which must not pass for an empty reply.
+                    Err(_) if (200..300).contains(&status) && !json => not_the_ingest_api(status),
+                    Err(_) => classify(status, retry_after.as_deref(), json, ""),
+                }
             }
             // Transport errors (DNS, connect, TLS, timeout) are always retried. The error text
             // never includes request headers, so the credential cannot leak into logs.
@@ -573,11 +631,12 @@ pub(crate) mod test_server {
                     let Some((status, extra, body)) = reply else {
                         continue;
                     };
-                    let mut resp = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
-                        body.len()
-                    );
-                    if !extra.iter().any(|(k, _)| k == "Content-Type") {
+                    let mut resp = format!("HTTP/1.1 {status} X\r\nConnection: close\r\n");
+                    let given = |name: &str| extra.iter().any(|(k, _)| k == name);
+                    if !given("Content-Length") {
+                        resp.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                    }
+                    if !given("Content-Type") {
                         resp.push_str("Content-Type: application/json\r\n");
                     }
                     for (k, v) in extra {
@@ -603,7 +662,7 @@ pub(crate) mod test_server {
 mod tests {
     use std::thread;
 
-    use super::test_server::{Server, ok_reply};
+    use super::test_server::{Reply, Server, ok_reply};
     use super::*;
     use crate::buffer::tests::TempDir;
     use crate::credential::{Secret, StaticCredential};
@@ -777,6 +836,89 @@ mod tests {
         assert_eq!(lock(&buf).pending_records(), 0);
     }
 
+    fn plain(status: u16, body: &str) -> Reply {
+        let headers = vec![("Content-Type".into(), "text/plain".into())];
+        Some((status, headers, body.into()))
+    }
+
+    /// A server that answers an accepted batch with an empty 200 must not be sent the same one
+    /// for ever. It is asked again first, in case the reply was not the ingest API's.
+    #[test]
+    fn an_empty_success_is_accepted_after_asking_again() {
+        for status in [200, 204] {
+            let server = Server::with_handler(move |_| plain(status, ""));
+            let dir = TempDir::new("ship-empty");
+            let buf = filled(&dir, 0..6);
+            let mut s = shipper(&server.url, 2);
+            let stop = Stop::new();
+            let timer = {
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    let done = stop.wait(Duration::from_secs(10));
+                    stop.stop();
+                    !done
+                })
+            };
+            while s.ship_once(&buf, &stop).expect("ship") {}
+            stop.stop();
+            assert!(
+                !timer.join().expect("join"),
+                "still sending the first batch after 10 s"
+            );
+            assert_eq!(lock(&buf).pending_records(), 0);
+            // The first batch three times under one id, then each once.
+            let reqs = server.requests();
+            let ids: Vec<&str> = reqs
+                .iter()
+                .map(|r| r.headers["x-wedgetail-batch-id"].as_str())
+                .collect();
+            assert_eq!(ids.len(), 5, "{ids:?}");
+            assert!(ids[0] == ids[1] && ids[1] == ids[2] && ids[2] != ids[3]);
+            // Delivered, but not without a word.
+            let shown = s.metrics.last_ship.lock().expect("lock").clone();
+            assert!(shown.last_success.is_some());
+            let note = shown.last_error.expect("note");
+            assert!(note.contains("empty reply"), "{note}");
+        }
+    }
+
+    /// Only empty replies in a row count, and a reply that was cut off is not an empty one.
+    #[test]
+    fn other_replies_start_the_count_of_empty_ones_again() {
+        let cut_off = || {
+            Some((
+                200,
+                vec![
+                    ("Content-Type".into(), "text/plain".into()),
+                    ("Content-Length".into(), "500".into()),
+                ],
+                String::new(),
+            ))
+        };
+        let script = vec![
+            plain(200, ""),
+            plain(200, ""),
+            plain(200, "<html>Blocked by policy</html>"),
+            plain(200, ""),
+            plain(200, ""),
+            cut_off(),
+            cut_off(),
+            cut_off(),
+            plain(200, ""),
+            plain(503, ""),
+            ok_reply(4),
+        ];
+        let expected = script.len();
+        let server = Server::start(script);
+        let dir = TempDir::new("ship-empty-reset");
+        let buf = filled(&dir, 0..4);
+        let mut s = shipper(&server.url, 100);
+        assert!(s.ship_once(&buf, &Stop::new()).expect("ship"));
+        assert_eq!(server.requests().len(), expected);
+        assert_eq!(lock(&buf).pending_records(), 0);
+        assert_eq!(s.metrics.last_ship.lock().expect("lock").last_error, None);
+    }
+
     /// The ingest API took the batch, whatever the length of its list of bad records.
     #[test]
     fn a_reply_too_long_to_read_still_accepts_the_batch() {
@@ -944,7 +1086,8 @@ mod tests {
             classify(200, None, true, "not json"),
             Outcome::Accepted(_)
         ));
-        for body in ["", "OK", "<html></html>"] {
+        assert!(matches!(classify(200, None, false, " \n"), Outcome::Empty));
+        for body in ["OK", "<html></html>"] {
             assert!(matches!(
                 classify(200, None, false, body),
                 Outcome::Retry { .. }
