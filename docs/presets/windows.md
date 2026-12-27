@@ -268,13 +268,14 @@ allowed events are not collected: App Control does not log allowed files by defa
   subscription's bookmark (`<state>\checkpoints.json`). A restart, reload or crash resumes after
   the bookmark, so events written while the agent was stopped are sent once and nothing is
   sent twice. With no bookmark (first start, a new rule, or a stale/mismatched bookmark after a
-  channel change) a subscription starts at new events only; history is not back-filled.
+  channel change) a subscription starts at new events only; history is not back-filled. That
+  starting point is saved straight away, so a restart does not miss a rule's first event.
 - **Shape.** The rendered event XML (`EvtRenderEventXml`) becomes `fields`: `System` (numbers
   for `EventID`, `Version`, `Level`, `Task`, `Opcode`, `EventRecordID`; attributes as objects
   such as `Provider.Name` and `TimeCreated.SystemTime`), `EventData` (named `Data` elements as
   strings; unnamed ones as a `Data` array) and `UserData` (as nested objects). `body` is null
   and `ts` is `TimeCreated`. XML is parsed with depth, node and size limits; a value longer
-  than 64 KiB is cut.
+  than 64 KiB is cut and the event marked `attrs.truncated = true`.
 
 Example wire line (shortened):
 

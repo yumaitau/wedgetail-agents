@@ -66,6 +66,8 @@ impl ScriptBlocks {
             return vec![event];
         };
         let mut out = Vec::new();
+        // Part of this part's text is missing already.
+        let cut = event.attrs.contains_key("truncated");
         let idx = match self.pending.iter().position(|p| p.id == fragment.id) {
             Some(idx) => {
                 if fragment.total != self.pending[idx].total
@@ -92,6 +94,12 @@ impl ScriptBlocks {
             }
         };
         let pending = &mut self.pending[idx];
+        if cut {
+            pending
+                .event
+                .attrs
+                .insert("truncated".into(), Value::Bool(true));
+        }
         pending.add(fragment.number, &fragment.text);
         if pending.parts.len() as u32 >= pending.total {
             out.push(self.pending.remove(idx).finish());
@@ -352,6 +360,25 @@ mod tests {
         let out = blocks.push(part("{b}", 2, 2, "b2"), now);
         assert_eq!(text(&out[0]), "b1b2");
         assert!(blocks.is_idle());
+    }
+
+    #[test]
+    fn a_part_that_was_cut_marks_the_block_and_keeps_the_rest() {
+        let now = Instant::now();
+        for cut in [1, 2] {
+            let mut blocks = ScriptBlocks::default();
+            let mut out = Vec::new();
+            for n in 1..=3 {
+                let mut p = part("{a}", n, 3, &format!("part {n};"));
+                if n == cut {
+                    p.attrs.insert("truncated".into(), Value::Bool(true));
+                }
+                out.extend(blocks.push(p, now));
+            }
+            assert_eq!(out.len(), 1);
+            assert_eq!(text(&out[0]), "part 1;part 2;part 3;");
+            assert_eq!(out[0].attrs["truncated"], true, "part {cut}");
+        }
     }
 
     #[test]

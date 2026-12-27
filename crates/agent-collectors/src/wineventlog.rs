@@ -88,6 +88,13 @@ pub fn bookmark_matches_query(bookmark_xml: &str, channel: &str, query: &str) ->
     })
 }
 
+/// Whether `query` reads `channel` and no other, so a position in `channel` is the position of
+/// the whole subscription. A rule's own `<QueryList>` may name several.
+pub fn reads_only(channel: &str, query: &str) -> bool {
+    let channels = query_channels(channel, query);
+    !channels.is_empty() && channels.iter().all(|c| c.eq_ignore_ascii_case(channel))
+}
+
 fn query_channels(channel: &str, query: &str) -> Vec<String> {
     if !is_structured_query(query) {
         return if channel.is_empty() {
@@ -147,11 +154,23 @@ struct Node {
     children: Vec<Node>,
     text: String,
     text_truncated: bool,
+    attr_truncated: bool,
+}
+
+impl Node {
+    fn truncated(&self) -> bool {
+        self.text_truncated || self.attr_truncated || self.children.iter().any(Node::truncated)
+    }
 }
 
 /// Parse a rendered event (`EvtRenderEventXml`) into WEF JSON. Errors are short descriptions
 /// suitable for a collector error count.
 pub fn event_xml_to_wef(xml: &str) -> Result<Map<String, Value>, String> {
+    parse_event(xml).map(|(wef, _)| wef)
+}
+
+/// [`event_xml_to_wef`], and whether a value in it was cut to [`MAX_LINE_BYTES`].
+pub fn parse_event(xml: &str) -> Result<(Map<String, Value>, bool), String> {
     if xml.len() > MAX_EVENT_XML_BYTES {
         return Err("event XML is larger than 1 MiB".into());
     }
@@ -177,7 +196,7 @@ pub fn event_xml_to_wef(xml: &str) -> Result<Map<String, Value>, String> {
     if !out.contains_key("System") {
         return Err("event has no System element".into());
     }
-    Ok(out)
+    Ok((out, root.truncated()))
 }
 
 /// Event time from WEF JSON, microseconds since the epoch.
@@ -344,6 +363,7 @@ fn start_node(e: &BytesStart<'_>) -> Result<Node, String> {
         let value = attr
             .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|e| format!("malformed event XML attribute: {e}"))?;
+        node.attr_truncated |= value.len() > MAX_LINE_BYTES;
         node.attrs.push((key, cut(&value)));
     }
     Ok(node)
@@ -404,6 +424,39 @@ mod tests {
             json!({"SubjectUserSid": "S-1-5-18", "TargetUserName": "alice", "IpAddress": "192.0.2.10", "CommandLine": "a & b <c> A", "Empty": ""})
         );
         assert_eq!(wef_time_us(&wef), Some(1_792_569_600_123_456));
+    }
+
+    #[test]
+    fn cut_values_are_reported() {
+        let event = |data: &str| {
+            format!(
+                "<Event><System><EventID>1</EventID></System><EventData><Data Name=\"a\">{data}</Data><Data Name=\"b\">x</Data></EventData></Event>"
+            )
+        };
+        let (wef, truncated) = parse_event(&event(&"y".repeat(MAX_LINE_BYTES))).expect("parses");
+        assert!(!truncated);
+        assert_eq!(wef["EventData"]["b"], "x");
+        let (wef, truncated) =
+            parse_event(&event(&"y".repeat(MAX_LINE_BYTES + 1))).expect("parses");
+        assert!(truncated);
+        let kept = wef["EventData"]["a"].as_str().map(str::len);
+        assert_eq!(kept, Some(MAX_LINE_BYTES));
+    }
+
+    #[test]
+    fn queries_of_one_channel() {
+        let ids: Vec<u32> = (1..=60).collect();
+        for query in [
+            "*".to_owned(),
+            build_xpath("Security", &[4624], None),
+            build_xpath("Security", &ids, None),
+        ] {
+            assert!(reads_only("Security", &query), "{query}");
+        }
+        let two = "<QueryList><Query Id=\"0\" Path=\"Security\"><Select Path=\"Security\">*</Select><Select Path=\"System\">*</Select></Query></QueryList>";
+        assert!(!reads_only("Security", two));
+        assert!(!reads_only("Security", "<QueryList/>"));
+        assert!(!reads_only("Security", "<not xml"));
     }
 
     #[test]
