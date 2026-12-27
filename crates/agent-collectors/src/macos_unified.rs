@@ -171,10 +171,15 @@ impl Dedupe {
         if from_catch_up && entry.ts_us < self.resume_from_us {
             return false;
         }
+        self.watermark_us = self.watermark_us.max(entry.ts_us);
+        if self.seen.len() >= MAX_SEEN {
+            // Even during a long catch-up, evict hashes older than the overlap window once full
+            // so the newest entries (where `log show` overlaps `log stream`) are still tracked.
+            self.prune();
+        }
         if self.seen.len() < MAX_SEEN {
             self.seen.insert(entry.hash, entry.ts_us);
         }
-        self.watermark_us = self.watermark_us.max(entry.ts_us);
         if !self.catching_up {
             self.prune();
         }
@@ -195,12 +200,17 @@ impl Dedupe {
 
     pub fn checkpoint(&self) -> Checkpoint {
         let floor = self.watermark_us.saturating_sub(OVERLAP_US);
-        let seen = self
+        let mut recent: Vec<(u64, u64)> = self
             .seen
             .iter()
             .filter(|(_, ts)| **ts >= floor)
+            .map(|(&h, &ts)| (ts, h))
+            .collect();
+        recent.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let seen = recent
+            .into_iter()
             .take(MAX_CHECKPOINT_SEEN)
-            .map(|(h, _)| format!("{h:x}"))
+            .map(|(_, h)| format!("{h:x}"))
             .collect();
         Checkpoint::MacosUnified {
             ts: time::format_rfc3339_us(self.watermark_us),
@@ -291,11 +301,9 @@ mod collector {
             self.catch_up = None;
             self.dedupe = Dedupe::from_checkpoint(checkpoint.as_ref());
             // Stream first so nothing falls between the end of the catch-up and the stream.
-            self.stream = Some(LineProcess::spawn(self.command(&[
-                "stream",
-                "--level",
-                self.level.name(),
-            ]))?);
+            // Keep it local until catch-up also spawns so a failure kills `stream` immediately.
+            let stream =
+                LineProcess::spawn(self.command(&["stream", "--level", self.level.name()]))?;
             if let Some(from) = self.dedupe.catch_up_from(time::now_us()) {
                 let start = log_show_start(from);
                 let mut args = vec!["show"];
@@ -304,6 +312,7 @@ mod collector {
                 self.catch_up = Some(LineProcess::spawn(self.command(&args))?);
                 self.dedupe.catching_up = true;
             }
+            self.stream = Some(stream);
             Ok(())
         }
 
@@ -517,6 +526,61 @@ mod tests {
         match d.checkpoint() {
             Checkpoint::MacosUnified { seen, .. } => {
                 assert_eq!(seen.len(), MAX_CHECKPOINT_SEEN);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn long_catch_up_prunes_stale_hashes_to_keep_recent_overlap() {
+        let base = 1_792_569_600_000_000;
+        let mut d = Dedupe {
+            catching_up: true,
+            ..Dedupe::default()
+        };
+        // Fill the table with older catch-up events at `base`.
+        for i in 0..(MAX_SEEN as u64) {
+            assert!(d.accept(&entry(base, i + 1), true));
+        }
+        assert_eq!(d.seen.len(), MAX_SEEN);
+
+        // Later catch-up events past the overlap window evict stale hashes so overlap with
+        // `log stream` and the next checkpoint both keep the newest hashes.
+        let recent_ts = base + 60_000_000;
+        let tail_hash = 0xdead_beef_u64;
+        assert!(d.accept(&entry(recent_ts, tail_hash), true));
+        assert!(
+            !d.accept(&entry(recent_ts, tail_hash), false),
+            "stream repeat of recent catch-up event must be deduplicated"
+        );
+        match d.checkpoint() {
+            Checkpoint::MacosUnified { seen, .. } => {
+                assert_eq!(seen, vec![format!("{tail_hash:x}")]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn checkpoint_is_deterministic_and_keeps_newest_hashes_within_overlap() {
+        let base = 1_792_569_600_000_000;
+        let mut d = Dedupe::default();
+        let total = (MAX_CHECKPOINT_SEEN + 50) as u64;
+        for i in 0..total {
+            assert!(d.accept(&entry(base + i, i + 1), false));
+        }
+        let cp1 = d.checkpoint();
+        let cp2 = d.checkpoint();
+        assert_eq!(cp1, cp2);
+        match cp1 {
+            Checkpoint::MacosUnified { seen, .. } => {
+                assert_eq!(seen.len(), MAX_CHECKPOINT_SEEN);
+                // Newest hash is first; oldest entries beyond the cap were dropped.
+                assert_eq!(
+                    seen.first().map(String::as_str),
+                    Some(format!("{total:x}").as_str())
+                );
+                assert!(!seen.iter().any(|h| h == "1"));
             }
             other => panic!("{other:?}"),
         }

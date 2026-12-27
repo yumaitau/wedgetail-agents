@@ -185,7 +185,10 @@ impl Collector for Lastlog {
     fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
         self.summarised_mtime = match checkpoint {
             Some(Checkpoint::Lastlog { mtime_us }) => Some(mtime_us),
-            _ => None,
+            _ => {
+                self.last_summary = None;
+                None
+            }
         };
         self.next_check = Instant::now();
         Ok(())
@@ -271,6 +274,10 @@ mod tests {
         c.summarised_mtime = Some(1);
         c.last_summary = Some(Instant::now());
         assert!(c.poll(10, Duration::ZERO).expect("poll").events.is_empty());
+        // Starting cleanly without a checkpoint resets the summary throttle too.
+        c.start(None).expect("reset start");
+        assert_eq!(c.poll(10, Duration::ZERO).expect("poll").events.len(), 1);
+        c.summarised_mtime = Some(1);
         c.min_interval = Duration::ZERO;
         assert_eq!(c.poll(10, Duration::ZERO).expect("poll").events.len(), 1);
     }
