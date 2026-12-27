@@ -375,13 +375,16 @@ disk buffer:
 2. `sample_rate`. Dropped events are counted in the heartbeat as `dropped.sampled`.
 3. `rate_limit`. Dropped events are counted in the heartbeat as `dropped.rate_limited`.
 4. `redact`, on the raw line and on every string inside `fields`. A redacted secret never
-   reaches the disk buffer, the network or a parser.
+   reaches the disk buffer, the network or a parser. For events without a raw line, patterns
+   see one value at a time and not its field name, so `password=\S+` does not match a field
+   `password` with the value `hunter2`.
 5. The `parser`, on the redacted line. Its output is the event's `fields`, and `redact` runs
-   again on the parsed strings so escaped values (such as `\"` or `\u003d` in JSON) cannot
-   bypass redaction. When that finds something the patterns missed on the raw line, the line is
-   not sent as it was: a `json` line is written again from the redacted fields, and for other
-   parsers `body` is null and `attrs.body_removed` is `true`. A line the parser does not
-   recognise is kept, with `attrs.parse_error` set to the parser name.
+   again on the parsed strings, and on the field names of a `json` line, so escapes (such as
+   `\"` or `\u003d` in JSON) cannot bypass redaction. When that finds something the patterns
+   missed on the raw line, the line is not sent as it was: a `json` line is written again from
+   the redacted fields, and for other parsers `body` is null and `attrs.body_removed` is `true`.
+   A line the parser does not recognise is kept, with `attrs.parse_error` set to the parser
+   name.
 
 For JSON logs, end a pattern at the closing quote: `password=[^\s"]+`, not `password=\S+`, which
 also takes the rest of the line with it. Nothing leaks, but the line is no longer JSON and

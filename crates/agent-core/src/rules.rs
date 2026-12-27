@@ -5,9 +5,9 @@
 //! 3. `rate_limit`, a token bucket (dropped events count as `dropped.rate_limited`);
 //! 4. `redact`, on the body and on every string in `fields`, so a secret never reaches the
 //!    disk buffer, the wire or a parser;
-//! 5. the `parser`, which fills `fields` from the redacted body. The parsed strings are
-//!    redacted too, and if that finds a secret the line only held escaped, the line is not sent
-//!    as it is: JSON is written again from the redacted fields, anything else is left out with
+//! 5. the `parser`, which fills `fields` from the redacted body. The parsed strings,
+//!    and the field names of JSON, are redacted too, and if that finds a secret the line only
+//!    held escaped, the line is not sent as it is: JSON is written again from the redacted fields, anything else is left out with
 //!    `attrs.body_removed`. A line the parser does not recognise is kept with
 //!    `attrs.parse_error` naming the parser.
 //!
@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use agent_collectors::RawEvent;
 use agent_config::{CompiledRule, Parser, Rule};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::processor::{Processor, Verdict};
 
@@ -136,6 +136,38 @@ fn redact_all<'a>(compiled: &CompiledRule, values: impl Iterator<Item = &'a mut 
     changed
 }
 
+/// Redact the field names of parsed JSON, which can hold a secret too. Returns whether that
+/// changed anything. Other names are fixed, by the parser, the rule or the system.
+fn redact_names(compiled: &CompiledRule, fields: &mut Map<String, Value>) -> bool {
+    let mut changed = false;
+    for value in fields.values_mut() {
+        changed |= redact_names_in(compiled, value);
+    }
+    if fields.keys().any(|name| compiled.redact(name).is_some()) {
+        *fields = std::mem::take(fields)
+            .into_iter()
+            .map(|(name, value)| match compiled.redact(&name) {
+                Some(redacted) => {
+                    changed |= redacted != name;
+                    (redacted, value)
+                }
+                None => (name, value),
+            })
+            .collect();
+    }
+    changed
+}
+
+fn redact_names_in(compiled: &CompiledRule, value: &mut Value) -> bool {
+    match value {
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |changed, v| changed | redact_names_in(compiled, v)),
+        Value::Object(map) => redact_names(compiled, map),
+        _ => false,
+    }
+}
+
 impl Processor for RuleProcessor {
     fn process(&mut self, mut event: RawEvent) -> Verdict {
         let Some(rule) = self.rules.get_mut(&event.rule_id) else {
@@ -166,9 +198,14 @@ impl Processor for RuleProcessor {
         {
             match parser.parse(body) {
                 Some(mut fields) => {
-                    if rule.compiled.has_redactions()
-                        && redact_all(&rule.compiled, fields.values_mut())
-                    {
+                    let mut redacted = false;
+                    if rule.compiled.has_redactions() {
+                        redacted = redact_all(&rule.compiled, fields.values_mut());
+                        if matches!(parser, Parser::Json) {
+                            redacted |= redact_names(&rule.compiled, &mut fields);
+                        }
+                    }
+                    if redacted {
                         // The line still holds what was just redacted, escaped.
                         event.body = match parser {
                             Parser::Json => serde_json::to_string(&fields).ok(),
@@ -197,7 +234,7 @@ mod tests {
     use std::time::Duration;
 
     use agent_collectors::EventTemplate;
-    use serde_json::{Map, json};
+    use serde_json::json;
 
     use super::*;
 
@@ -393,5 +430,19 @@ redact = [{ pattern = 'token=[A-Za-z0-9]+' }]"#,
             Some(r#"password="[REDACTED]" level=info"#)
         );
         assert!(!e.attrs.contains_key("body_removed"));
+    }
+
+    #[test]
+    fn an_escaped_secret_in_a_json_field_name_is_redacted() {
+        let mut p = RuleProcessor::new(&[file_rule(
+            "parser = \"json\"\nredact = [{ pattern = 'tok_\\w+' }]",
+        )])
+        .expect("processor");
+        let line = r#"{"by":[{"\u0074ok_abc":{"\u0074ok_def":1}}],"\u0074ok_ghi":"x","ok":2}"#;
+        let event = keep(&mut p, event(Some(line), json!({})));
+        let want = json!({"by": [{"[REDACTED]": {"[REDACTED]": 1}}], "[REDACTED]": "x", "ok": 2});
+        assert_eq!(Value::Object(event.fields), want);
+        let body: Value = serde_json::from_str(&event.body.expect("body")).expect("json");
+        assert_eq!(body, want);
     }
 }
