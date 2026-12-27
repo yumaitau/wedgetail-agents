@@ -34,7 +34,8 @@ use agent_config::{FileFormat, MultilineConfig, Rule, StartAt, paths};
 use serde_json::{Map, Value};
 
 use crate::{
-    Batch, Checkpoint, Collector, CollectorError, EventTemplate, FilePosition, auditd, time, utmp,
+    Batch, Checkpoint, Collector, CollectorError, EventTemplate, FilePosition, MAX_POLL_BYTES,
+    auditd, time, utmp,
 };
 
 /// How often open files are checked for new data, rotation and truncation.
@@ -738,16 +739,19 @@ impl Harvester {
             .unwrap_or(self.offset)
     }
 
-    /// Read complete lines until EOF or until `out` holds `max` lines. Returns true at EOF.
+    /// Read complete lines until EOF, until `out` holds `max` lines, or until about
+    /// `max_bytes` have been read. Returns true at EOF.
     fn read_lines(
         &mut self,
         chunk: &mut [u8],
         max: usize,
+        max_bytes: usize,
         max_line_bytes: usize,
         out: &mut Vec<Line>,
     ) -> io::Result<bool> {
+        let stop_at = self.read_pos.saturating_add(max_bytes as u64);
         loop {
-            if out.len() >= max {
+            if out.len() >= max || self.read_pos >= stop_at {
                 return Ok(false);
             }
             let n = match self.file.read(chunk) {
@@ -853,20 +857,20 @@ impl Harvester {
     }
 
     /// Read what is new, handling truncation; at EOF of a file no longer matched and quiet for
-    /// `grace`, finish and close. Returns the events in order.
+    /// `grace`, finish and close. Returns the events in order, and how many bytes were read.
     #[allow(clippy::too_many_arguments)]
     fn poll(
         &mut self,
         chunk: &mut [u8],
         max: usize,
+        max_bytes: usize,
         max_line_bytes: usize,
         grace: Duration,
         multiline: Option<&Multiline>,
         out: &mut Vec<Assembled>,
         audit_out: &mut Vec<auditd::Event>,
-    ) -> io::Result<()> {
+    ) -> io::Result<usize> {
         let mut lines = Vec::new();
-        let read_from = self.read_pos;
         if self.file.metadata()?.len() < self.read_pos {
             // Truncated in place (copytruncate): finish what was pending, start again at 0.
             log::info!(
@@ -885,12 +889,14 @@ impl Harvester {
             self.offset = 0;
             self.read_pos = 0;
         }
-        let read_result = self.read_lines(chunk, max, max_line_bytes, &mut lines);
+        let read_from = self.read_pos;
+        let read_result = self.read_lines(chunk, max, max_bytes, max_line_bytes, &mut lines);
+        let read = usize::try_from(self.read_pos - read_from).unwrap_or(usize::MAX);
         let eof = matches!(read_result, Ok(true));
         if self.seen {
             self.quiet_since = None;
         } else {
-            if self.read_pos != read_from {
+            if read > 0 {
                 self.quiet_since = None;
             }
             let quiet_since = *self.quiet_since.get_or_insert_with(Instant::now);
@@ -909,7 +915,7 @@ impl Harvester {
                 a.flush_all(audit_out);
             }
         }
-        read_result.map(|_| ())
+        read_result.map(|_| read)
     }
 
     fn assemble(
@@ -974,7 +980,9 @@ impl Collector for FileTail {
         let mut events = Vec::new();
         let mut assembled = Vec::new();
         let mut audit = Vec::new();
+        let mut bytes = 0;
         loop {
+            let bytes_before = bytes;
             if Instant::now() >= self.next_scan {
                 self.scan();
                 self.next_scan = Instant::now() + self.scan_interval;
@@ -990,13 +998,14 @@ impl Collector for FileTail {
                 } else {
                     self.rotated_grace
                 };
-                while visited < count && events.len() < max_events {
+                while visited < count && events.len() < max_events && bytes < MAX_POLL_BYTES {
                     let i = (start + visited) % count;
                     visited += 1;
                     let h = &mut self.harvesters[i];
                     let poll_result = h.poll(
                         &mut self.chunk,
                         max_events - events.len(),
+                        MAX_POLL_BYTES - bytes,
                         self.max_line_bytes,
                         grace,
                         self.multiline.as_ref(),
@@ -1013,6 +1022,7 @@ impl Collector for FileTail {
                     }
                     let path = h.path.clone();
                     let had_error = poll_result.is_err();
+                    bytes += *poll_result.as_ref().unwrap_or(&0);
                     if let Err(e) = poll_result {
                         // In a multi-file rule (or after already collecting events), isolate the
                         // failing handle so sibling files keep draining and nothing is lost.
@@ -1078,6 +1088,11 @@ impl Collector for FileTail {
             let now = Instant::now();
             if !events.is_empty() || now >= deadline {
                 break;
+            }
+            if bytes > bytes_before {
+                // Part way through something long: carry on rather than wait for new data.
+                bytes = 0;
+                continue;
             }
             thread::sleep(CHECK_INTERVAL.min(deadline - now));
         }

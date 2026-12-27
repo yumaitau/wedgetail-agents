@@ -28,6 +28,8 @@ pub struct JournalEntry {
     pub cursor: String,
     pub ts_us: u64,
     pub fields: Map<String, Value>,
+    /// Some of the entry's text was cut.
+    pub truncated: bool,
 }
 
 /// Parse one `journalctl -o json` line. Returns `None` for anything that is not an entry with
@@ -47,8 +49,12 @@ pub fn parse_line(line: &[u8]) -> Option<JournalEntry> {
         _ => return None,
     };
     let mut fields = Map::new();
+    let mut truncated = false;
     for &name in FIELDS {
-        if let Some(value) = obj.remove(name).and_then(field_value) {
+        if let Some(value) = obj
+            .remove(name)
+            .and_then(|v| field_value(v, &mut truncated))
+        {
             fields.insert(name.to_owned(), value);
         }
     }
@@ -56,17 +62,41 @@ pub fn parse_line(line: &[u8]) -> Option<JournalEntry> {
         cursor,
         ts_us,
         fields,
+        truncated,
     })
 }
 
+/// Parse the start of an entry whose line was too long to keep whole. `journalctl` prints the
+/// cursor and time first, so closing the JSON where it was cut keeps those, the fields before
+/// the cut and the start of the text that made it so long.
+pub fn parse_cut_line(line: &[u8]) -> Option<JournalEntry> {
+    /// An escaped surrogate pair, the longest thing the cut can split: `\ud83d\ude00`.
+    const LONGEST_ESCAPE: usize = 12;
+    // Usually inside a string, or a byte array (text that is not plain printable UTF-8).
+    let in_value = (0..=LONGEST_ESCAPE.min(line.len())).find_map(|back| {
+        let kept = &line[..line.len() - back];
+        [&b"\"}"[..], b"]}"]
+            .iter()
+            .find_map(|end| parse_line(&[kept, end].concat()))
+    });
+    let mut entry = in_value.or_else(|| {
+        // Otherwise inside a key: `,"` starts one, as a quote inside a string is escaped.
+        let key = line.windows(2).rposition(|w| w == b",\"")?;
+        parse_line(&[&line[..key], b"}"].concat())
+    })?;
+    entry.truncated = true;
+    Some(entry)
+}
+
 /// Journal values are strings, byte arrays (non-UTF-8 data) or arrays of those when a field
-/// repeats. Anything is cut to [`MAX_LINE_BYTES`].
-fn field_value(value: Value) -> Option<Value> {
+/// repeats. Anything is cut to [`MAX_LINE_BYTES`], which sets `truncated`.
+fn field_value(value: Value, truncated: &mut bool) -> Option<Value> {
     match value {
-        Value::String(s) => Some(Value::String(cut(s))),
+        Value::String(s) => Some(Value::String(cut(s, truncated))),
         Value::Array(items)
             if !items.is_empty() && items.iter().all(|v| v.as_u64().is_some_and(|n| n <= 255)) =>
         {
+            *truncated |= items.len() > MAX_LINE_BYTES;
             let bytes: Vec<u8> = items
                 .iter()
                 .take(MAX_LINE_BYTES)
@@ -74,19 +104,25 @@ fn field_value(value: Value) -> Option<Value> {
                 .map(|n| n as u8)
                 .collect();
             Some(Value::String(cut(
-                String::from_utf8_lossy(&bytes).into_owned()
+                String::from_utf8_lossy(&bytes).into_owned(),
+                truncated,
             )))
         }
         Value::Array(items) => {
-            let values: Vec<Value> = items.into_iter().take(16).filter_map(field_value).collect();
+            let values: Vec<Value> = items
+                .into_iter()
+                .take(16)
+                .filter_map(|v| field_value(v, truncated))
+                .collect();
             (!values.is_empty()).then_some(Value::Array(values))
         }
         _ => None,
     }
 }
 
-fn cut(mut s: String) -> String {
+fn cut(mut s: String, truncated: &mut bool) -> String {
     if s.len() > MAX_LINE_BYTES {
+        *truncated = true;
         let mut end = MAX_LINE_BYTES;
         while !s.is_char_boundary(end) {
             end -= 1;
@@ -135,6 +171,9 @@ pub fn journalctl_args(
 ) -> Vec<String> {
     let mut args = vec![
         "--output=json".to_owned(),
+        // Otherwise a field of 4,096 bytes or more is printed as null, and a message that long
+        // would arrive without its text.
+        "--all".to_owned(),
         "--follow".to_owned(),
         "--no-pager".to_owned(),
         "--quiet".to_owned(),
@@ -162,9 +201,11 @@ mod collector {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use super::{is_cursor_error, journalctl_args, parse_line, select_start_cursor};
+    use super::{
+        is_cursor_error, journalctl_args, parse_cut_line, parse_line, select_start_cursor,
+    };
     use crate::subprocess::LineProcess;
-    use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate};
+    use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES};
 
     pub(super) fn journalctl_bin() -> &'static str {
         agent_config::linux::journalctl_path(&|p| Path::new(p).exists())
@@ -231,7 +272,8 @@ mod collector {
                 .ok_or_else(|| CollectorError("journalctl is not running".into()))?;
             let deadline = Instant::now() + wait;
             let mut events = Vec::new();
-            while events.len() < max_events {
+            let mut bytes = 0;
+            while events.len() < max_events && bytes < MAX_POLL_BYTES {
                 let line = if events.is_empty() {
                     match process.recv(deadline.saturating_duration_since(Instant::now())) {
                         Ok(line) => line,
@@ -252,17 +294,27 @@ mod collector {
                     }
                 };
                 let Some(line) = line else { break };
-                let Some(entry) = parse_line(&line) else {
+                let parsed = if line.cut {
+                    parse_cut_line(&line.bytes)
+                } else {
+                    parse_line(&line.bytes)
+                };
+                let Some(entry) = parsed else {
                     log::debug!(
                         "{}: skipped an unparsable journal line",
                         self.template.rule_id
                     );
                     continue;
                 };
+                bytes += line.bytes.len();
                 self.resumed_with_cursor = None;
                 self.rejected_cursor = None;
                 self.cursor = Some(entry.cursor);
-                events.push(self.template.event(entry.ts_us, None, entry.fields));
+                let mut event = self.template.event(entry.ts_us, None, entry.fields);
+                if entry.truncated {
+                    event.attrs.insert("truncated".into(), true.into());
+                }
+                events.push(event);
             }
             let checkpoint = if events.is_empty() {
                 None
@@ -333,6 +385,56 @@ mod tests {
     }
 
     #[test]
+    fn cut_text_is_marked_truncated() {
+        let line = |message: &str| {
+            format!(r#"{{"__CURSOR":"c","__REALTIME_TIMESTAMP":"1","MESSAGE":{message}}}"#)
+        };
+        let whole = format!("\"{}\"", "x".repeat(MAX_LINE_BYTES));
+        assert!(
+            !parse_line(line(&whole).as_bytes())
+                .expect("entry")
+                .truncated
+        );
+        let long = format!("\"{}\"", "x".repeat(MAX_LINE_BYTES + 1));
+        assert!(parse_line(line(&long).as_bytes()).expect("entry").truncated);
+        let bytes = format!("[{}27]", "27,".repeat(MAX_LINE_BYTES));
+        assert!(
+            parse_line(line(&bytes).as_bytes())
+                .expect("entry")
+                .truncated
+        );
+    }
+
+    #[test]
+    fn an_entry_cut_at_the_line_limit_keeps_what_was_read() {
+        let entry = r#"{"__CURSOR":"s=1;i=2","__REALTIME_TIMESTAMP":"7","_COMM":"sudo","_X":[104,105,255],"MESSAGE":"a\"b\\ \u00e9\ud83d\ude00 caf\u00e9 é end","_UID":"0"}"#.as_bytes();
+        assert!(parse_line(entry).is_some());
+        // Cut anywhere after the header: inside a string, an escape, a character, a byte array,
+        // a key or between fields.
+        let header = entry
+            .windows(7)
+            .position(|w| w == b"\"_COMM\"")
+            .expect("header");
+        for end in header..entry.len() {
+            let cut = &entry[..end];
+            assert_eq!(parse_line(cut), None, "{end}");
+            let got = parse_cut_line(cut)
+                .unwrap_or_else(|| panic!("lost {:?}", String::from_utf8_lossy(cut)));
+            assert_eq!((got.cursor.as_str(), got.ts_us), ("s=1;i=2", 7));
+            assert!(got.truncated);
+        }
+        let inside = entry.windows(3).position(|w| w == b"end").expect("end");
+        let got = parse_cut_line(&entry[..inside]).expect("entry");
+        assert_eq!(got.fields["_COMM"], "sudo");
+        assert_eq!(
+            got.fields["MESSAGE"],
+            "a\"b\\ \u{e9}\u{1f600} caf\u{e9} \u{e9} "
+        );
+        assert_eq!(parse_cut_line(b"{\"__CURSOR\":\"s=1"), None);
+        assert_eq!(parse_cut_line(b""), None);
+    }
+
+    #[test]
     fn args_resume_after_cursor() {
         let args = journalctl_args(
             Some("s=1;i=2"),
@@ -350,6 +452,8 @@ mod tests {
         assert!(args.contains(&"--lines=0".to_owned()));
         assert!(!args.iter().any(|a| a.starts_with("--priority")));
         assert!(args.contains(&"--output=json".to_owned()));
+        // Without it journalctl prints null for any field of 4,096 bytes or more.
+        assert!(args.contains(&"--all".to_owned()));
     }
 
     #[test]
@@ -459,6 +563,23 @@ mod os_tests {
         c.start(cp).expect("restart");
         let (got, _) = collect(&mut c, 2, 5);
         assert_eq!(got, ["two"]);
+    }
+
+    #[test]
+    fn long_messages_arrive_whole() {
+        if !journal_readable() {
+            eprintln!("journal not readable here; skipping");
+            return;
+        }
+        let ident = format!("wt-long-{}", std::process::id());
+        let template = EventTemplate::new("j", "journald", None, &BTreeMap::new());
+        let mut c = Journald::new(template, vec![format!("SYSLOG_IDENTIFIER={ident}")], None);
+        c.start(None).expect("start");
+        std::thread::sleep(Duration::from_secs(1));
+        let long = "m".repeat(10_000);
+        send(&ident, &long);
+        let (got, _) = collect(&mut c, 1, 20);
+        assert_eq!(got, [long]);
     }
 
     #[test]

@@ -263,8 +263,10 @@ mod collector {
     use agent_config::LogLevel;
 
     use super::{Dedupe, log_show_start, parse_line, should_finish_catch_up, show_level_flags};
-    use crate::subprocess::LineProcess;
-    use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, time};
+    use crate::subprocess::{LineProcess, MAX_JSON_LINE_BYTES};
+    use crate::{
+        Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES, time,
+    };
 
     const LOG: &str = "/usr/bin/log";
     /// Short coalesce window during `log show` catch-up so brief archive gaps do not flush
@@ -334,7 +336,8 @@ mod collector {
         fn poll(&mut self, max_events: usize, wait: Duration) -> Result<Batch, CollectorError> {
             let deadline = Instant::now() + wait;
             let mut events = Vec::new();
-            while events.len() < max_events {
+            let mut bytes = 0;
+            while events.len() < max_events && bytes < MAX_POLL_BYTES {
                 let (line, from_catch_up) = if let Some(show) = &mut self.catch_up {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     let timeout = if events.is_empty() {
@@ -385,9 +388,17 @@ mod collector {
                         }
                     }
                 };
-                let Some(entry) = parse_line(&line) else {
+                if line.cut {
+                    log::warn!(
+                        "{}: skipped a log entry over {MAX_JSON_LINE_BYTES} bytes",
+                        self.template.rule_id
+                    );
+                    continue;
+                }
+                let Some(entry) = parse_line(&line.bytes) else {
                     continue;
                 };
+                bytes += line.bytes.len();
                 if self.dedupe.accept(&entry, from_catch_up) {
                     events.push(self.template.event(entry.ts_us, None, entry.fields));
                 }

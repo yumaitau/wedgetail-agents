@@ -24,7 +24,7 @@ use crate::wineventlog::script_block::ScriptBlocks;
 use crate::wineventlog::{
     MAX_EVENT_XML_BYTES, bookmark_matches_query, event_xml_to_wef, is_structured_query, wef_time_us,
 };
-use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, time};
+use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES, time};
 
 /// Events fetched per `EvtNext` call.
 const NEXT_BATCH: usize = 64;
@@ -143,9 +143,9 @@ impl Subscription {
         Ok(())
     }
 
-    /// Up to `max` events, waiting up to `wait` for the first. `each` gets every rendered
-    /// event in order (`None` when the event XML exceeds [`MAX_EVENT_XML_BYTES`]) and returns
-    /// whether the bookmark may move past it.
+    /// Up to `max` events or about [`MAX_POLL_BYTES`] of event XML, waiting up to `wait` for
+    /// the first. `each` gets every rendered event in order (`None` when the event XML exceeds
+    /// [`MAX_EVENT_XML_BYTES`]) and returns whether the bookmark may move past it.
     fn next(
         &mut self,
         max: usize,
@@ -153,12 +153,13 @@ impl Subscription {
         mut each: impl FnMut(Option<String>) -> bool,
     ) -> windows::core::Result<usize> {
         let mut out = 0;
+        let mut bytes = 0;
         let mut waited = false;
         loop {
             // Reset before draining so an event that arrives after the drain re-signals.
             // SAFETY: the signal handle is open.
             unsafe { ResetEvent(self.signal.0) }?;
-            while out < max {
+            while out < max && bytes < MAX_POLL_BYTES {
                 let mut raw = [0isize; NEXT_BATCH];
                 let want = (max - out).min(NEXT_BATCH);
                 let mut returned = 0u32;
@@ -183,6 +184,7 @@ impl Subscription {
                                 EvtRenderEventXml,
                                 (MAX_EVENT_XML_BYTES + 1) * 2,
                             )?;
+                            bytes += xml.as_ref().map_or(0, String::len);
                             let release = each(xml);
                             self.last = Some(event);
                             out += 1;

@@ -1060,3 +1060,43 @@ fn a_rotated_file_is_let_go_after_the_grace_or_when_slots_run_out() {
     assert!(bodies(&mut t).is_empty());
     assert_eq!(env.open_files.in_use(), 1);
 }
+
+/// Long lines fill a batch by size well before the event limit, so the batches queued for the
+/// writer stay small.
+#[test]
+fn batches_are_bounded_by_size_as_well_as_count() {
+    let dir = Dir::new("batch-bytes");
+    let path = dir.0.join("a.log");
+    let line = |i: usize| format!("{i:03} {}", "x".repeat(60 * 1024));
+    let text: String = (0..100).map(|i| line(i) + "\n").collect();
+    append(&path, &text);
+    let mut t = tail(&path, StartAt::Beginning);
+    t.start(None).expect("start");
+    let mut all = Vec::new();
+    let mut polls = 0;
+    while all.len() < 100 {
+        let got = bodies(&mut t);
+        let bytes: usize = got.iter().map(String::len).sum();
+        assert!(bytes <= MAX_POLL_BYTES + READ_CHUNK, "{bytes}");
+        assert!(!got.is_empty(), "stalled after {} lines", all.len());
+        all.extend(got);
+        polls += 1;
+    }
+    assert!(polls > 5, "{polls}");
+    assert!(all.iter().enumerate().all(|(i, l)| *l == line(i)));
+    assert!(bodies(&mut t).is_empty());
+}
+
+/// Reading on through a line far longer than one poll's worth is not slowed by idle waits.
+#[test]
+fn a_line_longer_than_a_poll_is_read_without_waiting() {
+    let dir = Dir::new("huge-line");
+    let path = dir.0.join("a.log");
+    append(&path, &format!("{}\nok\n", "y".repeat(40 * 1024 * 1024)));
+    let mut t = tail(&path, StartAt::Beginning);
+    t.start(None).expect("start");
+    // 40 polls' worth: with a wait after each this would take 10 seconds.
+    let batch = t.poll(10, Duration::from_secs(8)).expect("poll");
+    assert_eq!(batch.events[0].attrs["truncated"], true);
+    assert_eq!(batch.events[1].body.as_deref(), Some("ok"));
+}

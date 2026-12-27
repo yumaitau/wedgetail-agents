@@ -15,15 +15,20 @@ use crate::lines::read_line_bounded;
 
 /// Lines buffered between the reader thread and the collector. When full, the reader blocks
 /// and the child blocks on its stdout pipe, so memory stays bounded.
-const CHANNEL_LINES: usize = 128;
-/// Longest JSON line accepted from a child. Longer lines cannot be parsed once cut, so they are
-/// skipped; field values inside accepted lines are still cut to `MAX_LINE_BYTES`.
-const MAX_JSON_LINE_BYTES: usize = 256 * 1024;
+const CHANNEL_LINES: usize = 32;
+/// Longest JSON line kept from a child; the rest is dropped and the line marked
+/// [`cut`](Line::cut). Field values inside a line are cut to `MAX_LINE_BYTES` later.
+pub const MAX_JSON_LINE_BYTES: usize = 256 * 1024;
 /// Maximum time `exit_error` waits for the stderr reader thread to finish after child exit.
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// One line of child output, without the newline.
-pub type Line = Vec<u8>;
+#[derive(Debug)]
+pub struct Line {
+    pub bytes: Vec<u8>,
+    /// Longer than [`MAX_JSON_LINE_BYTES`]: `bytes` is only the start of it.
+    pub cut: bool,
+}
 
 #[derive(Debug, Default)]
 struct StderrState {
@@ -64,22 +69,16 @@ impl LineProcess {
         };
 
         let (tx, rx) = mpsc::sync_channel(CHANNEL_LINES);
-        let reader_name = name.clone();
         if let Err(e) = thread::Builder::new()
             .name("collector-stdout".into())
             .spawn(move || {
                 let mut reader = BufReader::with_capacity(64 * 1024, stdout);
                 let mut buf = Vec::new();
-                while let Ok(Some(truncated)) =
+                while let Ok(Some(cut)) =
                     read_line_bounded(&mut reader, &mut buf, MAX_JSON_LINE_BYTES)
                 {
-                    if truncated {
-                        log::warn!(
-                            "{reader_name}: skipped an output line over {MAX_JSON_LINE_BYTES} bytes"
-                        );
-                        continue;
-                    }
-                    if tx.send(std::mem::take(&mut buf)).is_err() {
+                    let bytes = std::mem::take(&mut buf);
+                    if tx.send(Line { bytes, cut }).is_err() {
                         break;
                     }
                 }
@@ -202,7 +201,7 @@ mod tests {
         let mut lines = Vec::new();
         let err = loop {
             match proc.recv(Duration::from_secs(5)) {
-                Ok(Some(line)) => lines.push(String::from_utf8_lossy(&line).into_owned()),
+                Ok(Some(line)) => lines.push(String::from_utf8_lossy(&line.bytes).into_owned()),
                 Ok(None) => panic!("timed out waiting for child"),
                 Err(e) => break e,
             }
@@ -240,7 +239,8 @@ printf 'finished\n'
             .recv(Duration::from_secs(10))
             .expect("recv")
             .expect("line");
-        assert_eq!(line, b"finished");
+        assert_eq!(line.bytes, b"finished");
+        assert!(!line.cut);
         let err = proc.recv(Duration::from_secs(5)).expect_err("exit");
         assert!(err.0.contains("exit status: 0"), "{err}");
     }

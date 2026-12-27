@@ -262,7 +262,8 @@ multiline = { pattern = '\\$', match = "before" }
 
 Linux only. Follows the systemd journal through `journalctl`. Events carry the journal fields
 `MESSAGE`, `_SYSTEMD_UNIT`, `SYSLOG_IDENTIFIER`, `_PID`, `_UID`, `PRIORITY`,
-`SYSLOG_FACILITY`, `_TRANSPORT`, `_COMM` and `_EXE` in `fields`, and no `body`.
+`SYSLOG_FACILITY`, `_TRANSPORT`, `_COMM` and `_EXE` in `fields`, and no `body`. Text over
+64 KiB is cut and the event marked `attrs.truncated = true`.
 
 ```toml
 [[rule]]

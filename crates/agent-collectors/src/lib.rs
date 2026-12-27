@@ -41,6 +41,9 @@ pub use file_tail::{CollectorEnv, FileSpec, OpenFiles};
 
 /// Longest line or message a collector keeps; the rest is cut and `attrs.truncated` is set.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
+/// A poll stops once it has read this much, whatever `max_events` allows, so the batches
+/// waiting for the writer fit in memory even when every event is large.
+pub const MAX_POLL_BYTES: usize = 1024 * 1024;
 
 /// Events read since the last poll, plus the checkpoint that covers them.
 #[derive(Debug, Default)]
