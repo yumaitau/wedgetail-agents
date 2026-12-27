@@ -2,9 +2,16 @@
 
 `wedgetail-agent.wxs` builds `wedgetail-agent-<version>-x86_64.msi` (WiX 5). It installs
 `C:\Program Files\Wedgetail Agent\wedgetail-agent.exe`, `%ProgramData%\Wedgetail\agent.toml`
-and the `WedgetailAgent` service (`NT AUTHORITY\LocalService`, automatic start). The state
-directory `%ProgramData%\Wedgetail\state` is writable only by SYSTEM, Administrators and
-LocalService. `agent.toml` and the state directory are kept on upgrade and uninstall.
+and the `WedgetailAgent` service (`NT AUTHORITY\LocalService`, automatic start). `agent.toml`,
+`rules.d` and the state directory are kept on upgrade and uninstall.
+
+Only SYSTEM and Administrators can change `%ProgramData%\Wedgetail`, with `agent.toml` and
+`rules.d`; the service can also write in `%ProgramData%\Wedgetail\state`. Every install and
+upgrade sets this. Windows itself lets every user add files to a new folder in `%ProgramData%`,
+so a user could have put a rule file in `rules.d` of an agent installed with an earlier version.
+The installer hands such files over to Administrators but does not delete them: look for
+`Wedgetail: warning:` in the installer log (`/l*v`), and check the files it names. It refuses to
+install if one of these is a link.
 
 ```powershell
 cargo build --release --workspace

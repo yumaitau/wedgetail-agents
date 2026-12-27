@@ -27,7 +27,7 @@ use windows::Win32::System::Services::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-use crate::config;
+use crate::{acl, config};
 
 /// ERROR_INSTALL_FAILURE: the install fails and is rolled back.
 const FAILURE: u32 = 1603;
@@ -44,6 +44,21 @@ const RESTART_DELAYS_MS: [u32; 3] = [10_000, 60_000, 300_000];
 /// Seconds without a failure after which the count starts again.
 const FAILURE_RESET_S: u32 = 24 * 3600;
 static CANDIDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Only administrators may change the agent's folder. A failure fails the install: any user could
+/// stop the agent otherwise. CustomActionData: the folder.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn WedgetailDataFolder(install: MSIHANDLE) -> u32 {
+    let result = custom_action_data(install)
+        .and_then(|folder| acl::secure(Path::new(&folder)))
+        .map(|notes| {
+            for note in notes {
+                log(install, &note);
+            }
+        });
+    finish(install, "WedgetailDataFolder", result)
+}
 
 /// `[agent] endpoint`, `presets` and `proxy` from ENDPOINT, PRESETS and PROXY.
 /// CustomActionData: `<wedgetail-agent.exe>|<agent.toml>|<PRESETS>|<PROXY>|<ENDPOINT>`.

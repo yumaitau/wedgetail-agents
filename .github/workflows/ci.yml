@@ -285,6 +285,24 @@ jobs:
           icacls "$env:ProgramData\Wedgetail\agent.toml"
           # Without ENDPOINT the service is not started; ADD_EVENT_LOG_READERS defaults to 1.
           if ((Get-Service WedgetailAgent).Status -ne 'Stopped') { throw 'a plain install started the service' }
+          # Windows lets every user add files in ProgramData; not in the agent's folder.
+          $script = @'
+          function OthersCanChange($path) {
+            $change = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+            $acl = Get-Acl -LiteralPath $path
+            $sid = [Security.Principal.SecurityIdentifier]
+            $who = @($acl.GetOwner($sid).Value)
+            $who += $acl.GetAccessRules($true, $true, $sid) | Where-Object { $_.AccessControlType -eq 'Allow' -and ($_.FileSystemRights -band $change) } | ForEach-Object { $_.IdentityReference.Value }
+            $who | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' }
+          }
+          '@
+          Set-Content acl.ps1 $script
+          . ./acl.ps1
+          if (-not (OthersCanChange $env:ProgramData)) { throw 'OthersCanChange does not see what every user may do in ProgramData' }
+          foreach ($name in '', 'agent.toml', 'rules.d') {
+            $others = OthersCanChange (Join-Path "$env:ProgramData\Wedgetail" $name)
+            if ($others) { throw "Wedgetail\${name} can be changed by $others" }
+          }
           if (-not (Get-LocalGroupMember -SID 'S-1-5-32-573' | Where-Object { $_.SID.Value -eq 'S-1-5-19' })) { throw 'LOCAL SERVICE is not in Event Log Readers' }
           $config = "endpoint = `"https://ingest.example.invalid`"`n[[rule]]`nid = `"app`"`ntype = `"wineventlog`"`nchannel = `"Application`"`n"
           Set-Content -Path "$env:ProgramData\Wedgetail\agent.toml" -Value $config -Encoding utf8NoBOM
@@ -365,6 +383,15 @@ jobs:
           # The reload checks above left an invalid file.
           $config = "endpoint = `"https://ingest.example.invalid`"`n[[rule]]`nid = `"kept`"`ntype = `"wineventlog`"`nchannel = `"Application`"`n"
           Set-Content -Path "$env:ProgramData\Wedgetail\agent.toml" -Value $config -Encoding utf8NoBOM
+          # As an earlier version left it: open to every user, one of whom has added a rule.
+          . ./acl.ps1
+          $data = "$env:ProgramData\Wedgetail"
+          icacls $data /reset | Out-Null
+          icacls "$data\rules.d" /reset | Out-Null
+          Set-Content "$data\rules.d\planted.toml" "[[rule]]`nid = `"planted`"`ntype = `"wineventlog`"`nchannel = `"System`"`n"
+          icacls "$data\rules.d\planted.toml" /grant '*S-1-5-32-546:F' | Out-Null
+          icacls "$data\rules.d\planted.toml" /setowner '*S-1-5-32-546' | Out-Null
+          if (-not (OthersCanChange "$data\rules.d")) { throw 'the folder was not opened again' }
           $p = Start-Process msiexec -ArgumentList '/i', 'upgrade\wedgetail-agent-x86_64.msi', '/qn', '/l*v', 'upgrade.log' -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content upgrade.log -Tail 50; throw "upgrade failed: $($p.ExitCode)" }
           $versions = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
@@ -375,6 +402,12 @@ jobs:
           if ($svc.Status -ne 'Running') { throw "the upgrade left the service $($svc.Status)" }
           $status = Get-Content "$env:ProgramData\Wedgetail\state\status.json" -Raw | ConvertFrom-Json
           if (-not ($status.collectors.rule_id -contains 'kept')) { throw 'the upgrade did not keep agent.toml' }
+          foreach ($name in '', 'agent.toml', 'rules.d', 'rules.d\planted.toml') {
+            $others = OthersCanChange (Join-Path $data $name)
+            if ($others) { throw "after the upgrade Wedgetail\${name} can be changed by $others" }
+          }
+          if (-not (Select-String -Path upgrade.log -Pattern 'Wedgetail: warning: .*planted\.toml belonged to S-1-5-32-546' -Quiet)) { throw 'the planted rule was not named' }
+          Remove-Item "$data\rules.d\planted.toml"
           if (-not (sc.exe qfailure WedgetailAgent | Select-String 'RESTART')) { throw 'no recovery actions after the upgrade' }
       - name: The installer properties set agent.toml
         shell: pwsh
