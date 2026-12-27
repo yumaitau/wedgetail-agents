@@ -74,7 +74,7 @@ valid, collection restarts with it; the disk buffer and checkpoints carry over, 
 lost or sent twice. If it is invalid, the problems are written to the agent log
 (`journalctl -u wedgetail-agent`, `/Library/Logs/Wedgetail/agent.log`,
 `%ProgramData%\Wedgetail\state\agent.log`) and the agent keeps running the last good
-configuration. A foreground `wedgetail-agent run` on Linux and macOS reloads on `SIGHUP` too.
+configuration. On macOS and Windows that file is moved to `agent.log.1` at 10 MiB. A foreground `wedgetail-agent run` on Linux and macOS reloads on `SIGHUP` too.
 
 ## Editor support (JSON Schema)
 

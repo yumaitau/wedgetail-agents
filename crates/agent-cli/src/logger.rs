@@ -1,5 +1,6 @@
 //! A small `log` backend: one line per record to stderr (systemd, launchd) or to a size-capped
-//! file (Windows service, which has no console).
+//! file (Windows service, which has no console). launchd sends stderr to a file and never
+//! rotates it, so there the agent caps that file itself.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -10,6 +11,9 @@ use agent_collectors::time;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// `StandardErrorPath` in the launchd plist.
+#[cfg(target_os = "macos")]
+const LAUNCHD_LOG: &str = "/Library/Logs/Wedgetail/agent.log";
 
 #[derive(Debug)]
 enum Sink {
@@ -18,6 +22,13 @@ enum Sink {
         path: PathBuf,
         file: Option<File>,
         written: u64,
+        max_bytes: u64,
+    },
+    /// Stderr when launchd has opened `path` for it.
+    #[cfg(target_os = "macos")]
+    LaunchdFile {
+        path: PathBuf,
+        stderr: File,
         max_bytes: u64,
     },
 }
@@ -50,7 +61,33 @@ fn rotated_path(path: &Path) -> PathBuf {
 }
 
 pub fn init_stderr() {
+    #[cfg(target_os = "macos")]
+    if let Some(stderr) = stderr_if_open_on(Path::new(LAUNCHD_LOG)) {
+        init(Sink::LaunchdFile {
+            path: LAUNCHD_LOG.into(),
+            stderr,
+            max_bytes: MAX_LOG_FILE_BYTES,
+        });
+        return;
+    }
     init(Sink::Stderr);
+}
+
+/// Another handle to stderr if it is the file at `path`, not a terminal, pipe or other file.
+#[cfg(target_os = "macos")]
+fn stderr_if_open_on(path: &Path) -> Option<File> {
+    use std::os::fd::AsFd;
+    let stderr = File::from(std::io::stderr().as_fd().try_clone_to_owned().ok()?);
+    is_file_at(&stderr, path).then_some(stderr)
+}
+
+#[cfg(target_os = "macos")]
+fn is_file_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.is_file() && (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
 }
 
 /// Log to `path`, rotating to `<path>.1` at 10 MiB.
@@ -96,6 +133,21 @@ impl Logger {
         match &mut *sink {
             Sink::Stderr => {
                 let _ = std::io::stderr().write_all(line.as_bytes());
+            }
+            // launchd keeps the file open, so it is copied and emptied rather than renamed.
+            // launchd opened it for appending: the next write goes to its new end.
+            #[cfg(target_os = "macos")]
+            Sink::LaunchdFile {
+                path,
+                stderr,
+                max_bytes,
+            } => {
+                if stderr.metadata().is_ok_and(|m| m.len() >= *max_bytes) {
+                    // Emptied even if the copy fails: a full disk is when it matters most.
+                    let _ = std::fs::copy(&*path, rotated_path(path));
+                    let _ = stderr.set_len(0);
+                }
+                let _ = stderr.write_all(line.as_bytes());
             }
             Sink::File {
                 path,
@@ -149,6 +201,10 @@ impl Log for Logger {
         match &mut *sink {
             Sink::Stderr => {
                 let _ = std::io::stderr().flush();
+            }
+            #[cfg(target_os = "macos")]
+            Sink::LaunchdFile { stderr, .. } => {
+                let _ = stderr.flush();
             }
             Sink::File { file: Some(f), .. } => {
                 let _ = f.flush();
@@ -216,6 +272,53 @@ mod tests {
             rotated_path(Path::new("/var/log/agent.txt")),
             PathBuf::from("/var/log/agent.txt.1")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launchd_log_is_copied_and_emptied_at_the_cap() {
+        let dir = std::env::temp_dir().join(format!("wt-launchd-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("agent.log");
+        // As launchd opens it, and keeps it open for the life of the agent.
+        let open = || {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .expect("open")
+        };
+        let mut launchd = open();
+        let logger = Logger {
+            level: LevelFilter::Info,
+            sink: Mutex::new(Sink::LaunchdFile {
+                path: path.clone(),
+                stderr: launchd.try_clone().expect("dup"),
+                max_bytes: 20,
+            }),
+        };
+        logger.write_line("first line 123456789\n");
+        logger.write_line("second\n");
+        // A panic message goes to stderr past the logger and lands after it, not at the old end.
+        launchd.write_all(b"panicked\n").expect("write");
+        logger.flush();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("agent.log.1")).expect("rotated"),
+            "first line 123456789\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("current"),
+            "second\npanicked\n"
+        );
+
+        assert!(is_file_at(&launchd, &path));
+        std::fs::write(dir.join("other"), "").expect("other");
+        assert!(!is_file_at(&launchd, &dir.join("other")));
+        assert!(!is_file_at(&launchd, &dir.join("missing")));
+        // Under `cargo test` stderr is not the agent's log.
+        assert!(stderr_if_open_on(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
