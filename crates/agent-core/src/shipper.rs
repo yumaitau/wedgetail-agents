@@ -280,6 +280,14 @@ impl Shipper {
             return Ok(false);
         }
 
+        // A batch that was on its way may have arrived. It has to go out again as it was, also when
+        // the limits have been lowered since: in other pieces, under other ids, the server would
+        // store it twice. If it is too large for the server now, it says so.
+        let limits = if peeked.inflight_id.is_some() {
+            BatchLimits::default()
+        } else {
+            limits
+        };
         let mut lines = peeked.lines;
         loop {
             let encoded = match batch::encode(&lines, &limits) {
@@ -644,7 +652,8 @@ pub(crate) mod test_server {
                     let mut headers = HashMap::new();
                     loop {
                         let mut line = String::new();
-                        reader.read_line(&mut line).expect("header");
+                        // A client that was killed half way ends the request.
+                        let _ = reader.read_line(&mut line);
                         let line = line.trim_end();
                         if line.is_empty() {
                             break;
@@ -658,7 +667,9 @@ pub(crate) mod test_server {
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0);
                     let mut body = vec![0; len];
-                    reader.read_exact(&mut body).expect("body");
+                    if reader.read_exact(&mut body).is_err() {
+                        continue;
+                    }
                     let mut text = String::new();
                     if headers.get("content-encoding").map(String::as_str) == Some("gzip") {
                         GzDecoder::new(&body[..])
@@ -716,7 +727,7 @@ pub(crate) mod test_server {
 mod tests {
     use std::thread;
 
-    use super::test_server::{Reply, Server, ok_reply};
+    use super::test_server::{Reply, Request, Server, ok_reply};
     use super::*;
     use crate::buffer::tests::TempDir;
     use crate::credential::{Secret, StaticCredential};
@@ -1037,6 +1048,35 @@ mod tests {
         thread::sleep(Duration::from_millis(350));
         assert!(s.ship_once(&buf, &Stop::new()).expect("ship"));
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn a_batch_on_its_way_is_sent_again_whole_after_the_limit_is_lowered() {
+        let dir = TempDir::new("ship-lowered");
+        let buffer = filled(&dir, 0..10);
+        // It arrives, but the agent stops before it gets to know.
+        let stop = Stop::new();
+        let server = {
+            let stop = stop.clone();
+            Server::with_handler(move |_| {
+                stop.stop();
+                None
+            })
+        };
+        let _ = shipper(&server.url, 10).ship_once(&buffer, &stop);
+        let first = server.requests()[0].clone();
+        assert_eq!(first.lines.len(), 10);
+
+        let server = Server::start(vec![]);
+        assert!(
+            shipper(&server.url, 4)
+                .ship_once(&buffer, &Stop::new())
+                .expect("ship")
+        );
+        let again = server.requests()[0].clone();
+        let id = |r: &Request| r.headers["x-wedgetail-batch-id"].clone();
+        assert_eq!((id(&again), &again.lines), (id(&first), &first.lines));
+        assert_eq!(lock(&buffer).pending_records(), 0);
     }
 
     #[test]

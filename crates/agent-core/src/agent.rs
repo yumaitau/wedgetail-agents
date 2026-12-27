@@ -729,6 +729,171 @@ sample_rate = 0.000000001
         assert_eq!((line, dropped), (None, 1));
     }
 
+    const CRASH_DIR: &str = "WT_CRASH_TEST_DIR";
+    const CRASH_RECORDS: &str = "WT_CRASH_TEST_RECORDS";
+
+    /// The process that [`killed_agents_and_a_failing_server_lose_nothing`] kills.
+    #[test]
+    fn crash_test_agent() {
+        let Ok(dir) = std::env::var(CRASH_DIR) else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let url = std::fs::read_to_string(dir.join("url")).expect("url");
+        let config = AgentConfig::parse(&format!(
+            "[agent]\nendpoint = \"{url}\"\nstate_dir = {:?}\npresets = []\n[[rule]]\nid = \"app\"\ntype = \"file\"\npaths = [{:?}]\nstart_at = \"beginning\"\n",
+            dir.join("state"),
+            dir.join("app.log"),
+        ))
+        .expect("config");
+        let cred = Arc::new(StaticCredential(Some(Secret::new(
+            "wgh_abc123def456_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        ))));
+        let mut opts = ShipperOptions::new(&url);
+        opts.flush_interval = Duration::from_millis(20);
+        opts.backoff_base = Duration::from_millis(5);
+        opts.backoff_cap = Duration::from_millis(40);
+        opts.max_requests_per_minute = 1_000_000;
+        opts.limits.max_records = std::env::var(CRASH_RECORDS)
+            .expect("records")
+            .parse()
+            .expect("number");
+        let agent = Agent::new(config, cred)
+            .expect("agent")
+            .with_shipper_options(opts);
+        agent.run(Stop::new()).expect("run");
+    }
+
+    /// The server drops a batch it has had before by its id. So whatever happened to the agent in
+    /// between, a batch that may have arrived has to be sent again as it was, under its old id.
+    #[test]
+    fn killed_agents_and_a_failing_server_lose_nothing() {
+        #[derive(Default)]
+        struct Received {
+            batches: std::collections::HashMap<String, Vec<String>>,
+            events: BTreeMap<u32, u32>,
+            changed: Vec<String>,
+            lines: std::collections::HashSet<String>,
+            stored_twice: Vec<String>,
+            repeated: u32,
+        }
+        let dir = TempDir::new("crash");
+        std::fs::create_dir_all(&dir.0).expect("mkdir");
+        let received = Arc::new(Mutex::new(Received::default()));
+        let server = {
+            let received = Arc::clone(&received);
+            let rng = Mutex::new(fastrand::Rng::with_seed(7));
+            Server::with_handler(move |req| {
+                let dice = rng.lock().expect("rng").u32(..100);
+                if dice < 10 {
+                    return Some((503, vec![], r#"{"error":"busy"}"#.into()));
+                }
+                let id = req.headers["x-wedgetail-batch-id"].clone();
+                let mut r = received.lock().expect("lock");
+                if let Some(before) = r.batches.get(&id) {
+                    if *before != req.lines {
+                        r.changed.push(id);
+                    }
+                    r.repeated += 1;
+                } else {
+                    for line in &req.lines {
+                        // An event read again after a crash has another time, so this is one
+                        // that was buffered once and is here under two ids.
+                        if !r.lines.insert(line.clone()) {
+                            r.stored_twice.push(line.clone());
+                        }
+                        let v: Value = serde_json::from_str(line).expect("json");
+                        if v["rule_id"] == "app" {
+                            let n = v["body"].as_str().expect("body").parse().expect("number");
+                            *r.events.entry(n).or_default() += 1;
+                        }
+                    }
+                    r.batches.insert(id, req.lines.clone());
+                }
+                // The events are stored, but the agent does not always get to know.
+                match dice {
+                    10..25 => None,
+                    25..35 => Some((500, vec![], String::new())),
+                    35..40 => Some((200, vec![], r#"{"accep"#.into())),
+                    40..45 => Some((200, vec![], String::new())),
+                    _ => crate::shipper::test_server::ok_reply(req.lines.len()),
+                }
+            })
+        };
+        std::fs::write(dir.0.join("url"), &server.url).expect("write");
+        // Small batches, so that it is mostly killed while one is on its way. The limit changes
+        // with every start: a batch made again, not remembered, would hold other events.
+        let start = |kills: usize| {
+            std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args(["agent::tests::crash_test_agent", "--exact"])
+                .env(CRASH_DIR, &dir.0)
+                .env(CRASH_RECORDS, ["40", "15", "90"][kills % 3])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn")
+        };
+        let mut log = std::fs::File::create(dir.0.join("app.log")).expect("create");
+        let mut rng = fastrand::Rng::with_seed(11);
+        let mut written = 0u32;
+        let mut kills = 0;
+        let writing = Instant::now();
+        let enough = || received.lock().expect("lock").repeated > 5;
+        while writing.elapsed() < Duration::from_secs(3)
+            || (!enough() && writing.elapsed() < Duration::from_secs(60))
+        {
+            let mut agent = start(kills);
+            let until = Instant::now() + Duration::from_millis(rng.u64(100..700));
+            while Instant::now() < until {
+                for _ in 0..rng.u32(1..10) {
+                    writeln!(log, "{written}").expect("write");
+                    written += 1;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            agent.kill().expect("kill");
+            agent.wait().expect("wait");
+            kills += 1;
+        }
+        let mut agent = start(kills);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while received.lock().expect("lock").events.len() < written as usize
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+        agent.kill().expect("kill");
+        agent.wait().expect("wait");
+
+        let r = received.lock().expect("lock");
+        let twice: u32 = r.events.values().map(|n| n - 1).sum();
+        println!(
+            "{written} events, {kills} kills, {} batches, {} sent again, {twice} events twice",
+            r.batches.len(),
+            r.repeated
+        );
+        let lost: Vec<u32> = (0..written).filter(|n| !r.events.contains_key(n)).collect();
+        assert!(
+            lost.is_empty(),
+            "lost {}: {:?}",
+            lost.len(),
+            &lost[..lost.len().min(9)]
+        );
+        assert!(
+            r.changed.is_empty(),
+            "other events under one id: {:?}",
+            r.changed
+        );
+        let twice = &r.stored_twice;
+        assert!(
+            twice.is_empty(),
+            "{} under two ids: {:?}",
+            twice.len(),
+            twice.first()
+        );
+        assert!(r.repeated > 5, "not put to the test: {}", r.repeated);
+    }
+
     /// A service may start before the network is up, and a laptop changes networks.
     #[test]
     fn heartbeats_carry_the_current_addresses() {
