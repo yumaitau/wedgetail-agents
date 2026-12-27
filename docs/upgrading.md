@@ -1,0 +1,76 @@
+# Upgrading from 0.1.0
+
+Upgrade every Windows host, and every Mac on which `/usr/local/bin` does not belong to `root`, as
+soon as you can: 0.1.0 has a security problem on both.
+
+- **Windows:** any user of the host could add a rule file, and so stop the agent or change what
+  it collects.
+- **macOS:** the agent ran as root from `/usr/local/bin`. Homebrew gives that folder to a user on
+  Intel Macs, and other software may as well. That user, or a program they run, could replace the
+  agent.
+
+`agent.toml`, `rules.d`, the disk buffer and the agent's position in every log are kept on all
+systems, so events written during the upgrade are collected once. Linux and Windows hosts stay
+enrolled. **Macs have to be enrolled again** (see [macOS](#macos)).
+
+Upgrade one host of each kind first, and look at `wedgetail-agent status`: the agent should be
+`running`, the credential `stored`, and `last sent` recent.
+
+## Linux
+
+```sh
+sudo dpkg -i wedgetail-agent_<v>_<arch>.deb        # Debian, Ubuntu
+sudo dnf install ./wedgetail-agent-<v>.<arch>.rpm  # RHEL, Rocky, Alma
+```
+
+- The service is restarted if it was running.
+- The .deb no longer asks about `agent.toml`; the one it ships is
+  `/usr/share/wedgetail-agent/agent.toml`. The .rpm leaves the new one next to yours as
+  `agent.toml.rpmnew`.
+- If you installed the recommended audit rules, copy
+  [`presets/linux/audit.rules`](../presets/linux/audit.rules) again and load it (the commands are
+  at its top). The old file stops loading at the first rule a host cannot have, for example on a
+  host without `/etc/ssh`, which leaves out the program execution rules at its end.
+
+## Windows
+
+```powershell
+msiexec /i wedgetail-agent-<v>-x86_64.msi /qn /l*v upgrade.log
+```
+
+- No property is needed. The service is started again, which the 0.1.0 installer did not do on an
+  upgrade.
+- Before you upgrade, look in `%ProgramData%\Wedgetail\rules.d` for files you did not put there.
+  The installer closes the folder to other users and gives such files to Administrators, but does
+  not delete them. Afterwards, search the log for `Wedgetail: warning:`, which names them.
+- The install fails if `%ProgramData%\Wedgetail`, `rules.d` or a file in it is a link. Replace the
+  link with what it leads to.
+
+## macOS
+
+```sh
+ls -ld /usr/local/bin        # exposed if this does not belong to root
+sudo installer -pkg wedgetail-agent-<v>-universal.pkg -target /
+sudo wedgetail-agent enrol --force < token.txt
+```
+
+- **Enrol again.** Releases are not signed yet, and macOS lets only the build that stored the
+  credential read it. Until then the agent goes on collecting and keeps what it cannot send, up to
+  `buffer_max_mb`. The host gets a new entry in the console: revoke the old one. See
+  [enrolment.md](enrolment.md#where-the-credential-is-kept).
+- The agent now runs from `/Library/Application Support/Wedgetail/bin/wedgetail-agent`.
+  `/usr/local/bin/wedgetail-agent` is a link to it for the command line.
+- Full Disk Access has to be granted again, to the new path. The sample
+  [profile](../packaging/macos/wedgetail-agent-pppc.mobileconfig) names it.
+
+## What you will notice
+
+- A rule that can read none of its files is shown as `error` in `status` and in the heartbeat. As
+  installed that is usually `linux-core.btmp`, and `linux-auditd.audit` where auditd runs. Grant
+  the access or disable the rule ([presets/linux.md](presets/linux.md#permissions)).
+- An event over 256 KiB is cut to fit and marked `attrs.truncated`, not dropped.
+- When redaction finds a secret in a parsed line that the raw line only held escaped, the raw line
+  is left out: `body` is null and `attrs.body_removed` is set.
+- New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
+  4781), and package changes from dnf 5.
+- Windows 11 is reported as Windows 11, and the addresses in the heartbeat follow the host.

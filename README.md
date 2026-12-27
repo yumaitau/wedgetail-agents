@@ -54,6 +54,9 @@ sudo systemctl enable --now wedgetail-agent
 sudo wedgetail-agent status
 ```
 
+**Upgrading from 0.1.0?** Read [docs/upgrading.md](docs/upgrading.md) first: it fixes security
+problems on Windows and macOS, and Macs have to be enrolled again.
+
 The enrolment token is never accepted on the command line. See
 [docs/enrolment.md](docs/enrolment.md) for enrolment, where the host credential is stored on
 each OS, rotation and revocation.
@@ -194,7 +197,8 @@ crates/agent-cli         the wedgetail-agent binary, enrol command, Windows serv
 crates/agent-msi         wedgetail_msi.dll: MSI custom actions (ENDPOINT, PRESETS, ENROLTOKEN,
                          Event Log Readers)
 ansible/                 the wedgetail_agent Ansible role and its CI playbook
-docs/                    enrolment.md: enrolment, credential storage, rotation, revocation;
+docs/                    upgrading.md: from 0.1.0;
+                         enrolment.md: enrolment, credential storage, rotation, revocation;
                          rules.md: configuration and rule reference
 packaging/               systemd unit, launchd plist, WiX source (windows/README.md: MSI
                          properties), deb/rpm scripts, pkg builder
