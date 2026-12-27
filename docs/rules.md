@@ -118,7 +118,7 @@ max_open_files = 1000
 | `buffer_max_mb` | integer | `256` | 16 to 65,536. When the disk buffer is full the oldest unsent events are dropped and counted in the heartbeat (`dropped.buffer_full`). If the disk itself is full or failing, no event is dropped for it: collection waits, the affected rule shows the error in `wedgetail-agent status`, and it carries on once the disk can be written. Sending does not stop, so the agent's own share of a full disk is freed as soon as the server can be reached. |
 | `presets` | string or list | `"auto"` | `"auto"`, a list of preset ids, a list with `"auto"` plus opt-in presets (`["auto", "linux-containers"]`), or `[]` for none. Unknown ids are errors; ids for another OS are skipped with a warning. |
 | `disable_rules` | list of rule ids | `[]` | Rule ids from presets or rule files to switch off. An id also switches off the rules under it: `linux-core.auth` switches off `linux-core.auth.journald` too, and `linux-core` every rule of that preset. An id that matches no rule is a warning, not an error, so one file can be shared by hosts that load different presets. |
-| `max_open_files` | integer | `1000` | 1 to 100,000. Most files tailed at once across all `file` rules; files over the cap are skipped with a warning in the agent log. |
+| `max_open_files` | integer | `1000` | 1 to 100,000. Most files open at once across all `file` rules. Rules can follow more files than this: see [Which files a rule may read](#which-files-a-rule-may-read). |
 | `state_dir` | path | per OS | Disk buffer, checkpoints, `status.json` and the credential. Must be an absolute path with no `.` or `..` components. Linux `/var/lib/wedgetail-agent`, macOS `/Library/Application Support/Wedgetail/state`, Windows `%ProgramData%\Wedgetail\state`. |
 
 Older files may set `endpoint` and `state_dir` at the top level and `[buffer] max_mb`; they
@@ -460,6 +460,13 @@ restricted file off the host.
 All `file` rules together keep at most `max_open_files` files open (default 1,000). The
 packaged Linux and macOS services raise the process open-file limit to 8,192 to leave room
 for it.
+
+When more files have something to read, files with no new line for 5 seconds are closed and
+only their positions kept. Up to 4,096 files are followed that way. They are checked with the
+globs, so a new line in one can take 5 seconds or more to be noticed, and what is written to a
+file just before it is deleted can be missed. If files are regularly over the cap, raise it or
+narrow the paths. The agent log warns when a file has waited 30 seconds to be read, and when
+there are too many files to follow.
 
 ## Presets
 

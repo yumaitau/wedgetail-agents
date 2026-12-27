@@ -672,6 +672,7 @@ fn warned_path_recovers_after_open_slot_frees() {
         env.clone(),
     );
     let mut tb = tail_spec(FileSpec::new(vec![b.clone()], StartAt::Beginning), env);
+    tb.slot_wait = Duration::ZERO;
     ta.start(None).expect("start a");
     tb.start(None).expect("start b");
     assert!(tb.warned.contains_key(&b));
@@ -748,6 +749,7 @@ fn vanished_warned_paths_are_pruned_on_scan() {
         FileSpec::new(vec![dir.0.join("gone*.log")], StartAt::Beginning),
         env,
     );
+    tg.slot_wait = Duration::ZERO;
     tk.start(None).expect("start keep");
     tg.start(None).expect("start gone");
     assert!(tg.warned.contains_key(&gone));
@@ -1235,4 +1237,219 @@ fn a_new_device_number_after_a_reboot_does_not_resend_the_file() {
     let mut t = tail_spec(spec, CollectorEnv::default());
     t.start(Some(Checkpoint::File { files })).expect("restart");
     assert_eq!(bodies(&mut t), ["three"]);
+}
+
+/// A tail that takes slots back from files as soon as they are idle.
+fn frugal(spec: FileSpec, env: &CollectorEnv) -> FileTail {
+    let mut t = tail_spec(spec, env.clone());
+    t.idle_after = Duration::ZERO;
+    t
+}
+
+/// Old files with nothing new in them must not keep the slots from the ones being written.
+#[test]
+fn more_files_than_slots_are_all_followed() {
+    let dir = Dir::new("many-files");
+    let names = ["a.log", "b.log", "c.log", "d.log", "e.log"];
+    for n in names {
+        append(&dir.0.join(n), &format!("{n} old\n"));
+    }
+    let env = CollectorEnv::new(Vec::new(), 2);
+    let spec = FileSpec::new(vec![dir.0.join("*.log")], StartAt::Beginning);
+    let mut t = frugal(spec.clone(), &env);
+    t.start(None).expect("start");
+    let read = |t: &mut FileTail| {
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            got.extend(bodies(t));
+            assert!(env.open_files.in_use() <= 2);
+        }
+        got.sort();
+        got
+    };
+    let want = |what: &str| names.map(|n| format!("{n} {what}")).to_vec();
+    assert_eq!(read(&mut t), want("old"));
+    assert!(t.warned.is_empty(), "{:?}", t.warned);
+    // Each is noticed when it is written to again, and nothing is read twice.
+    for n in names {
+        append(&dir.0.join(n), &format!("{n} new\n"));
+    }
+    assert_eq!(read(&mut t), want("new"));
+    assert!(read(&mut t).is_empty());
+
+    // Their positions are kept over a restart, open or not.
+    let cp = t.checkpoint();
+    assert_eq!(file_positions(&cp).len(), names.len());
+    drop(t);
+    append(&dir.0.join("d.log"), "d.log while stopped\n");
+    let mut t = frugal(spec, &env);
+    t.start(Some(cp)).expect("restart");
+    assert_eq!(read(&mut t), ["d.log while stopped"]);
+}
+
+/// With `start_at = "end"`, a file there was no slot for is not read from its start once there
+/// is one.
+#[test]
+fn a_file_without_a_slot_at_the_start_keeps_its_place() {
+    let dir = Dir::new("no-slot-at-start");
+    for n in ["a.log", "b.log", "c.log"] {
+        append(&dir.0.join(n), "history\n");
+    }
+    let env = CollectorEnv::new(Vec::new(), 1);
+    let mut t = frugal(FileSpec::new(vec![dir.0.join("*.log")], StartAt::End), &env);
+    t.start(None).expect("start");
+    assert!(bodies(&mut t).is_empty());
+    for n in ["c.log", "b.log", "a.log"] {
+        append(&dir.0.join(n), &format!("{n}\n"));
+    }
+    let mut got: Vec<String> = (0..6).flat_map(|_| bodies(&mut t)).collect();
+    got.sort();
+    assert_eq!(got, ["a.log", "b.log", "c.log"]);
+}
+
+/// The cap is shared, so a rule with many idle files must make room for another rule.
+#[test]
+fn idle_files_make_room_for_another_rule() {
+    let dir = Dir::new("other-rule");
+    let archive = dir.0.join("archive");
+    std::fs::create_dir(&archive).expect("mkdir");
+    for n in ["1.log", "2.log", "3.log"] {
+        append(&archive.join(n), "old\n");
+    }
+    let auth = dir.0.join("auth.log");
+    append(&auth, "");
+    let env = CollectorEnv::new(Vec::new(), 2);
+    let mut big = frugal(
+        FileSpec::new(vec![archive.join("*.log")], StartAt::End),
+        &env,
+    );
+    big.start(None).expect("start");
+    assert_eq!(env.open_files.in_use(), 2);
+    let mut small = frugal(FileSpec::new(vec![auth.clone()], StartAt::End), &env);
+    small.start(None).expect("start");
+    append(&auth, "login\n");
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        assert!(bodies(&mut big).is_empty());
+        got.extend(bodies(&mut small));
+    }
+    assert_eq!(got, ["login"]);
+}
+
+/// Two files and one slot: `b.log` has been read and closed, and `a.log` holds the slot.
+fn with_b_parked(dir: &Dir) -> (FileTail, PathBuf) {
+    let (a, b) = (dir.0.join("a.log"), dir.0.join("b.log"));
+    append(&b, "b1\n");
+    let env = CollectorEnv::new(Vec::new(), 1);
+    let mut t = frugal(
+        FileSpec::new(vec![a.clone(), b.clone()], StartAt::Beginning),
+        &env,
+    );
+    t.start(None).expect("start");
+    assert_eq!(bodies(&mut t), ["b1"]);
+    append(&a, "a1\n");
+    assert_eq!(drain(&mut t), ["a1"]);
+    assert_eq!(t.parked.values().map(|p| &p.path).collect::<Vec<_>>(), [&b]);
+    (t, b)
+}
+
+fn drain(t: &mut FileTail) -> Vec<String> {
+    (0..6).flat_map(|_| bodies(t)).collect()
+}
+
+#[test]
+fn a_file_rotated_while_it_is_not_open_is_read_to_its_end() {
+    let dir = Dir::new("parked-rotated");
+    let (mut t, b) = with_b_parked(&dir);
+    t.rotated_grace = Duration::from_secs(3600);
+    let old = dir.0.join("b.log.1");
+    append(&b, "b2\n");
+    std::fs::rename(&b, &old).expect("rename");
+    append(&b, "new\n");
+    let mut got = drain(&mut t);
+    got.sort();
+    assert_eq!(got, ["b2", "new"]);
+
+    // Renamed with nothing left in it: its writer may not have moved on yet.
+    let dir = Dir::new("parked-rotated-quiet");
+    let (mut t, b) = with_b_parked(&dir);
+    t.rotated_grace = Duration::from_secs(3600);
+    let old = b.with_file_name("b.log.1");
+    std::fs::rename(&b, &old).expect("rename");
+    assert!(drain(&mut t).is_empty());
+    assert_eq!(t.parked.len(), 1);
+    append(&old, "late\n");
+    assert_eq!(drain(&mut t), ["late"]);
+
+    // It is let go after the grace.
+    append(&b, "new\n");
+    assert_eq!(drain(&mut t), ["new"]);
+    append(&dir.0.join("a.log"), "a2\n");
+    assert_eq!(drain(&mut t), ["a2"]);
+    std::fs::rename(&b, dir.0.join("b.log.2")).expect("rename");
+    t.rotated_grace = Duration::ZERO;
+    assert!(drain(&mut t).is_empty());
+    assert!(t.parked.is_empty(), "{:?}", t.parked);
+}
+
+#[test]
+fn a_file_written_anew_while_it_is_not_open_is_read_from_its_start() {
+    let dir = Dir::new("parked-truncated");
+    let (mut t, b) = with_b_parked(&dir);
+    // Shorter, and then longer than what was read.
+    std::fs::write(&b, "x\n").expect("write");
+    assert_eq!(drain(&mut t), ["x"]);
+    append(&dir.0.join("a.log"), "a2\n");
+    assert_eq!(drain(&mut t), ["a2"]);
+    std::fs::write(&b, "longer than before\n").expect("write");
+    assert_eq!(drain(&mut t), ["longer than before"]);
+    // Deleted: a new file is not taken for the old one.
+    append(&dir.0.join("a.log"), "a3\n");
+    assert_eq!(drain(&mut t), ["a3"]);
+    std::fs::remove_file(&b).expect("remove");
+    assert!(drain(&mut t).is_empty());
+    assert!(t.parked.is_empty(), "{:?}", t.parked);
+    append(&b, "longer than before\nagain\n");
+    assert_eq!(drain(&mut t), ["longer than before", "again"]);
+}
+
+/// A last line without its newline does not keep a file open, and is sent once, whole.
+#[test]
+fn an_unfinished_line_does_not_hold_a_slot() {
+    let dir = Dir::new("parked-partial");
+    let (a, b) = (dir.0.join("a.log"), dir.0.join("b.log"));
+    append(&a, "a1\nunfin");
+    append(&b, "b1\n");
+    let env = CollectorEnv::new(Vec::new(), 1);
+    let mut t = frugal(
+        FileSpec::new(vec![a.clone(), b.clone()], StartAt::Beginning),
+        &env,
+    );
+    t.start(None).expect("start");
+    assert_eq!(drain(&mut t), ["a1", "b1"]);
+    assert_eq!(file_positions(&t.checkpoint())[&a].offset, 3);
+    append(&a, "ished\n");
+    assert_eq!(drain(&mut t), ["unfinished"]);
+}
+
+/// The lines left in a file rotated while the agent was stopped wait for a slot as well.
+#[test]
+fn a_file_rotated_while_stopped_waits_for_a_slot() {
+    let dir = Dir::new("stopped-no-slot");
+    let path = dir.0.join("a.log");
+    append(&path, "one\n");
+    let env = CollectorEnv::new(Vec::new(), 1);
+    let spec = FileSpec::new(vec![path.clone()], StartAt::End);
+    let mut t = frugal(spec.clone(), &env);
+    t.start(None).expect("start");
+    let cp = t.checkpoint();
+    drop(t);
+    append(&path, "two\n");
+    std::fs::rename(&path, dir.0.join("a.log.1")).expect("rename");
+    append(&path, "three\n");
+    let mut t = frugal(spec, &env);
+    t.start(Some(cp)).expect("restart");
+    let mut got = drain(&mut t);
+    got.sort();
+    assert_eq!(got, ["three", "two"]);
 }
