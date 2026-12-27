@@ -144,7 +144,7 @@ interval_s = 60
 | `limits.max_batch_uncompressed_bytes` | 8 MiB | 1,024 to 8,388,608 |
 | `limits.max_batch_records` | 5,000 | 1 to 5,000 |
 | `limits.max_requests_per_minute` | 120 | 1 to 120 |
-| `limits.max_event_bytes` | 256 KiB | 1,024 to the smaller of `max_batch_bytes` and `max_batch_uncompressed_bytes`; larger events are dropped and counted (`dropped.oversize`) |
+| `limits.max_event_bytes` | 256 KiB | 1,024 to the smaller of `max_batch_bytes` and `max_batch_uncompressed_bytes`; the longest strings of a larger event are cut, `body` first, and it is marked `attrs.truncated = true`; one that still does not fit is dropped and counted (`dropped.oversize`) |
 | `heartbeat.interval_s` | 60 | 10 to 3,600 |
 
 The defaults are the server limits; they can be lowered, not raised.

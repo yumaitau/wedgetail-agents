@@ -408,7 +408,8 @@ impl Agent {
     }
 }
 
-/// Run the redaction/filter hook and serialise. Oversize events are dropped and counted.
+/// Run the redaction/filter hook and serialise. Oversize events are cut to fit; one that cannot
+/// be is dropped and counted.
 fn process(
     events: Vec<RawEvent>,
     processor: &mut dyn Processor,
@@ -418,14 +419,10 @@ fn process(
     let mut lines = Vec::with_capacity(events.len());
     for event in events {
         match processor.process(event) {
-            Verdict::Keep(event) => {
-                let line = event.to_wire_line();
-                if line.len() > max_event_bytes {
-                    Metrics::add(&metrics.dropped_oversize, 1);
-                } else {
-                    lines.push(line);
-                }
-            }
+            Verdict::Keep(event) => match event.to_wire_line_within(max_event_bytes) {
+                Some(line) => lines.push(line),
+                None => Metrics::add(&metrics.dropped_oversize, 1),
+            },
             Verdict::Filtered => {}
             Verdict::Sampled => Metrics::add(&metrics.dropped_sampled, 1),
             Verdict::RateLimited => Metrics::add(&metrics.dropped_rate_limited, 1),
@@ -539,7 +536,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use agent_collectors::EventTemplate;
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::buffer::tests::TempDir;
@@ -669,6 +666,65 @@ sample_rate = 0.000000001
         assert_eq!(status["collectors"][0]["rule_id"], "app");
         assert_eq!(status["dropped"]["sampled"], 20);
         assert_eq!(status["dropped"]["rate_limited"], 10 - noisy);
+    }
+
+    /// Dropping an event for its size would let one long string hide everything else in it.
+    #[test]
+    fn an_event_over_the_size_limit_is_cut_to_fit() {
+        const MAX: usize = 256 * 1024;
+        let template = EventTemplate::new("r", "file", None, &BTreeMap::new());
+        let event = |body: Option<String>, fields: Value| {
+            let Value::Object(fields) = fields else {
+                panic!("not an object")
+            };
+            template.event(1, body, fields)
+        };
+        let send = |event: RawEvent, max: usize| {
+            let metrics = Metrics::default();
+            let lines = process(
+                vec![event],
+                &mut crate::processor::PassThrough,
+                max,
+                &metrics,
+            );
+            assert!(lines.iter().all(|l| l.len() <= max));
+            let dropped = metrics.dropped_oversize.load(Ordering::Relaxed);
+            let line = lines
+                .first()
+                .map(|l| serde_json::from_slice::<Value>(l).expect("json"));
+            (line, dropped)
+        };
+
+        // Each control character takes six bytes in JSON.
+        let noise = "\u{1}".repeat(64 * 1024);
+        let fields = json!({"user": "mallory", "args": ["sudo", noise]});
+        let (line, dropped) = send(event(None, fields), MAX);
+        let line = line.expect("kept");
+        assert_eq!(dropped, 0);
+        assert_eq!(line["attrs"]["truncated"], true);
+        assert_eq!(line["fields"]["user"], "mallory");
+        assert_eq!(line["fields"]["args"][0], "sudo");
+        let kept = line["fields"]["args"][1].as_str().expect("string");
+        assert!(kept.len() >= 1024 && noise.starts_with(kept));
+
+        // A long JSON line is sent twice, as it was and parsed: the fields are worth more.
+        let users: Vec<Value> = (0..4_000)
+            .map(|i| json!({"id": i, "name": format!("user {i} é"), "shell": "/bin/sh"}))
+            .collect();
+        let fields = json!({ "users": users });
+        let body = fields.to_string();
+        let (line, dropped) = send(event(Some(body.clone()), fields.clone()), MAX);
+        let line = line.expect("kept");
+        assert_eq!((dropped, &line["fields"]), (0, &fields));
+        assert!(body.starts_with(line["body"].as_str().expect("body")));
+
+        // One that fits is not touched; one of nothing but small parts cannot be cut.
+        let (line, _) = send(event(Some("x".repeat(200_000)), json!({})), MAX);
+        let line = line.expect("kept");
+        assert_eq!(line["body"].as_str().map(str::len), Some(200_000));
+        assert!(line["attrs"].get("truncated").is_none());
+        let (line, dropped) = send(event(None, fields), 1024);
+        assert_eq!((line, dropped), (None, 1));
     }
 
     #[test]

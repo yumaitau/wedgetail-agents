@@ -133,7 +133,8 @@ pub struct Limits {
     pub max_batch_records: u32,
     /// Most requests per rolling minute.
     pub max_requests_per_minute: u32,
-    /// Largest single event line in bytes; larger events are dropped and counted as oversize.
+    /// Largest single event line in bytes. The longest strings of a larger event are cut; one
+    /// that still does not fit is dropped and counted as oversize.
     pub max_event_bytes: u64,
 }
 
@@ -982,7 +983,7 @@ impl AgentConfig {
                 && u64::from(max_line) > config.limits.max_event_bytes
             {
                 config.warnings.push(format!(
-                    "rule {:?}: max_line_bytes ({max_line}) exceeds limits.max_event_bytes ({}); longer lines will be dropped as oversize",
+                    "rule {:?}: max_line_bytes ({max_line}) exceeds limits.max_event_bytes ({}); longer lines will be cut again to fit",
                     rule.id, config.limits.max_event_bytes
                 ));
             }

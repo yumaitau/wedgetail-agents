@@ -10,6 +10,9 @@ use crate::time;
 /// Wire format version, the `v` of every NDJSON line.
 pub const WIRE_VERSION: u32 = 1;
 
+/// How long the strings of an event over the size limit may stay, tried in turn until it fits.
+const CUT_TO: [usize; 5] = [16 * 1024, 4 * 1024, 1024, 256, 64];
+
 /// One host event, as it travels through the pipeline and onto the wire.
 ///
 /// Host identity is deliberately absent: the server stamps it from the credential.
@@ -52,6 +55,46 @@ impl RawEvent {
         };
         // Serialising maps of strings and JSON values cannot fail.
         serde_json::to_vec(&line).unwrap_or_default()
+    }
+
+    /// [`to_wire_line`](Self::to_wire_line) in at most `max` bytes. Of a larger event the
+    /// longest strings are cut, the body first because `fields` often repeats it, and
+    /// `attrs.truncated` is set. `None` if that is not enough.
+    pub fn to_wire_line_within(mut self, max: usize) -> Option<Vec<u8>> {
+        let line = self.to_wire_line();
+        if line.len() <= max {
+            return Some(line);
+        }
+        self.attrs.insert("truncated".into(), Value::Bool(true));
+        for limit in CUT_TO {
+            if let Some(body) = &mut self.body {
+                cut(body, limit);
+                let line = self.to_wire_line();
+                if line.len() <= max {
+                    return Some(line);
+                }
+            }
+            self.fields.values_mut().for_each(|v| cut_value(v, limit));
+            let line = self.to_wire_line();
+            if line.len() <= max {
+                return Some(line);
+            }
+        }
+        None
+    }
+}
+
+fn cut(s: &mut String, max: usize) {
+    s.truncate(s.floor_char_boundary(max));
+}
+
+/// Cut every string in `value`.
+fn cut_value(value: &mut Value, max: usize) {
+    match value {
+        Value::String(s) => cut(s, max),
+        Value::Array(items) => items.iter_mut().for_each(|v| cut_value(v, max)),
+        Value::Object(map) => map.values_mut().for_each(|v| cut_value(v, max)),
+        _ => {}
     }
 }
 

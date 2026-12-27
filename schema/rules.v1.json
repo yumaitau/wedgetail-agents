@@ -233,7 +233,7 @@
           "minimum": 0
         },
         "max_event_bytes": {
-          "description": "Largest single event line in bytes; larger events are dropped and counted as oversize.",
+          "description": "Largest single event line in bytes. The longest strings of a larger event are cut; one\nthat still does not fit is dropped and counted as oversize.",
           "type": "integer",
           "format": "uint64",
           "default": 262144,
