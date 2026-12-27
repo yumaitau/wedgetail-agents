@@ -130,8 +130,20 @@ pub fn classify(status: u16, retry_after: Option<&str>, json: bool, body: &str) 
             after: None,
             reason: format!("HTTP {status}: redirects are not followed"),
         },
-        _ => Outcome::Rejected(format!("HTTP {status}: {}", sanitise_text(body, 200))),
+        407 => Outcome::Retry {
+            after: None,
+            reason: "HTTP 407: the proxy asks for a login".into(),
+        },
+        // The events are gone after this, so it has to be the ingest API that says so.
+        _ if json || is_json_object(body) => {
+            Outcome::Rejected(format!("HTTP {status}: {}", sanitise_text(body, 200)))
+        }
+        _ => not_the_ingest_api(status),
     }
+}
+
+fn is_json_object(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(body).is_ok()
 }
 
 /// A proxy's block page, another site, or a reply that was cut off. The events are not stored
@@ -899,6 +911,36 @@ mod tests {
         );
     }
 
+    /// A firewall, a gateway or a proxy between here and the server may refuse a request itself.
+    #[test]
+    fn a_rejection_that_is_not_from_the_ingest_api_keeps_the_events() {
+        let page = "<html><h1>400 Bad Request</h1></html>";
+        let dir = TempDir::new("ship-foreign-400");
+        let buf = filled(&dir, 0..5);
+        let server = Server::start(vec![
+            plain(400, page),
+            Some((407, vec![], "{}".into())),
+            plain(451, ""),
+        ]);
+        let mut s = shipper(&server.url, 10);
+        while s.ship_once(&buf, &Stop::new()).expect("ship") {}
+        let requests = server.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3].lines, records(0..5));
+        assert_eq!(
+            s.metrics
+                .rejected_events
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            s.metrics
+                .sent_events
+                .load(std::sync::atomic::Ordering::Relaxed),
+            5
+        );
+    }
+
     /// A proxy's block page or the wrong site can answer 200 too: only the ingest API's own
     /// reply may remove events from the buffer.
     #[test]
@@ -1261,6 +1303,11 @@ mod tests {
         ));
         assert!(matches!(
             classify(415, None, true, ""),
+            Outcome::Rejected(_)
+        ));
+        // By its body, if the reply does not say that it is JSON.
+        assert!(matches!(
+            classify(400, None, false, r#"{"error":"bad"}"#),
             Outcome::Rejected(_)
         ));
         match classify(400, None, true, "bad\nforged\x1b[31m") {

@@ -225,9 +225,10 @@ Every request (enrol, rotate, events) uses the same HTTP client:
 - Redirects are not followed; connect timeout 15 seconds, whole-request timeout 120 seconds. A
   stop or reload waits at most 10 seconds for a request in progress; its batch is sent again
   under the same id.
-- Events leave the disk buffer only when the ingest API itself confirms them. A `200` from
-  something else (a proxy's block page, the wrong site) is retried like an outage, and `status`
-  shows `HTTP 200 without the ingest reply: check the endpoint`. An empty `200` is asked about
+- Events leave the disk buffer only when the ingest API itself confirms or refuses them. A `200`
+  or a `4xx` from something else (a proxy's or firewall's block page, the wrong site) is retried
+  like an outage, and `status` shows, for example, `HTTP 200 without the ingest reply: check the
+  endpoint`. An empty `200` is asked about
   again under the same batch id. After three in a row the batch counts as delivered, and `status`
   shows `empty reply from the server; taken as delivered`.
 
