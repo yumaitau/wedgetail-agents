@@ -38,6 +38,9 @@ const POLL_WAIT: Duration = Duration::from_secs(1);
 const QUEUE_BATCHES: usize = 16;
 /// How often `status.json` is refreshed for `wedgetail-agent status`.
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
+/// Longest wait at a stop or reload for a request in progress. Within the 30 seconds systemd
+/// and the Windows service manager allow, unlike the request's own timeout.
+const SHIPPER_STOP_WAIT: Duration = Duration::from_secs(10);
 /// Longest wait between attempts to write a batch the disk buffer would not take.
 const APPEND_RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -373,7 +376,17 @@ impl Agent {
                 log::error!("collector thread {rule_id} panicked");
             }
         }
-        if shipper_thread.join().is_err() {
+        let deadline = Instant::now() + SHIPPER_STOP_WAIT;
+        while !shipper_thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !shipper_thread.is_finished() {
+            log::warn!("not waiting for the server any longer; the batch will be sent again");
+            buffer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .close();
+        } else if shipper_thread.join().is_err() {
             log::error!("shipper thread panicked");
         }
         if let Some(handle) = rotation_thread
@@ -971,6 +984,72 @@ paths = [{:?}]
             status().expect("status")["collectors"][0]["state"],
             "running"
         );
+    }
+
+    /// A stop or reload must not wait out a request the server never answers, and the reply, if
+    /// it does come, must not touch a buffer the next agent has opened.
+    #[test]
+    fn stopping_does_not_wait_for_a_hung_request() {
+        let dir = TempDir::new("agent-hung-request");
+        let (arrived_tx, arrived) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (answered_tx, answered) = mpsc::channel();
+        let hooks = Mutex::new((arrived_tx, released, answered_tx));
+        let server = Server::with_handler(move |req| {
+            let (arrived, released, answered) = &*hooks.lock().expect("lock");
+            arrived.send(()).expect("send");
+            let _ = released.recv();
+            answered.send(()).expect("send");
+            crate::shipper::test_server::ok_reply(req.lines.len())
+        });
+        let config = AgentConfig::parse(&format!(
+            "endpoint = \"{}\"\nstate_dir = {:?}\n",
+            server.url, dir.0
+        ))
+        .expect("config");
+        let cred = Arc::new(StaticCredential(Some(Secret::new(
+            "wgh_abc123def456_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        ))));
+        let mut opts = ShipperOptions::new(&server.url);
+        opts.flush_interval = Duration::ZERO;
+        let agent = Agent::new(config, cred)
+            .expect("agent")
+            .with_shipper_options(opts);
+        let stop = Stop::new();
+        let runner = {
+            let stop = stop.clone();
+            thread::spawn(move || agent.run(stop))
+        };
+        // The first heartbeat is being sent.
+        arrived
+            .recv_timeout(Duration::from_secs(10))
+            .expect("request");
+        let stopping = Instant::now();
+        stop.stop();
+        while !runner.is_finished() && stopping.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let took = stopping.elapsed();
+        let finished = runner.is_finished();
+
+        // The next agent opens the buffer: the batch is still there to be sent again.
+        let batch = |buf: &DiskBuffer| {
+            let peeked = buf.peek(100, u64::MAX).expect("peek");
+            (peeked.inflight_id, peeked.lines.len())
+        };
+        let next = DiskBuffer::open(&dir.0.join("buffer"), 16 << 20).expect("open");
+        let before = batch(&next);
+        drop(next);
+        drop(release);
+        answered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("answered");
+        thread::sleep(Duration::from_millis(300));
+        let next = DiskBuffer::open(&dir.0.join("buffer"), 16 << 20).expect("open");
+        runner.join().expect("join").expect("run");
+        assert!(finished, "still waiting after {took:?}");
+        assert!(before.0.is_some() && before.1 > 0, "{before:?}");
+        assert_eq!(batch(&next), before, "the late reply changed the buffer");
     }
 
     /// A collector that advances its checkpoint without emitting any events.

@@ -16,6 +16,9 @@
 //! - When the buffer is over its cap, whole segments are dropped oldest first and the
 //!   unacknowledged records in them are counted in [`DiskBuffer::dropped_full`].
 //! - A torn record at the end of the newest segment (crash mid-write) is cut off on open.
+//! - Sending goes on while the disk is full, when `meta.json` cannot be written, because it is
+//!   what frees the space this buffer takes. A crash in that state sends the batches since the
+//!   last save again.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -103,6 +106,10 @@ pub struct DiskBuffer {
     segments: VecDeque<Segment>,
     writer: Option<BufWriter<File>>,
     dropped_full: u64,
+    /// `meta` has changes the full disk had no room for.
+    meta_unsaved: bool,
+    /// See [`close`](Self::close).
+    closed: bool,
 }
 
 fn segment_path(dir: &Path, id: u64) -> PathBuf {
@@ -167,9 +174,11 @@ impl DiskBuffer {
             segments,
             writer: None,
             dropped_full: 0,
+            meta_unsaved: false,
+            closed: false,
         };
         buffer.normalise_cursor();
-        buffer.save_meta()?;
+        buffer.save_meta_if_room()?;
         buffer.prune_acknowledged_segments();
         Ok(buffer)
     }
@@ -491,6 +500,37 @@ impl DiskBuffer {
         write_atomic(&self.dir, META, &bytes)
     }
 
+    /// Save the metadata, or keep it in memory for now if the disk is full.
+    fn save_meta_if_room(&mut self) -> io::Result<()> {
+        match self.save_meta() {
+            Ok(()) => {
+                self.meta_unsaved = false;
+                Ok(())
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                ) =>
+            {
+                if !self.meta_unsaved {
+                    log::warn!("disk buffer: {e}; still sending, which frees space");
+                }
+                self.meta_unsaved = true;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stop changing anything on disk: a request still in progress may be answered after
+    /// another `DiskBuffer` has opened the directory. Its batch is sent again from there,
+    /// under the same id.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.writer = None;
+    }
+
     /// Read up to `max_records` records or `max_bytes` of payload from the cursor. If a batch
     /// was in flight, returns exactly that batch.
     pub fn peek(&self, max_records: usize, max_bytes: u64) -> io::Result<Peeked> {
@@ -651,7 +691,7 @@ impl DiskBuffer {
         records: usize,
         end: Position,
     ) -> io::Result<Option<String>> {
-        if start != self.meta.cursor {
+        if self.closed || start != self.meta.cursor {
             return Ok(None);
         }
         if records == 0 || end <= start {
@@ -681,7 +721,7 @@ impl DiskBuffer {
             end,
             records: records as u64,
         });
-        if let Err(e) = self.save_meta() {
+        if let Err(e) = self.save_meta_if_room() {
             self.meta = prev;
             return Err(e);
         }
@@ -695,10 +735,11 @@ impl DiskBuffer {
             .meta
             .inflight
             .as_ref()
-            .filter(|i| i.id == id)
+            .filter(|i| i.id == id && !self.closed)
             .map(|i| i.end)
         else {
-            // The batch's records were dropped for space while it was being sent.
+            // The batch's records were dropped for space while it was being sent, or the agent
+            // did not wait for the reply.
             return Ok(());
         };
         self.advance_cursor(end)
@@ -709,11 +750,15 @@ impl DiskBuffer {
         self.meta.inflight = None;
         self.meta.cursor = to;
         self.advance_past_closed_segments();
-        if let Err(e) = self.save_meta() {
+        if let Err(e) = self.save_meta_if_room() {
             self.meta = prev;
             return Err(e);
         }
         self.prune_acknowledged_segments();
+        if self.meta_unsaved {
+            // Now that a segment may have made room.
+            self.save_meta_if_room()?;
+        }
         Ok(())
     }
 }
@@ -1250,6 +1295,43 @@ pub(crate) mod tests {
         buf.ack(&id).expect("ack ok");
         assert!(buf.meta.inflight.is_none());
         assert_eq!(buf.pending_records(), 0);
+    }
+
+    /// On a real full disk, with TMPDIR on a small volume of its own. On macOS:
+    /// `hdiutil create -size 12m -fs HFS+ -volname full full.dmg`, then `hdiutil attach`.
+    #[test]
+    #[ignore = "fills the volume TMPDIR is on; run it on one of a few MiB"]
+    fn a_full_disk_is_emptied_by_sending() {
+        let dir = TempDir::new("full-disk");
+        let mut buf = DiskBuffer::open(&dir.0, 16 << 20).expect("open");
+        let record = vec![vec![b'x'; 64 * 1024]];
+        let err = loop {
+            if let Err(e) = buf.append(&record) {
+                break e;
+            }
+            assert!(
+                buf.bytes() < 15 << 20,
+                "the volume is too large for this test"
+            );
+        };
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        let mut filler = File::create(dir.0.join("filler")).expect("filler");
+        while filler.write_all(&[0; 512]).is_ok() {}
+        let pending = buf.pending_records();
+        assert!(pending > 40, "{pending}");
+
+        // The agent restarts, and the server can be reached again.
+        drop(buf);
+        let mut buf = DiskBuffer::open(&dir.0, 16 << 20).expect("open on a full disk");
+        assert_eq!(buf.pending_records(), pending);
+        while buf.pending_records() > 0 {
+            let (id, _) = take_batch(&mut buf, 8);
+            buf.ack(&id).expect("ack");
+        }
+        buf.append(&record).expect("there is room again");
+        drop(buf);
+        let buf = DiskBuffer::open(&dir.0, 16 << 20).expect("reopen");
+        assert_eq!(buf.pending_records(), 1, "nothing sent is left behind");
     }
 
     #[test]
