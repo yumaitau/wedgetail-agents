@@ -726,8 +726,7 @@ jobs:
           printf 'endpoint = "https://ingest.example.invalid"\n[[rule]]\nid = "auth"\ntype = "macos_unified"\npredicate = "process == \\"logger\\""\n[[rule]]\nid = "sshd"\ntype = "macos_unified"\npredicate = "process == \\"sshd\\""\nlevel = "default"\n' \
             | sudo tee "/Library/Application Support/Wedgetail/agent.toml" >/dev/null
           sudo launchctl kill HUP system/au.com.yumait.wedgetail-agent
-          sleep 8
-          sudo wedgetail-agent status --json | grep -q '"sshd"'
+          (wait_for '^ +sshd +running') || { sudo tail -n 60 /Library/Logs/Wedgetail/agent.log; exit 1; }
           printf '[[rule]]\nid = "Bad Id"\n' | sudo tee "/Library/Application Support/Wedgetail/agent.toml" >/dev/null
           sudo launchctl kill HUP system/au.com.yumait.wedgetail-agent
           sleep 3
