@@ -141,10 +141,13 @@ Administrators and LocalService (nothing inherited), then written and renamed in
 **macOS.** The credential is a generic password item in `/Library/Keychains/System.keychain`,
 which only root can change; the agent runs as root (see the README). Keychain prompts are
 disabled for the agent, which has no one to answer them. The item's access list trusts the
-build that created it. Until releases are signed with a stable Apple Developer ID, an upgraded
-(differently signed) binary may be refused access to an item made by the previous build:
-`status` then shows the credential as unreadable. Enrol again with `--force` (the agent
-deletes and recreates the item), or delete it first with
+build that created it. **Until releases are signed with a stable Apple Developer ID, every upgrade
+loses access to the credential**, as macOS takes each unsigned build for another program. The
+upgraded agent goes on collecting and buffers what it cannot send, up to `buffer_max_mb`; `status`
+and the agent log say that the item was stored by another build. Enrol the host again with
+`sudo wedgetail-agent enrol --force` (the agent deletes and recreates the item) and revoke the old
+host in the console. Have an enrolment token ready before you upgrade Macs. To delete the item
+yourself:
 `sudo security delete-generic-password -s au.com.yumait.wedgetail-agent -a host-credential /Library/Keychains/System.keychain`.
 
 There is no file fallback on Windows or macOS: if the OS store is unavailable, the agent

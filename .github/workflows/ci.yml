@@ -737,6 +737,47 @@ jobs:
           test "$(tr '\n' ' ' < bodies)" = "one two "
           sudo packaging/macos/uninstall.sh --purge
           sudo rm "$log"
+      - name: Upgrade an enrolled 0.1.0, and enrol it again
+        run: |
+          set -x
+          work="$RUNNER_TEMP/enrol"
+          mkdir "$work"
+          printf '[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = v3_ca\n[dn]\nCN = Wedgetail CI test root (macOS)\n[v3_ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\n' > "$work/ca.cnf"
+          printf '[req]\nprompt = no\ndistinguished_name = dn\n[dn]\nCN = localhost\n[ext]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature, keyEncipherment\nextendedKeyUsage = serverAuth\nsubjectAltName = DNS:localhost\nauthorityKeyIdentifier = keyid\n' > "$work/leaf.cnf"
+          openssl req -x509 -new -newkey rsa:2048 -nodes -keyout "$work/ca.key" -out "$work/ca.pem" -days 2 -config "$work/ca.cnf"
+          openssl req -new -newkey rsa:2048 -nodes -keyout "$work/leaf.key" -out "$work/leaf.csr" -config "$work/leaf.cnf"
+          openssl x509 -req -in "$work/leaf.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial -out "$work/leaf.pem" -days 2 -extfile "$work/leaf.cnf" -extensions ext
+          # The runner is thrown away: trust the test root without asking anyone.
+          sudo security authorizationdb write com.apple.trust-settings.admin allow
+          sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$work/ca.pem"
+          : > "$work/received"
+          python3 .github/scripts/mock-ingest.py 8443 "$work/leaf.pem" "$work/leaf.key" "$work/received" 2> "$work/mock.log" &
+          for _ in $(seq 60); do nc -z localhost 8443 && break; sleep 0.5; done
+          wait_received() {
+            : > "$work/received"
+            for _ in $(seq 75); do [ -s "$work/received" ] && return; sleep 2; done
+            sudo wedgetail-agent status; cat "$work/mock.log"; echo "nothing received: $1"; exit 1
+          }
+          # Not a real token: the mock accepts any wge_ bearer.
+          token="wge_0123456789az_$(printf 'A%.0s' $(seq 43))"
+          sudo installer -pkg "$RUNNER_TEMP/wedgetail-agent-0.1.0-universal.pkg" -target /
+          printf '[agent]\nendpoint = "https://localhost:8443"\npresets = []\n' | sudo tee "/Library/Application Support/Wedgetail/agent.toml" >/dev/null
+          printf '%s' "$token" | sudo wedgetail-agent enrol --token-stdin
+          sudo launchctl bootstrap system /Library/LaunchDaemons/au.com.yumait.wedgetail-agent.plist
+          wait_received 'from 0.1.0'
+          sudo installer -pkg "$RUNNER_TEMP/new.pkg" -target /
+          sleep 10
+          # To macOS an unsigned upgrade is another program, which may not read the credential. The
+          # agent has to say so, and enrolling again has to work.
+          sudo wedgetail-agent status | tee "$work/status"
+          if ! grep -Eq '^credential: +stored in ' "$work/status"; then
+            grep -q 'stored by another build' "$work/status"
+            grep -q 'enrol --force' "$work/status"
+          fi
+          printf '%s' "$token" | sudo wedgetail-agent enrol --force --token-stdin
+          sudo wedgetail-agent status | grep -E '^credential: +stored in '
+          wait_received 'after enrolling again'
+          sudo packaging/macos/uninstall.sh --purge
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.runner == 'macos-latest'
         with:
