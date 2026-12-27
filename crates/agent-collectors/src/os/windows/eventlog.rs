@@ -21,7 +21,9 @@ use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleO
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::wineventlog::script_block::ScriptBlocks;
-use crate::wineventlog::{MAX_EVENT_XML_BYTES, event_xml_to_wef, is_structured_query, wef_time_us};
+use crate::wineventlog::{
+    MAX_EVENT_XML_BYTES, bookmark_matches_query, event_xml_to_wef, is_structured_query, wef_time_us,
+};
 use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, time};
 
 /// Events fetched per `EvtNext` call.
@@ -73,18 +75,31 @@ impl std::fmt::Debug for Subscription {
 }
 
 impl Subscription {
-    fn open(channel: &str, query: &str, bookmark_xml: Option<&str>) -> windows::core::Result<Self> {
+    fn create_bookmark(xml: &str) -> windows::core::Result<EvtHandle> {
+        // SAFETY: the bookmark XML is a valid NUL-terminated wide string for the call.
+        Ok(EvtHandle(unsafe {
+            EvtCreateBookmark(&HSTRING::from(xml))
+        }?))
+    }
+
+    fn open(
+        channel: &str,
+        query: &str,
+        saved_bookmark: Option<EvtHandle>,
+    ) -> windows::core::Result<Self> {
         // SAFETY: no security attributes or name; manual-reset, initially signalled event.
         let signal = SignalEvent(unsafe { CreateEventW(None, true, true, PCWSTR::null()) }?);
-        let bookmark = EvtHandle(match bookmark_xml {
-            // SAFETY: the bookmark XML is a valid NUL-terminated wide string for the call.
-            Some(xml) => unsafe { EvtCreateBookmark(&HSTRING::from(xml)) }?,
-            // SAFETY: a null string asks for a new, empty bookmark.
-            None => unsafe { EvtCreateBookmark(PCWSTR::null()) }?,
-        });
-        let (start_after, flags) = match bookmark_xml {
-            Some(_) => (Some(bookmark.0), EvtSubscribeStartAfterBookmark.0),
-            None => (None, EvtSubscribeToFutureEvents.0),
+        let (bookmark, start_after, flags) = match saved_bookmark {
+            Some(bm) => {
+                let raw = bm.0;
+                (bm, Some(raw), EvtSubscribeStartAfterBookmark.0)
+            }
+            None => (
+                // SAFETY: a null string asks for a new, empty bookmark.
+                EvtHandle(unsafe { EvtCreateBookmark(PCWSTR::null()) }?),
+                None,
+                EvtSubscribeToFutureEvents.0,
+            ),
         };
         // A structured query (<QueryList>) names its channels; EvtSubscribe then takes none.
         let channel = HSTRING::from(channel);
@@ -293,7 +308,30 @@ impl Collector for EventLog {
         self.subscription = None;
         // Held script block parts are read again from the bookmark.
         self.script_blocks = ScriptBlocks::default();
-        let sub = Subscription::open(&self.channel, &self.query, self.bookmark_xml.as_deref())
+        let saved_bookmark = match self.bookmark_xml.as_deref() {
+            Some(xml) if !bookmark_matches_query(xml, &self.channel, &self.query) => {
+                log::warn!(
+                    "{}: saved bookmark does not match channel {}; starting from future events",
+                    self.template.rule_id,
+                    self.channel
+                );
+                self.bookmark_xml = None;
+                None
+            }
+            Some(xml) => match Subscription::create_bookmark(xml) {
+                Ok(bm) => Some(bm),
+                Err(e) => {
+                    log::warn!(
+                        "{}: ignoring unreadable saved bookmark ({e}); starting from future events",
+                        self.template.rule_id
+                    );
+                    self.bookmark_xml = None;
+                    None
+                }
+            },
+            None => None,
+        };
+        let sub = Subscription::open(&self.channel, &self.query, saved_bookmark)
             .map_err(|e| win_err(&format!("subscribe to {}", self.channel), e))?;
         self.subscription = Some(sub);
         Ok(())
@@ -492,5 +530,22 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    #[test]
+    fn stale_or_corrupt_bookmark_falls_back_to_future_events() {
+        let template = EventTemplate::new("w", "windows.eventlog", None, &BTreeMap::new());
+        let mut c = EventLog::new(template, "Application".into(), "*".into());
+        for bad in [
+            "<not xml",
+            "<BookmarkList><Bookmark Channel='Security' RecordId='1' IsCurrent='true'/></BookmarkList>",
+            "<BookmarkList><Bookmark Channel='Application' RecordId='notanumber' IsCurrent='true'/></BookmarkList>",
+        ] {
+            c.start(Some(Checkpoint::Wineventlog {
+                bookmark_xml: bad.into(),
+            }))
+            .unwrap_or_else(|e| panic!("failed to recover from bookmark {bad:?}: {e}"));
+            assert!(c.bookmark_xml.is_none());
+        }
     }
 }

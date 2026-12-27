@@ -330,6 +330,7 @@ fn every_rule_field_rejects_invalid_values() {
         ),
         ("file", "exclude = ['[']", "exclude"),
         ("file", "exclude = ['']", "exclude"),
+        ("file", "exclude = [\"bad\\npat\"]", "control characters"),
         ("file", "start_at = \"middle\"", "unknown variant `middle`"),
         ("file", "multiline = { pattern = '(' }", "multiline.pattern"),
         (
@@ -482,6 +483,13 @@ fn rule_ids_types_and_paths() {
                 abs("/var/log/[.log")
             ),
             "valid glob",
+        ),
+        (
+            &format!(
+                "[[rule]]\nid = \"a\"\ntype = \"file\"\npaths = [{:?}]",
+                abs("/var/log/app\n.log")
+            ),
+            "control characters",
         ),
         (
             "[[rule]]\nid = \"a\"\ntype = \"journald\"\n[[rule]]\nid = \"a\"\ntype = \"journald\"",

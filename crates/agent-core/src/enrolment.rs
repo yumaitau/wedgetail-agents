@@ -443,7 +443,10 @@ impl Rotator {
         let info = match EnrolmentInfo::load(&self.state_dir) {
             Ok(Some(info)) => info,
             // Not enrolled (or enrolled by hand without enrolment.json): nothing to rotate.
-            Ok(None) => return self.opts.check_interval,
+            Ok(None) => {
+                self.backoff.reset();
+                return self.opts.check_interval;
+            }
             Err(e) => {
                 log::error!("rotation: {e}");
                 return self.opts.check_interval;
@@ -454,6 +457,7 @@ impl Rotator {
             return self.opts.check_interval;
         };
         if now < due {
+            self.backoff.reset();
             return self.opts.check_interval.min(Duration::from_secs(due - now));
         }
         let current = match self.store.credential() {
@@ -1107,6 +1111,10 @@ mod tests {
         .expect("rotator");
 
         // Case 1: operator re-enrolled with --force (new host_id) before pending_info flushed.
+        // Any accumulated retry backoff must also reset once the new enrolment is not yet due.
+        rotator.backoff.next_delay();
+        rotator.backoff.next_delay();
+        assert_eq!(rotator.backoff.attempts(), 2);
         let stale_pending = EnrolmentInfo {
             credential_issued_at: rfc3339(due),
             ..EnrolmentInfo::new("h0st00000001", &server.url, 30, issued)
@@ -1117,6 +1125,7 @@ mod tests {
 
         let wait = rotator.check(due + 10);
         assert_eq!(wait, Duration::from_secs(60));
+        assert_eq!(rotator.backoff.attempts(), 0);
         assert!(rotator.pending_info.is_none());
         assert!(server.requests().is_empty());
         assert_eq!(

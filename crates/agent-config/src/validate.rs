@@ -183,8 +183,10 @@ fn file(rule: &Rule, protected: &[PathBuf], err: &mut impl FnMut(String)) {
             err(format!("path {shown} must be absolute"));
             continue;
         }
-        if text.len() > 4096 || text.contains('\0') {
-            err(format!("path {shown} is too long"));
+        if text.len() > 4096 || text.chars().any(char::is_control) {
+            err(format!(
+                "path {shown} is too long or contains control characters"
+            ));
             continue;
         }
         if paths::has_dot_components(path) {
@@ -205,8 +207,8 @@ fn file(rule: &Rule, protected: &[PathBuf], err: &mut impl FnMut(String)) {
         }
     }
     for pattern in &rule.exclude {
-        if pattern.is_empty() || pattern.len() > 4096 {
-            err("exclude patterns must be 1-4096 characters".into());
+        if pattern.is_empty() || pattern.len() > 4096 || pattern.chars().any(char::is_control) {
+            err("exclude patterns must be 1-4096 characters with no control characters".into());
         } else if let Err(e) = glob::Pattern::new(pattern) {
             err(format!("exclude {pattern:?} is not a valid glob: {e}"));
         }

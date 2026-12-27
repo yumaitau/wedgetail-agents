@@ -55,6 +55,76 @@ pub fn is_structured_query(query: &str) -> bool {
     query.trim_start().starts_with('<')
 }
 
+/// Whether `bookmark_xml` is a well-formed Windows Event Log `<BookmarkList>` whose bookmarked
+/// channels match `channel` / `query`. Checking saved bookmarks before subscribing keeps a rule
+/// from looping in error after its channel changes or `checkpoints.json` is damaged.
+pub fn bookmark_matches_query(bookmark_xml: &str, channel: &str, query: &str) -> bool {
+    if bookmark_xml.is_empty() || bookmark_xml.len() > MAX_EVENT_XML_BYTES {
+        return false;
+    }
+    let Ok(root) = parse_tree(bookmark_xml) else {
+        return false;
+    };
+    if root.name != "BookmarkList" {
+        return false;
+    }
+    let bookmarks: Vec<&Node> = root
+        .children
+        .iter()
+        .filter(|n| n.name == "Bookmark")
+        .collect();
+    if bookmarks.is_empty() {
+        return false;
+    }
+    let allowed = query_channels(channel, query);
+    bookmarks.iter().all(|bm| {
+        bm.attrs
+            .iter()
+            .find(|(k, _)| k == "Channel")
+            .is_some_and(|(_, ch)| {
+                !ch.is_empty()
+                    && (allowed.is_empty() || allowed.iter().any(|a| a.eq_ignore_ascii_case(ch)))
+            })
+    })
+}
+
+fn query_channels(channel: &str, query: &str) -> Vec<String> {
+    if !is_structured_query(query) {
+        return if channel.is_empty() {
+            Vec::new()
+        } else {
+            vec![channel.to_owned()]
+        };
+    }
+    let Ok(root) = parse_tree(query) else {
+        return Vec::new();
+    };
+    fn collect(node: &Node, inherited: Option<&str>, out: &mut Vec<String>) {
+        let own_path = node
+            .attrs
+            .iter()
+            .find(|(k, _)| k == "Path")
+            .map(|(_, p)| p.as_str())
+            .filter(|p| !p.is_empty());
+        let current = if node.name == "Query" {
+            own_path.or(inherited)
+        } else {
+            inherited
+        };
+        if node.name == "Select"
+            && let Some(path) = own_path.or(current)
+        {
+            out.push(path.to_owned());
+        }
+        for child in &node.children {
+            collect(child, current, out);
+        }
+    }
+    let mut channels = Vec::new();
+    collect(&root, None, &mut channels);
+    channels
+}
+
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -464,5 +534,43 @@ mod tests {
         // The structured query is itself well-formed XML.
         let mut reader = quick_xml::Reader::from_str(&x);
         while !matches!(reader.read_event().expect("well-formed"), Event::Eof) {}
+    }
+
+    #[test]
+    fn bookmark_validation_catches_malformed_and_mismatched_channels() {
+        let app_bm = "<BookmarkList><Bookmark Channel='Application' RecordId='42' IsCurrent='true'/></BookmarkList>";
+        assert!(bookmark_matches_query(app_bm, "Application", "*"));
+        assert!(bookmark_matches_query(app_bm, "application", "*"));
+        assert!(!bookmark_matches_query(app_bm, "System", "*"));
+
+        // Structured query built from a long event id list matches the same channel (and XML-escaped names).
+        let ids: Vec<u32> = (1..=30).collect();
+        let structured = build_xpath("A&B", &ids, None);
+        let escaped_bm = "<BookmarkList><Bookmark Channel='A&amp;B' RecordId='7' IsCurrent='true'/></BookmarkList>";
+        assert!(bookmark_matches_query(escaped_bm, "A&B", &structured));
+        assert!(!bookmark_matches_query(app_bm, "A&B", &structured));
+
+        // Structured query inheriting Path from <Query> and spanning multiple channels.
+        let multi = "<QueryList><Query Id='0' Path='Application'><Select>*</Select></Query><Query Id='1'><Select Path='System'>*</Select></Query></QueryList>";
+        let multi_bm = "<BookmarkList><Bookmark Channel='Application' RecordId='1'/><Bookmark Channel='System' RecordId='2'/></BookmarkList>";
+        assert!(bookmark_matches_query(multi_bm, "Application", multi));
+        let wrong_multi = "<BookmarkList><Bookmark Channel='Application' RecordId='1'/><Bookmark Channel='Security' RecordId='2'/></BookmarkList>";
+        assert!(!bookmark_matches_query(wrong_multi, "Application", multi));
+
+        // Malformed, empty, DOCTYPE or missing-channel bookmarks are refused.
+        for bad in [
+            "",
+            "<not xml",
+            "<Other/>",
+            "<BookmarkList/>",
+            "<BookmarkList><Bookmark RecordId='1'/></BookmarkList>",
+            "<BookmarkList><Bookmark Channel='' RecordId='1'/></BookmarkList>",
+            "<!DOCTYPE x><BookmarkList><Bookmark Channel='Application' RecordId='1'/></BookmarkList>",
+        ] {
+            assert!(
+                !bookmark_matches_query(bad, "Application", "*"),
+                "should reject {bad:?}"
+            );
+        }
     }
 }
