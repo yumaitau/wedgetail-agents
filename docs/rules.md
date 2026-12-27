@@ -369,9 +369,11 @@ disk buffer:
 4. `redact`, on the raw line and on every string inside `fields`. A redacted secret never
    reaches the disk buffer, the network or a parser.
 5. The `parser`, on the redacted line. Its output is the event's `fields`, and `redact` runs
-   again on the parsed strings so escaped values (such as JSON unicode escapes) cannot bypass
-   redaction. A line the parser does not recognise is kept, with `attrs.parse_error` set to the
-   parser name.
+   again on the parsed strings so escaped values (such as `\"` or `\u003d` in JSON) cannot
+   bypass redaction. When that finds something the patterns missed on the raw line, the line is
+   not sent as it was: a `json` line is written again from the redacted fields, and for other
+   parsers `body` is null and `attrs.body_removed` is `true`. A line the parser does not
+   recognise is kept, with `attrs.parse_error` set to the parser name.
 
 Events with a raw line (`file` rules) are matched on the line. Events without one (`journald`,
 `wineventlog`, `macos_unified`) are matched on their `fields` as compact JSON, for example

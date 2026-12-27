@@ -5,8 +5,11 @@
 //! 3. `rate_limit`, a token bucket (dropped events count as `dropped.rate_limited`);
 //! 4. `redact`, on the body and on every string in `fields`, so a secret never reaches the
 //!    disk buffer, the wire or a parser;
-//! 5. the `parser`, which fills `fields` from the redacted body. A line it does not recognise
-//!    is kept with `attrs.parse_error` naming the parser.
+//! 5. the `parser`, which fills `fields` from the redacted body. The parsed strings are
+//!    redacted too, and if that finds a secret the line only held escaped, the line is not sent
+//!    as it is: JSON is written again from the redacted fields, anything else is left out with
+//!    `attrs.body_removed`. A line the parser does not recognise is kept with
+//!    `attrs.parse_error` naming the parser.
 //!
 //! Matching uses the raw line, or for events without one (journald, unified log, Windows
 //! Event Log) the event's fields as compact JSON.
@@ -16,7 +19,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use agent_collectors::RawEvent;
-use agent_config::{CompiledRule, Rule};
+use agent_config::{CompiledRule, Parser, Rule};
 use serde_json::Value;
 
 use crate::processor::{Processor, Verdict};
@@ -108,18 +111,29 @@ fn match_text(event: &RawEvent) -> Cow<'_, str> {
     }
 }
 
-/// Redact every string inside `value`.
-fn redact_value(compiled: &CompiledRule, value: &mut Value) {
+/// Redact every string inside `value`. Returns whether that changed anything.
+fn redact_value(compiled: &CompiledRule, value: &mut Value) -> bool {
     match value {
-        Value::String(s) => {
-            if let Some(redacted) = compiled.redact(s) {
+        Value::String(s) => match compiled.redact(s) {
+            Some(redacted) if redacted != *s => {
                 *s = redacted;
+                true
             }
-        }
-        Value::Array(items) => items.iter_mut().for_each(|v| redact_value(compiled, v)),
-        Value::Object(map) => map.values_mut().for_each(|v| redact_value(compiled, v)),
-        _ => {}
+            _ => false,
+        },
+        Value::Array(items) => redact_all(compiled, items.iter_mut()),
+        Value::Object(map) => redact_all(compiled, map.values_mut()),
+        _ => false,
     }
+}
+
+fn redact_all<'a>(compiled: &CompiledRule, values: impl Iterator<Item = &'a mut Value>) -> bool {
+    // Not `any`, which would stop at the first secret and leave the rest.
+    let mut changed = false;
+    for value in values {
+        changed |= redact_value(compiled, value);
+    }
+    changed
 }
 
 impl Processor for RuleProcessor {
@@ -144,9 +158,7 @@ impl Processor for RuleProcessor {
             {
                 *body = redacted;
             }
-            for value in event.fields.values_mut() {
-                redact_value(&rule.compiled, value);
-            }
+            redact_all(&rule.compiled, event.fields.values_mut());
         }
         let parser = &rule.compiled.parser;
         if !parser.is_raw()
@@ -154,9 +166,16 @@ impl Processor for RuleProcessor {
         {
             match parser.parse(body) {
                 Some(mut fields) => {
-                    if rule.compiled.has_redactions() {
-                        for value in fields.values_mut() {
-                            redact_value(&rule.compiled, value);
+                    if rule.compiled.has_redactions()
+                        && redact_all(&rule.compiled, fields.values_mut())
+                    {
+                        // The line still holds what was just redacted, escaped.
+                        event.body = match parser {
+                            Parser::Json => serde_json::to_string(&fields).ok(),
+                            _ => None,
+                        };
+                        if event.body.is_none() {
+                            event.attrs.insert("body_removed".into(), Value::Bool(true));
                         }
                     }
                     event.fields.extend(fields);
@@ -320,5 +339,38 @@ redact = [{ pattern = 'token=[A-Za-z0-9]+' }]"#,
         );
         assert_eq!(e.fields["msg"], "auth [REDACTED]");
         assert_eq!(e.fields["nested"], json!(["[REDACTED]"]));
+        // The line itself is sent too, so it must not keep the escaped form.
+        let body: Value = serde_json::from_str(e.body.as_deref().expect("body")).expect("json");
+        assert_eq!(body, Value::Object(e.fields));
+    }
+
+    #[test]
+    fn a_line_that_hides_a_secret_from_the_patterns_is_not_sent() {
+        let redact =
+            r#"redact = [{ pattern = 'password="[^"]+"', replace = 'password="[REDACTED]"' }]"#;
+        let mut p = RuleProcessor::new(&[file_rule(&format!("parser = \"logfmt\"\n{redact}"))])
+            .expect("processor");
+        let e = keep(
+            &mut p,
+            event(
+                Some(r#"level=info msg="login password=\"hunter2\" ok""#),
+                json!({}),
+            ),
+        );
+        assert_eq!(e.fields["msg"], r#"login password="[REDACTED]" ok"#);
+        assert_eq!(e.fields["level"], "info");
+        assert_eq!(e.body, None);
+        assert_eq!(e.attrs["body_removed"], true);
+
+        // A line the patterns did cover is kept, whether or not the replacement matches again.
+        let e = keep(
+            &mut p,
+            event(Some(r#"password="hunter2" level=info"#), json!({})),
+        );
+        assert_eq!(
+            e.body.as_deref(),
+            Some(r#"password="[REDACTED]" level=info"#)
+        );
+        assert!(!e.attrs.contains_key("body_removed"));
     }
 }
