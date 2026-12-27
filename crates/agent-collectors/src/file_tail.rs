@@ -36,6 +36,7 @@ use agent_config::multiline::{self, Assembled, Assembler, Multiline};
 use agent_config::{FileFormat, MultilineConfig, Rule, StartAt, paths};
 use serde_json::{Map, Value};
 
+use crate::open::{open_canonical, open_checked};
 use crate::{
     Batch, Checkpoint, Collector, CollectorError, EventTemplate, FilePosition, MAX_POLL_BYTES,
     auditd, time, utmp,
@@ -710,7 +711,7 @@ impl FileTail {
             *active = false;
         }
         self.unreadable = None;
-        let mut matched: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut matched: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
         let mut matched_paths: HashSet<PathBuf> = HashSet::new();
         let mut refused: Vec<(PathBuf, String)> = Vec::new();
         for watch in &self.watches {
@@ -744,7 +745,7 @@ impl FileTail {
                 match paths::check_file(&path, &watch.root, &self.env.protected) {
                     Ok(canonical) => {
                         matched_paths.insert(path.clone());
-                        matched.push((path, canonical));
+                        matched.push((path, canonical, watch.root.clone()));
                     }
                     // A plain path that does not exist yet is picked up once it does; one that
                     // cannot be seen (a directory the agent may not read) is warned about.
@@ -758,7 +759,7 @@ impl FileTail {
             self.warn_once(&path, &message);
         }
 
-        for (path, canonical) in matched {
+        for (path, canonical, root) in matched {
             let Ok(Some((id, len))) = path_id(&canonical) else {
                 continue;
             };
@@ -788,7 +789,7 @@ impl FileTail {
                 waiting += usize::from(self.wait_for_slot(&path, canonical, id, len));
                 continue;
             };
-            let mut file = match File::open(&canonical) {
+            let mut file = match open_canonical(&canonical, &root, &self.env.protected) {
                 Ok(file) => file,
                 Err(e) => {
                     self.warn_once(&path, &format!("{}: {e}", path.display()));
@@ -811,7 +812,7 @@ impl FileTail {
                 }
             };
             // Re-check identity on the opened handle in case the path rotated between `path_id`
-            // and `File::open`.
+            // and opening it.
             if let Some(h) = self.harvesters.iter_mut().find(|h| h.id == actual_id) {
                 h.seen = true;
                 if h.path != path
@@ -1113,8 +1114,7 @@ impl FileTail {
             .map(|n| dir.join(n))
             .filter(|p| !self.excluded(p))
             .find_map(|p| {
-                let canonical = paths::check_file(&p, dir, &self.env.protected).ok()?;
-                let file = File::open(canonical).ok()?;
+                let file = open_checked(&p, dir, &self.env.protected).ok()?;
                 let (id, len) = (handle_id(&file).ok()?, file.metadata().ok()?.len());
                 // The device number is not compared: see `initial_offset`.
                 let found = id.1 == pos.ino

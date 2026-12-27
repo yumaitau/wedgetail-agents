@@ -7,7 +7,7 @@
 //! is the modification time summarised, so a restart does not repeat an unchanged summary.
 //! lastlog is sparse and indexed by uid, so only the first [`MAX_READ_BYTES`] are read.
 
-use std::fs::{File, Metadata};
+use std::fs::Metadata;
 use std::io::Read;
 use std::path::PathBuf;
 use std::thread;
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use agent_config::paths;
 use serde_json::{Map, Value, json};
 
+use crate::open::open_canonical;
 use crate::utmp::{self, LastLogin};
 use crate::{Batch, Checkpoint, Collector, CollectorEnv, CollectorError, EventTemplate, time};
 
@@ -92,7 +93,7 @@ impl Lastlog {
             }
             Err(e) => return Err(CollectorError(e)),
         };
-        let file = match File::open(&canonical) {
+        let file = match open_canonical(&canonical, &root, &self.env.protected) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(CollectorError(format!("{}: {e}", self.path.display()))),
@@ -100,12 +101,6 @@ impl Lastlog {
         let meta = file
             .metadata()
             .map_err(|e| CollectorError(format!("{}: {e}", self.path.display())))?;
-        if !meta.is_file() {
-            return Err(CollectorError(format!(
-                "{}: not a regular file",
-                self.path.display()
-            )));
-        }
         let Some(mtime) = Self::mtime_us(&meta) else {
             return Ok(None);
         };

@@ -23,6 +23,8 @@ crc32fast = "1.5"
 fastrand = "2.3"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 gethostname = "1"
+# Constants only: flags for opening a file without following links or waiting for a pipe.
+libc = "0.2"
 glob = "0.3"
 log = "0.4"
 quick-xml = "0.42"

@@ -26,6 +26,7 @@ pub mod lastlog;
 pub mod lines;
 pub mod macos_bsm;
 pub mod macos_unified;
+mod open;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod subprocess;
 pub mod time;
