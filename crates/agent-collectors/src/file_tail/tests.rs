@@ -878,3 +878,59 @@ fn failed_harvester_retires_at_multiline_pending_start() {
     let resumed = bodies(&mut t);
     assert_eq!(resumed, ["2026-10-21 INFO pending\n  detail"]);
 }
+
+#[test]
+fn rapid_double_rotation_keeps_newest_plain_path_checkpoint() {
+    let dir = Dir::new("double-rotate-plain");
+    let path = dir.0.join("app.log");
+    append(&path, "old-1\nold-2\nold-3\nold-4\n");
+    let id1 = path_id(&path).expect("id1").expect("exists").0;
+
+    let spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(None).expect("start");
+    // Read one line from file 1 so it still has remaining lines to drain.
+    let first = t.poll(1, Duration::ZERO).expect("poll 1");
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].body.as_deref(), Some("old-1"));
+
+    // Rotate file 1 away and create file 2 with one line; open file 2.
+    std::fs::rename(&path, dir.0.join("app.log.1")).expect("rename 1");
+    append(&path, "new-1\n");
+    let id2 = path_id(&path).expect("id2").expect("exists").0;
+    assert_ne!(id1, id2);
+    // Poll 1 event: file 1 still has unread lines, while file 2 is opened on scan.
+    let _ = t.poll(1, Duration::ZERO).expect("poll 2");
+    assert_eq!(t.harvesters.len(), 2);
+
+    // Rotate file 2 away too so file 2 drains and closes BEFORE file 1 finishes draining.
+    std::fs::rename(&path, dir.0.join("app.log.2")).expect("rename 2");
+    let mut got = Vec::new();
+    let mut last_cp = None;
+    for _ in 0..10 {
+        let batch = t.poll(1, Duration::ZERO).expect("drain");
+        got.extend(batch.events.into_iter().filter_map(|e| e.body));
+        last_cp = batch.checkpoint;
+        if t.harvesters.is_empty() {
+            break;
+        }
+    }
+    assert!(t.harvesters.is_empty(), "both harvesters drained");
+    assert!(got.contains(&"new-1".to_owned()), "{got:?}");
+    assert!(got.contains(&"old-4".to_owned()), "{got:?}");
+
+    // Even though file 1 closed last, the persisted plain-path checkpoint must retain file 2's
+    // identity instead of regressing to stale file 1.
+    match last_cp.expect("checkpoint") {
+        Checkpoint::File { files } => {
+            let pos = files[&path];
+            assert_eq!(
+                (pos.dev, pos.ino),
+                id2,
+                "checkpoint regressed to stale file"
+            );
+            assert_eq!(pos.offset, "new-1\n".len() as u64);
+        }
+        other => panic!("{other:?}"),
+    }
+}

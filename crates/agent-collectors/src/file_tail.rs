@@ -558,6 +558,16 @@ impl FileTail {
                 FileFormat::Lines | FileFormat::Lastlog => {}
             }
             self.clear_warned(&path);
+            if self.is_plain_watch(&path) {
+                self.plain_positions.insert(
+                    path.clone(),
+                    FilePosition {
+                        dev: actual_id.0,
+                        ino: actual_id.1,
+                        offset,
+                    },
+                );
+            }
             self.harvesters.push(h);
         }
         self.first_scan = false;
@@ -979,7 +989,12 @@ impl Collector for FileTail {
                     log::info!("{} was rotated or removed; done with it", h.path.display());
                 }
                 self.retired.insert(h.id, offset, MAX_RETIRED);
-                if self.is_plain_watch(&h.path) {
+                if self.is_plain_watch(&h.path)
+                    && self
+                        .plain_positions
+                        .get(&h.path)
+                        .is_none_or(|pos| (pos.dev, pos.ino) == h.id)
+                {
                     self.plain_positions.insert(
                         h.path.clone(),
                         FilePosition {

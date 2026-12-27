@@ -740,10 +740,21 @@ mod collector {
         if out.len() as u64 >= MAX_OUTPUT_BYTES || read.is_err() {
             let _ = child.kill();
         }
-        // praudit exits 1 even after a clean read to the end of its input, so the status says
-        // nothing; a record it could not decode shows up as unconverted XML instead.
-        let _ = child.wait();
+        // praudit exits 1 even after a clean read to the end of its input, so the status alone
+        // does not distinguish EOF from failure; however, with valid framed records on stdin,
+        // empty stdout means praudit failed before converting anything and the trail offset must
+        // not advance.
+        let status = child.wait();
         read?;
+        if out.is_empty() {
+            let status = status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|e| e.to_string());
+            return Err(CollectorError(format!(
+                "{} produced no output ({status})",
+                praudit.display()
+            )));
+        }
         // Text tokens may hold any bytes; praudit copies them as they are.
         Ok(String::from_utf8_lossy(&out).into_owned())
     }

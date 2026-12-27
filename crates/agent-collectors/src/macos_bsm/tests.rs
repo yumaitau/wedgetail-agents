@@ -488,6 +488,13 @@ mod os_tests {
         // praudit cannot be spawned: error returned and the trail offset must not advance.
         assert!(c.poll(100, Duration::from_millis(50)).is_err());
 
+        // praudit exits without producing any XML: still an error and the offset stays put.
+        c = c.with_praudit(std::path::PathBuf::from("/usr/bin/false"));
+        let err = c
+            .poll(100, Duration::from_millis(50))
+            .expect_err("empty praudit output");
+        assert!(err.0.contains("produced no output"), "{err}");
+
         // Switching back to the real praudit (retaining the same trail handle and offset)
         // reads the exact same records without skipping them.
         c = c.with_praudit(std::path::PathBuf::from("/usr/sbin/praudit"));

@@ -8,6 +8,7 @@
 //! Parsing and de-duplication are portable and tested everywhere; the collector is macOS only.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 
@@ -23,6 +24,17 @@ pub const MAX_CATCH_UP_US: u64 = 24 * 3600 * 1_000_000;
 const MAX_SEEN: usize = 50_000;
 /// Cap on hashes saved in a checkpoint.
 const MAX_CHECKPOINT_SEEN: usize = 2_000;
+/// Grace period after `log show` exits before pruning catch-up hashes, so buffered overlap
+/// events flushed slightly later by `log stream` are still deduplicated.
+const CATCH_UP_STREAM_GRACE: Duration = Duration::from_secs(2);
+/// Upper bound on keeping catch-up dedupe mode active under continuous stream load.
+const CATCH_UP_STREAM_MAX_GRACE: Duration = Duration::from_secs(30);
+
+/// Whether the post-catch-up overlap window with `log stream` is done and old hashes may be
+/// pruned.
+pub(crate) fn should_finish_catch_up(stream_drained: bool, elapsed: Duration) -> bool {
+    (stream_drained && elapsed >= CATCH_UP_STREAM_GRACE) || elapsed >= CATCH_UP_STREAM_MAX_GRACE
+}
 
 /// One parsed unified log entry.
 #[derive(Debug, PartialEq)]
@@ -250,7 +262,7 @@ mod collector {
 
     use agent_config::LogLevel;
 
-    use super::{Dedupe, log_show_start, parse_line, show_level_flags};
+    use super::{Dedupe, log_show_start, parse_line, should_finish_catch_up, show_level_flags};
     use crate::subprocess::LineProcess;
     use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, time};
 
@@ -267,6 +279,7 @@ mod collector {
         pub(crate) dedupe: Dedupe,
         stream: Option<LineProcess>,
         catch_up: Option<LineProcess>,
+        catch_up_ended: Option<Instant>,
     }
 
     impl UnifiedLog {
@@ -278,6 +291,7 @@ mod collector {
                 dedupe: Dedupe::default(),
                 stream: None,
                 catch_up: None,
+                catch_up_ended: None,
             }
         }
 
@@ -299,6 +313,7 @@ mod collector {
         fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
             self.stream = None;
             self.catch_up = None;
+            self.catch_up_ended = None;
             self.dedupe = Dedupe::from_checkpoint(checkpoint.as_ref());
             // Stream first so nothing falls between the end of the catch-up and the stream.
             // Keep it local until catch-up also spawns so a failure kills `stream` immediately.
@@ -336,6 +351,7 @@ mod collector {
                                 log::warn!("{}: catch-up {e}", self.template.rule_id);
                             }
                             self.catch_up = None;
+                            self.catch_up_ended = Some(Instant::now());
                             continue;
                         }
                     }
@@ -356,9 +372,14 @@ mod collector {
                     match line {
                         Some(line) => (line, false),
                         None => {
-                            if self.dedupe.catching_up {
+                            if self.dedupe.catching_up
+                                && self
+                                    .catch_up_ended
+                                    .is_some_and(|t| should_finish_catch_up(true, t.elapsed()))
+                            {
                                 // Stream backlog from the catch-up period is drained.
                                 self.dedupe.finish_catch_up();
+                                self.catch_up_ended = None;
                             }
                             break;
                         }
@@ -370,6 +391,15 @@ mod collector {
                 if self.dedupe.accept(&entry, from_catch_up) {
                     events.push(self.template.event(entry.ts_us, None, entry.fields));
                 }
+            }
+            if self.dedupe.catching_up
+                && self.catch_up.is_none()
+                && self
+                    .catch_up_ended
+                    .is_some_and(|t| should_finish_catch_up(false, t.elapsed()))
+            {
+                self.dedupe.finish_catch_up();
+                self.catch_up_ended = None;
             }
             let checkpoint = (!events.is_empty()).then(|| self.dedupe.checkpoint());
             Ok(Batch { events, checkpoint })
@@ -584,6 +614,18 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn catch_up_grace_waits_for_stream_flush_and_caps_under_load() {
+        // Right after `log show` exits, an empty `try_recv` must not prune catch-up hashes
+        // before `log stream` has had a chance to flush buffered overlap entries.
+        assert!(!should_finish_catch_up(true, Duration::ZERO));
+        assert!(!should_finish_catch_up(true, Duration::from_millis(1999)));
+        assert!(should_finish_catch_up(true, CATCH_UP_STREAM_GRACE));
+        // Under continuous stream load (never drained), catch-up still finishes after max grace.
+        assert!(!should_finish_catch_up(false, CATCH_UP_STREAM_GRACE));
+        assert!(should_finish_catch_up(false, CATCH_UP_STREAM_MAX_GRACE));
     }
 }
 
