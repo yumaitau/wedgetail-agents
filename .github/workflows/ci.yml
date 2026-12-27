@@ -1,5 +1,8 @@
 name: CI
 
+# End-to-end tests against the mock ingest endpoint are never run here (owner's rule, #13), only
+# checks of the packages themselves. Run them by hand: ansible-e2e.sh, windows-e2e.ps1,
+# windows-msi-properties.ps1 and macos-enrol-e2e.sh in .github/scripts.
 on:
   pull_request:
   push:
@@ -289,7 +292,6 @@ jobs:
   # Full end-to-end role checks are in .github/scripts/ansible-e2e.sh.
   ansible:
     name: ansible (role, ubuntu 24.04)
-    needs: linux-packages
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -303,12 +305,6 @@ jobs:
       - name: ansible-lint (production profile)
         working-directory: ansible
         run: ansible-lint
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linux-x86_64-unknown-linux-musl
-          path: dist
-      - name: Install, enrol, upgrade and remove with the role
-        run: .github/scripts/ansible-e2e.sh dist
 
   windows-msi:
     name: windows (msi, ${{ matrix.runner }})
@@ -548,16 +544,6 @@ jobs:
           $p = Start-Process msiexec -ArgumentList '/x', 'upgrade\wedgetail-agent-x86_64.msi', '/qn' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
           Remove-Item $data -Recurse -Force
-      - name: Every preset collects and sends, across a restart
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $p = Start-Process msiexec -ArgumentList '/i', 'upgrade\wedgetail-agent-x86_64.msi', '/qn' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "install failed: $($p.ExitCode)" }
-          .github/scripts/windows-e2e.ps1
-      - name: Enrol with the installer, and upgrade an enrolled 0.1.0
-        shell: pwsh
-        run: .github/scripts/windows-msi-properties.ps1 upgrade\wedgetail-agent-x86_64.msi "$env:RUNNER_TEMP\wedgetail-agent-0.1.0-x86_64.msi"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-msi-${{ matrix.runner }}
@@ -737,49 +723,6 @@ jobs:
           test "$(tr '\n' ' ' < bodies)" = "one two "
           sudo packaging/macos/uninstall.sh --purge
           sudo rm "$log"
-      - name: Upgrade an enrolled 0.1.0, and enrol it again
-        run: |
-          set -x
-          work="$RUNNER_TEMP/enrol"
-          mkdir "$work"
-          printf '[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = v3_ca\n[dn]\nCN = Wedgetail CI test root (macOS)\n[v3_ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\nsubjectKeyIdentifier = hash\n' > "$work/ca.cnf"
-          printf '[req]\nprompt = no\ndistinguished_name = dn\n[dn]\nCN = localhost\n[ext]\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature, keyEncipherment\nextendedKeyUsage = serverAuth\nsubjectAltName = DNS:localhost\nauthorityKeyIdentifier = keyid\n' > "$work/leaf.cnf"
-          openssl req -x509 -new -newkey rsa:2048 -nodes -keyout "$work/ca.key" -out "$work/ca.pem" -days 2 -config "$work/ca.cnf"
-          openssl req -new -newkey rsa:2048 -nodes -keyout "$work/leaf.key" -out "$work/leaf.csr" -config "$work/leaf.cnf"
-          openssl x509 -req -in "$work/leaf.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial -out "$work/leaf.pem" -days 2 -extfile "$work/leaf.cnf" -extensions ext
-          # The runner is thrown away: trust the test root, for everyone or else for root, which the
-          # agent runs as. There is no one to answer a prompt, so do not wait for long.
-          trust() { sudo -H perl -e 'alarm 60; exec @ARGV' security add-trusted-cert "$@" -r trustRoot -k /Library/Keychains/System.keychain "$work/ca.pem"; }
-          sudo security authorizationdb write com.apple.trust-settings.admin allow || true
-          trust -d || trust
-          : > "$work/received"
-          python3 .github/scripts/mock-ingest.py 8443 "$work/leaf.pem" "$work/leaf.key" "$work/received" 2> "$work/mock.log" &
-          for _ in $(seq 60); do nc -z localhost 8443 && break; sleep 0.5; done
-          wait_received() {
-            : > "$work/received"
-            for _ in $(seq 75); do [ -s "$work/received" ] && return; sleep 2; done
-            sudo wedgetail-agent status; cat "$work/mock.log"; echo "nothing received: $1"; exit 1
-          }
-          # Not a real token: the mock accepts any wge_ bearer.
-          token="wge_0123456789az_$(printf 'A%.0s' $(seq 43))"
-          sudo installer -pkg "$RUNNER_TEMP/wedgetail-agent-0.1.0-universal.pkg" -target /
-          printf '[agent]\nendpoint = "https://localhost:8443"\npresets = []\n' | sudo tee "/Library/Application Support/Wedgetail/agent.toml" >/dev/null
-          printf '%s' "$token" | sudo wedgetail-agent enrol --token-stdin
-          sudo launchctl bootstrap system /Library/LaunchDaemons/au.com.yumait.wedgetail-agent.plist
-          wait_received 'from 0.1.0'
-          sudo installer -pkg "$RUNNER_TEMP/new.pkg" -target /
-          sleep 10
-          # To macOS an unsigned upgrade is another program, which may not read the credential. The
-          # agent has to say so, and enrolling again has to work.
-          sudo wedgetail-agent status | tee "$work/status"
-          if ! grep -Eq '^credential: +stored in ' "$work/status"; then
-            grep -q 'stored by another build' "$work/status"
-            grep -q 'enrol --force' "$work/status"
-          fi
-          printf '%s' "$token" | sudo wedgetail-agent enrol --force --token-stdin
-          sudo wedgetail-agent status | grep -E '^credential: +stored in '
-          wait_received 'after enrolling again'
-          sudo packaging/macos/uninstall.sh --purge
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.runner == 'macos-latest'
         with:

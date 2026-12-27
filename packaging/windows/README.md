@@ -66,8 +66,8 @@ The token is given to `wedgetail-agent enrol --token-stdin` on standard input, b
 custom action running as LocalSystem after the files are installed:
 
 - `ENROLTOKEN` is a hidden property (`MsiHiddenProperties`) and the action that receives it
-  hides its data, so the installer log masks it. CI checks that the token is nowhere in a
-  verbose (`/l*v`) log.
+  hides its data, so the installer log masks it. `.github/scripts/windows-msi-properties.ps1`, run
+  by hand, checks that the token is nowhere in a verbose (`/l*v`) log.
 - It is never written to disk and never on the agent's command line or in its environment;
   the agent refuses tokens in arguments anyway.
 - When the host is already enrolled (`%ProgramData%\Wedgetail\state\credential.dpapi`

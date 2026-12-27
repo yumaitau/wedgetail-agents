@@ -154,11 +154,11 @@ to `/etc/systemd/system/wedgetail-agent.service.d/`.
 
 ## Tests
 
-The `ansible` job of CI runs `ansible-lint` (production profile) and then
-`.github/scripts/ansible-e2e.sh`, which runs `tests/test.yml` against an Ubuntu 24.04 host with the
-package CI built: a package with the wrong SHA-256 is refused, then install from a local "release"
+CI runs `ansible-lint` (production profile) in the `ansible` job. `.github/scripts/ansible-e2e.sh`
+is run by hand. It runs `tests/test.yml` against an Ubuntu 24.04 host with a locally built
+package: a package with the wrong SHA-256 is refused, then install from a local "release"
 URL, enrolment against the mock ingest endpoint (`.github/scripts/mock-ingest.py`),
 `wedgetail-agent status` and the service checked, two more runs with `changed=0` (release URL and
 controller file), then `state: absent` with purge, twice. Last, the published 0.1.0 is installed
 and enrolled, and upgraded to that package: it stays enrolled and goes on sending. The RHEL (dnf)
-path and cosign verification are not run automatically.
+path and cosign verification are not covered.

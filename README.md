@@ -64,7 +64,7 @@ each OS, rotation and revocation.
   in `ansible/roles` installs the package after checking it against `SHA256SUMS` (and cosign
   when present), writes `agent.toml` and `rules.d` from variables, enrols once with the token
   on standard input under `no_log`, and runs the service; `wedgetail_agent_state: absent`
-  removes it. Tested in CI against a real systemd host.
+  removes it. Tested against a real systemd host.
 - **Windows MSI** (Intune, Group Policy, msiexec): public properties `ENDPOINT`, `PRESETS`,
   `ENROLTOKEN` (hidden, given to `enrol` on standard input) and `ADD_EVENT_LOG_READERS`
   (default `1`), so no separate `agent.toml` is needed:
