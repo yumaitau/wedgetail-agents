@@ -962,20 +962,6 @@ fn validates_state_dir_limits_and_reports_all_problems_together() {
         "{err}"
     );
 
-    // Compressed batch limit cannot exceed the uncompressed limit, and max_event_bytes is bounded
-    // by both.
-    let err = parse_err(
-        "[limits]\nmax_batch_bytes = 65536\nmax_batch_uncompressed_bytes = 32768\nmax_event_bytes = 16384\n",
-    );
-    assert!(
-        err.contains("limits.max_batch_bytes (65536) must not exceed limits.max_batch_uncompressed_bytes (32768)"),
-        "{err}"
-    );
-    let err = parse_err(
-        "[limits]\nmax_batch_bytes = 16384\nmax_batch_uncompressed_bytes = 16384\nmax_event_bytes = 32768\n",
-    );
-    assert!(err.contains("limits.max_event_bytes"), "{err}");
-
     // journald matches are capped at 64.
     let many_matches: Vec<String> = (0..65)
         .map(|i| format!("\"SYSLOG_IDENTIFIER=s{i}\""))
@@ -1089,4 +1075,46 @@ fn proxy_setting() {
         .to_string();
     assert!(err.contains("user name or password"), "{err}");
     assert!(!err.contains("hunter2"), "{err}");
+}
+
+/// 0.1.0 accepted these, so an upgrade must not leave a host with an agent that will not start.
+#[test]
+fn a_limit_can_be_lowered_on_its_own() {
+    let limits = |text: &str| {
+        let config = parse_ok(&format!("[limits]\n{text}"));
+        (config.limits, config.warnings)
+    };
+    let (l, warnings) = limits("max_batch_uncompressed_bytes = 524288\n");
+    assert_eq!((l.max_batch_bytes, l.max_event_bytes), (1_048_576, 262_144));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // One event, with its newline, has to fit in a request.
+    for (text, most) in [
+        ("max_batch_uncompressed_bytes = 65536\n", 65_535),
+        ("max_batch_bytes = 65536\n", 65_536),
+        (
+            "max_batch_bytes = 16384\nmax_batch_uncompressed_bytes = 16384\nmax_event_bytes = 32768\n",
+            16_383,
+        ),
+    ] {
+        let (l, warnings) = limits(text);
+        assert_eq!(l.max_event_bytes, most, "{text}");
+        assert!(
+            warnings.len() == 1 && warnings[0].contains(&format!("using {most}")),
+            "{warnings:?}"
+        );
+    }
+    // Out of range is still an error.
+    let err = parse_err("[limits]\nmax_batch_bytes = 65536\nmax_event_bytes = 2000000\n");
+    assert!(
+        err.contains("limits.max_event_bytes must be between"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_endpoint_host_may_have_an_underscore() {
+    for host in ["ingest_dev.example.com", "_ingest.internal", "ingest_"] {
+        let text = format!("[agent]\nendpoint = \"https://{host}:8443\"\npresets = []\n");
+        load_text(&text).unwrap_or_else(|e| panic!("{e}"));
+    }
 }

@@ -1085,7 +1085,7 @@ impl AgentConfig {
             }
             (None, None) => BufferConfig::default(),
         };
-        let limits = file.limits.map_or_else(Limits::default, |l| {
+        let mut limits = file.limits.map_or_else(Limits::default, |l| {
             lines.limits = line(l.span());
             l.into_inner()
         });
@@ -1113,6 +1113,21 @@ impl AgentConfig {
             m.into_inner()
         });
 
+        let mut warnings = Vec::new();
+        // An event and its newline have to fit in a request. Lowering one of the other limits is
+        // no reason to refuse the file; what is out of range by itself is left for `validate`.
+        let most = limits
+            .max_batch_bytes
+            .min(limits.max_batch_uncompressed_bytes.saturating_sub(1))
+            .max(1024);
+        if (most + 1..=SERVER_MAX_BODY_BYTES).contains(&limits.max_event_bytes) {
+            warnings.push(format!(
+                "limits.max_event_bytes ({}) is more than one request may hold; using {most}, and longer events are cut to fit",
+                limits.max_event_bytes
+            ));
+            limits.max_event_bytes = most;
+        }
+
         Some(Self {
             endpoint,
             proxy,
@@ -1126,7 +1141,7 @@ impl AgentConfig {
             disable_rules,
             max_open_files,
             config_dir: None,
-            warnings: Vec::new(),
+            warnings,
             lines,
         })
     }
@@ -1176,10 +1191,6 @@ impl AgentConfig {
             );
         }
         let l = &self.limits;
-        let max_event_ceiling = l
-            .max_batch_bytes
-            .min(l.max_batch_uncompressed_bytes)
-            .clamp(1024, SERVER_MAX_BODY_BYTES);
         let checks = [
             (
                 "limits.max_batch_bytes",
@@ -1209,23 +1220,13 @@ impl AgentConfig {
                 "limits.max_event_bytes",
                 l.max_event_bytes,
                 1024,
-                max_event_ceiling,
+                SERVER_MAX_BODY_BYTES,
             ),
         ];
         for (name, value, min, max) in checks {
             if let Err(e) = check_range(name, value, min, max) {
                 problems.at(file, self.lines.limits, e);
             }
-        }
-        if l.max_batch_bytes > l.max_batch_uncompressed_bytes {
-            problems.at(
-                file,
-                self.lines.limits,
-                format!(
-                    "limits.max_batch_bytes ({}) must not exceed limits.max_batch_uncompressed_bytes ({})",
-                    l.max_batch_bytes, l.max_batch_uncompressed_bytes
-                ),
-            );
         }
         if let Err(e) = check_range("heartbeat.interval_s", self.heartbeat.interval_s, 10, 3600) {
             problems.at(file, self.lines.heartbeat, e);
@@ -1427,7 +1428,9 @@ fn valid_authority(authority: &str) -> bool {
     true
 }
 
+/// A host name as DNS and TLS accept it, underscores included.
 fn is_valid_host(host: &str) -> bool {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let trimmed = host.strip_suffix('.').unwrap_or(host);
     if trimmed.is_empty() || trimmed.len() > 253 {
         return false;
@@ -1435,11 +1438,9 @@ fn is_valid_host(host: &str) -> bool {
     trimmed.split('.').all(|label| {
         let bytes = label.as_bytes();
         (1..=63).contains(&bytes.len())
-            && bytes[0].is_ascii_alphanumeric()
-            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
-            && bytes
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            && word(bytes[0])
+            && word(bytes[bytes.len() - 1])
+            && bytes.iter().all(|&b| word(b) || b == b'-')
     })
 }
 

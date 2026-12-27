@@ -13,6 +13,10 @@ soon as you can: 0.1.0 has a security problem on both.
 systems, so events written during the upgrade are collected once. Linux and Windows hosts stay
 enrolled. **Macs have to be enrolled again** (see [macOS](#macos)).
 
+A `state_dir` that is not an absolute path, or has `.` or `..` in it, is no longer accepted. The
+agent does not start with a configuration it refuses: if you set `state_dir`, look at it before you
+upgrade. `wedgetail-agent check-config` names any problem.
+
 Upgrade one host of each kind first, and look at `wedgetail-agent status`: the agent should be
 `running`, the credential `stored`, and `last sent` recent.
 
