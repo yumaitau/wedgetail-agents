@@ -396,6 +396,9 @@ All token values are strings exactly as `praudit -r` prints them (numbers in dec
   are identical in `log show` and `log stream`). Catch-up de-duplication stays active through
   a short post-`log show` grace window so delayed `log stream` flushes are not duplicated,
   while still pruning expired hashes first if a burst reaches the 50,000-entry safety cap.
+  `log stream` takes a second to deliver what processes that are already running log, so
+  `log show` is started 5 seconds after it, and events reach Wedgetail that much later after a
+  start. A new rule is caught up from the moment it started.
   While nothing matches, the checkpoint still moves forward every 5 minutes, so a rule that
   seldom matches catches up on the outage as well. The catch-up covers at most the last 24
   hours. `log stream` drops events when it is not read (900 of 2,500 arrived after 8 seconds),
@@ -471,8 +474,7 @@ started (`Unable to initialize qtn_proc`, during builds), which the log system h
 end; on build machines consider `disable_rules = ["macos-core.gatekeeper"]`. Without it the
 preset measured about 0.5 to 1% in total.
 
-Restarting the agent with saved checkpoints runs one `log show` per unified rule to catch up
-on the gap; after a 5 minute stop that cost about 6 s of CPU once (plus about 6 s in
+Starting the agent runs one `log show` per unified rule to catch up on the gap; after a 5 minute stop that cost about 6 s of CPU once (plus about 6 s in
 `diagnosticd`).
 
 Six `log stream` processes is a deliberate trade: merging them into one would not lower CPU

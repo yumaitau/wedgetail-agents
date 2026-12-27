@@ -2,10 +2,12 @@
 //!
 //! `log stream` cannot start in the past, so the checkpoint is the newest event time sent plus
 //! hashes of the events in a short window before it. On restart the collector starts the
-//! stream first, then catches up with `log show --start <checkpoint - overlap>`, and drops
-//! events whose hash it has already seen. The catch-up is capped at [`MAX_CATCH_UP_US`]. While
-//! nothing matches, the checkpoint still moves forward every [`IDLE_CHECKPOINT`], so after a
-//! restart a rule that seldom matches reads the outage and not the days before it.
+//! stream first, then catches up with `log show --start <checkpoint - overlap>` once the stream
+//! has had time to begin delivering, and drops events whose hash it has already seen. Without a
+//! checkpoint it catches up on the time since it started. The catch-up is capped at
+//! [`MAX_CATCH_UP_US`]. While nothing matches, the checkpoint still moves forward every
+//! [`IDLE_CHECKPOINT`], so after a restart a rule that seldom matches reads the outage and not
+//! the days before it.
 //!
 //! `log stream` does not wait for a reader that falls behind, it drops events without a word. So
 //! it is read into memory during a catch-up, and when it may have gone unread for too long all
@@ -162,6 +164,15 @@ pub struct Dedupe {
 }
 
 impl Dedupe {
+    /// Without a checkpoint: from `now_us` on.
+    pub fn starting_at(now_us: u64) -> Self {
+        Self {
+            watermark_us: now_us,
+            resume_from_us: now_us,
+            ..Self::default()
+        }
+    }
+
     pub fn from_checkpoint(checkpoint: Option<&Checkpoint>) -> Self {
         let mut d = Self::default();
         if let Some(Checkpoint::MacosUnified { ts, seen }) = checkpoint
@@ -280,6 +291,7 @@ mod collector {
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use agent_config::LogLevel;
@@ -301,6 +313,10 @@ mod collector {
     const HOLD_INTERVAL: Duration = Duration::from_millis(50);
     /// Most live events kept in memory during a catch-up, in bytes.
     const MAX_HELD_BYTES: usize = 8 * 1024 * 1024;
+    /// How long the live stream runs before the catch-up is read. It takes a second to deliver
+    /// what processes already running log (macOS 26), and what they log until then must be in
+    /// the catch-up.
+    const STREAM_SETTLE: Duration = Duration::from_secs(5);
     /// Longest pause between two polls, as when the disk buffer cannot be written, after which
     /// the stream may have dropped events.
     const MAX_UNREAD: Duration = Duration::from_secs(3);
@@ -312,10 +328,14 @@ mod collector {
         level: LogLevel,
         pub(crate) dedupe: Dedupe,
         stream: Option<LineProcess>,
+        /// When to start the catch-up, and where from.
+        catch_up_due: Option<(Instant, u64)>,
         catch_up: Option<LineProcess>,
         catch_up_ended: Option<Instant>,
         started_us: u64,
         next_idle_checkpoint: Instant,
+        /// There is no checkpoint yet: save where this start began.
+        first_checkpoint: bool,
         /// Live events read during a catch-up, for when it is done.
         held: VecDeque<Line>,
         held_bytes: usize,
@@ -323,6 +343,7 @@ mod collector {
         fell_behind: bool,
         last_poll: Instant,
         log: PathBuf,
+        settle: Duration,
     }
 
     impl UnifiedLog {
@@ -333,21 +354,25 @@ mod collector {
                 level,
                 dedupe: Dedupe::default(),
                 stream: None,
+                catch_up_due: None,
                 catch_up: None,
                 catch_up_ended: None,
                 started_us: 0,
                 next_idle_checkpoint: Instant::now(),
+                first_checkpoint: false,
                 held: VecDeque::new(),
                 held_bytes: 0,
                 fell_behind: false,
                 last_poll: Instant::now(),
                 log: PathBuf::from(LOG),
+                settle: STREAM_SETTLE,
             }
         }
 
         #[cfg(test)]
-        pub(crate) fn with_log(mut self, log: PathBuf) -> Self {
+        pub(crate) fn with_log(mut self, log: PathBuf, settle: Duration) -> Self {
             self.log = log;
+            self.settle = settle;
             self
         }
 
@@ -357,22 +382,29 @@ mod collector {
             self.last_poll -= pause;
         }
 
-        /// Take what the live stream has, without waiting.
-        fn hold_stream(&mut self) {
+        /// Take what the live stream has, without waiting. An error if it has exited.
+        fn hold_stream(&mut self) -> Result<(), CollectorError> {
             let Some(stream) = &mut self.stream else {
-                return;
+                return Ok(());
             };
             while !self.fell_behind {
-                match stream.try_recv() {
-                    Ok(Some(line)) => {
-                        self.held_bytes += line.bytes.len();
-                        self.held.push_back(line);
-                        self.fell_behind = self.held_bytes >= MAX_HELD_BYTES;
-                    }
-                    // If it has exited, that is reported once the catch-up is done.
-                    Ok(None) | Err(_) => break,
-                }
+                let Some(line) = stream.try_recv()? else {
+                    break;
+                };
+                self.held_bytes += line.bytes.len();
+                self.held.push_back(line);
+                self.fell_behind = self.held_bytes >= MAX_HELD_BYTES;
             }
+            Ok(())
+        }
+
+        fn start_catch_up(&mut self, from_us: u64) -> Result<(), CollectorError> {
+            let start = log_show_start(from_us);
+            let mut args = vec!["show"];
+            args.extend(show_level_flags(self.level));
+            args.extend(["--start", &start]);
+            self.catch_up = Some(LineProcess::spawn(self.command(&args))?);
+            Ok(())
         }
 
         fn command(&self, args: &[&str]) -> Command {
@@ -399,24 +431,23 @@ mod collector {
             self.fell_behind = false;
             self.dedupe = Dedupe::from_checkpoint(checkpoint.as_ref());
             self.started_us = time::now_us();
-            // Without a checkpoint, save one as soon as the stream runs.
-            self.next_idle_checkpoint = Instant::now();
-            if checkpoint.is_some() {
-                self.next_idle_checkpoint += IDLE_CHECKPOINT;
-            }
+            self.next_idle_checkpoint = Instant::now() + IDLE_CHECKPOINT;
             // Stream first so nothing falls between the end of the catch-up and the stream.
-            // Keep it local until catch-up also spawns so a failure kills `stream` immediately.
-            let stream =
-                LineProcess::spawn(self.command(&["stream", "--level", self.level.name()]))?;
-            if let Some(from) = self.dedupe.catch_up_from(time::now_us()) {
-                let start = log_show_start(from);
-                let mut args = vec!["show"];
-                args.extend(show_level_flags(self.level));
-                args.extend(["--start", &start]);
-                self.catch_up = Some(LineProcess::spawn(self.command(&args))?);
-                self.dedupe.catching_up = true;
+            self.stream = Some(LineProcess::spawn(self.command(&[
+                "stream",
+                "--level",
+                self.level.name(),
+            ]))?);
+            let from = self.dedupe.catch_up_from(self.started_us);
+            self.first_checkpoint = from.is_none();
+            if self.first_checkpoint {
+                self.dedupe = Dedupe::starting_at(self.started_us);
             }
-            self.stream = Some(stream);
+            self.dedupe.catching_up = true;
+            self.catch_up_due = Some((
+                Instant::now() + self.settle,
+                from.unwrap_or(self.started_us),
+            ));
             self.last_poll = Instant::now();
             Ok(())
         }
@@ -442,8 +473,22 @@ mod collector {
             let mut bytes = 0;
             let mut drained = false;
             while events.len() < max_events && bytes < MAX_POLL_BYTES {
+                if let Some((at, from_us)) = self.catch_up_due {
+                    self.hold_stream()?;
+                    let now = Instant::now();
+                    if now >= at {
+                        self.start_catch_up(from_us)?;
+                        self.catch_up_due = None;
+                    } else if now >= deadline {
+                        break;
+                    } else {
+                        thread::sleep(HOLD_INTERVAL.min(at - now).min(deadline - now));
+                    }
+                    continue;
+                }
                 if self.catch_up.is_some() {
-                    self.hold_stream();
+                    // If the stream has exited, that is reported once the catch-up is done.
+                    let _ = self.hold_stream();
                 }
                 let (line, from_catch_up) = if let Some(show) = &mut self.catch_up {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -540,7 +585,9 @@ mod collector {
                     .advance_while_idle(time::now_us(), self.started_us);
                 self.next_idle_checkpoint = Instant::now() + IDLE_CHECKPOINT;
             }
-            let checkpoint = (idle || !events.is_empty()).then(|| self.dedupe.checkpoint());
+            let first = std::mem::take(&mut self.first_checkpoint);
+            let checkpoint =
+                (first || idle || !events.is_empty()).then(|| self.dedupe.checkpoint());
             Ok(Batch { events, checkpoint })
         }
     }
@@ -851,6 +898,42 @@ mod os_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `log stream` delivers nothing for its first second, so `log show` must not be done by then.
+    #[test]
+    fn events_from_while_the_stream_starts_are_caught_up() {
+        for (name, checkpoint) in [
+            ("attach-new", None),
+            (
+                "attach-resumed",
+                Some(Checkpoint::MacosUnified {
+                    ts: crate::time::format_rfc3339_us(1_792_569_590_000_000),
+                    seen: vec![],
+                }),
+            ),
+        ] {
+            let (dir, log) = script(
+                name,
+                r#"[ "$1" = stream ] && exec sleep 60
+cat "${0%/*}/events" 2>/dev/null"#,
+            );
+            let template = EventTemplate::new("t", "macos.unified", None, &BTreeMap::new());
+            let mut c = UnifiedLog::new(template, None, LogLevel::Default)
+                .with_log(log, Duration::from_millis(1500));
+            c.start(checkpoint).expect("start");
+            // Held from the start, so that stopping now does not lose what is still to be read.
+            let first = c.poll(10, Duration::from_millis(500)).expect("poll");
+            assert_eq!(first.checkpoint.is_some(), name == "attach-new");
+            let event = format!(
+                r#"{{"timestamp":"{}","eventType":"logEvent","machTimestamp":1,"eventMessage":"missed one"}}"#,
+                crate::time::format_rfc3339_us(crate::time::now_us())
+            );
+            std::fs::write(dir.join("events"), event + "\n").expect("events");
+            assert_eq!(read_all(&mut c, 1), (0, 1, None), "{name}");
+            drop(c);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Memory is bounded. What did not fit is read again from the checkpoint.
     #[test]
     fn a_flood_while_catching_up_starts_again_from_the_checkpoint() {
@@ -906,35 +989,41 @@ mod os_tests {
     /// A started collector with a stand-in for `log`: `stream` has `lines` events at once, and
     /// `show` one, for which it takes until `stream` has got rid of all of its own, or 5 seconds.
     fn stand_in(name: &str, lines: usize, size: usize) -> (PathBuf, UnifiedLog) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("wt-log-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let script = format!(
-            r#"#!/bin/sh
+        let body = format!(
+            r#"dir="${{0%/*}}"
 line() {{ echo '{{"timestamp":"2026-10-21 08:00:00.000000+0000","eventType":"logEvent","machTimestamp":'$1',"eventMessage":"'$2' {pad}"}}'; }}
 if [ "$1" = stream ]; then
     i=0; while [ $i -lt {lines} ]; do line $i live; i=$((i + 1)); done
-    touch '{dir}/delivered'; exec sleep 60
+    touch "$dir/delivered"; exec sleep 60
 fi
-i=0; while [ ! -e '{dir}/delivered' ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-[ -e '{dir}/delivered' ] && touch '{dir}/never-blocked'
+i=0; while [ ! -e "$dir/delivered" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+[ -e "$dir/delivered" ] && touch "$dir/never-blocked"
 line 999999 missed
 "#,
             pad = "x".repeat(size),
-            dir = dir.display()
         );
-        let log = dir.join("log");
-        std::fs::write(&log, script).expect("script");
-        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (dir, log) = script(name, &body);
         let template = EventTemplate::new("t", "macos.unified", None, &BTreeMap::new());
-        let mut c = UnifiedLog::new(template, None, LogLevel::Default).with_log(log);
+        let mut c =
+            UnifiedLog::new(template, None, LogLevel::Default).with_log(log, Duration::ZERO);
         c.start(Some(Checkpoint::MacosUnified {
             ts: crate::time::format_rfc3339_us(1_792_569_590_000_000),
             seen: vec![],
         }))
         .expect("start");
         (dir, c)
+    }
+
+    /// An executable shell script named `log` in a new directory.
+    fn script(name: &str, body: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("wt-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let log = dir.join("log");
+        std::fs::write(&log, format!("#!/bin/sh\n{body}\n")).expect("script");
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        (dir, log)
     }
 
     /// The first event of a rule that seldom matches may come while the agent is stopped.
@@ -974,7 +1063,6 @@ line 999999 missed
         let predicate = format!("eventMessage CONTAINS \"{token}\"");
         let mut c = UnifiedLog::new(template.clone(), Some(predicate.clone()), LogLevel::Info);
         c.start(None).expect("start");
-        std::thread::sleep(Duration::from_secs(2));
         let logger = |m: &str| {
             Command::new("/usr/bin/logger")
                 .arg(m)

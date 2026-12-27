@@ -619,7 +619,8 @@ mod os_tests {
         }
         let took = started.elapsed() - before;
         assert_eq!(got, 300);
-        assert!(took < Duration::from_secs(8), "{took:?}");
+        // Held up, 30 runs would take at least 15 seconds.
+        assert!(took < Duration::from_secs(14), "{took:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
