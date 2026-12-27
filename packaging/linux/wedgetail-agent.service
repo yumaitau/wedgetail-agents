@@ -15,11 +15,11 @@ Restart=on-failure
 RestartSec=10s
 TimeoutStopSec=30s
 
-# Dedicated unprivileged user (created by the package). adm reads /var/log/*.log,
-# systemd-journal reads the journal.
+# Dedicated unprivileged user (created by the package). The package adds it to adm, which reads
+# /var/log/*.log, and systemd-journal, which reads the journal, where they exist. They are not
+# named here: systemd does not start a service that names a group the host does not have.
 User=wedgetail-agent
 Group=wedgetail-agent
-SupplementaryGroups=adm systemd-journal
 UMask=0077
 
 # State (disk buffer, checkpoints, status, credential) is the only writable path.

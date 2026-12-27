@@ -123,6 +123,11 @@ jobs:
           sudo systemctl start wedgetail-agent
           sleep 8
           systemctl is-active wedgetail-agent
+          # The service has the groups the package gave its user.
+          pid=$(systemctl show -p MainPID --value wedgetail-agent)
+          for group in adm systemd-journal; do
+            grep '^Groups:' "/proc/$pid/status" | grep -qw "$(getent group "$group" | cut -d: -f3)"
+          done
           sudo journalctl -u wedgetail-agent --no-pager | tail -n 20
           sudo wedgetail-agent status
           sudo wedgetail-agent status --json | grep -q '"state": "running"'
@@ -145,6 +150,16 @@ jobs:
           if id wedgetail-agent 2>/dev/null; then echo "user not removed"; exit 1; fi
           test ! -e /var/lib/wedgetail-agent
           test ! -e /usr/bin/wedgetail-agent
+          # Not every distribution has an adm group.
+          sudo groupdel adm
+          sudo dpkg -i dist/*.deb
+          printf 'endpoint = "https://ingest.example.invalid"\n' \
+            | sudo tee /etc/wedgetail-agent/agent.toml >/dev/null
+          sudo systemctl start wedgetail-agent
+          sleep 8
+          systemctl is-active wedgetail-agent
+          sudo wedgetail-agent status --json | grep -q '"state": "running"'
+          sudo dpkg --purge wedgetail-agent
       - name: Install and erase the .rpm (RHEL 9 UBI container)
         run: |
           docker run --rm -v "$PWD/dist:/dist:ro" registry.access.redhat.com/ubi9/ubi:latest bash -euxc '

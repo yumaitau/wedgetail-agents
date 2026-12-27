@@ -317,8 +317,8 @@ minute.
 
 ## Permissions
 
-The packaged service runs as `wedgetail-agent` with the `adm` and `systemd-journal` groups
-and no capabilities. That reads:
+The packaged service runs as `wedgetail-agent` with no capabilities. The package adds that user
+to the `adm` and `systemd-journal` groups, where the distribution has them. That reads:
 
 - the journal (`systemd-journal`): every `.journald`, kernel, timer, firewall and container
   rule;
