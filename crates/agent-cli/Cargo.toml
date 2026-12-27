@@ -51,11 +51,12 @@ section = "admin"
 priority = "optional"
 depends = ""
 maintainer-scripts = "../../packaging/linux/scripts/"
-conf-files = ["/etc/wedgetail-agent/agent.toml"]
+# agent.toml is not a conffile: every host edits it, so dpkg would ask about it whenever the one we
+# ship changes, and an unattended upgrade would fail. postinst copies it where there is none.
 assets = [
     ["target/release/wedgetail-agent", "usr/bin/", "755"],
     ["../../packaging/linux/wedgetail-agent.service", "lib/systemd/system/", "644"],
-    ["../../packaging/common/agent.toml", "etc/wedgetail-agent/agent.toml", "640"],
+    ["../../packaging/common/agent.toml", "usr/share/wedgetail-agent/agent.toml", "644"],
     ["../../README.md", "usr/share/doc/wedgetail-agent/", "644"],
 ]
 

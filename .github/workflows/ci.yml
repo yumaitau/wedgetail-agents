@@ -158,6 +158,38 @@ jobs:
           sudo dpkg --purge wedgetail-agent
           sudo auditctl -D
           sudo apt-get purge -y auditd
+      - name: Upgrade a running 0.1.0
+        run: |
+          set -x
+          old="wedgetail-agent_0.1.0-1_$(dpkg --print-architecture).deb"
+          cat > "$RUNNER_TEMP/sums" <<'SUMS'
+          8cfa33807c11e415e69e57a027911030688e58bca480082c9d9d1ec053a60b3a  wedgetail-agent_0.1.0-1_amd64.deb
+          6976ea153d7498afd2a57b6aec439e246b9e8e5c3b80ad69f3010353f7025524  wedgetail-agent_0.1.0-1_arm64.deb
+          SUMS
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/$old" "https://github.com/yumaitau/wedgetail-agents/releases/download/v0.1.0/$old"
+          (cd "$RUNNER_TEMP" && sha256sum -c --ignore-missing sums)
+          sudo dpkg -i "$RUNNER_TEMP/$old"
+          log=/var/log/wt-upgrade.log
+          printf 'endpoint = "https://ingest.example.invalid"\n[[rule]]\nid = "upgrade"\ntype = "file"\npaths = ["%s"]\nstart_at = "beginning"\n' "$log" \
+            | sudo tee /etc/wedgetail-agent/agent.toml >/dev/null
+          echo one | sudo tee "$log" >/dev/null
+          sudo systemctl start wedgetail-agent
+          sleep 8
+          before=$(systemctl show -p MainPID --value wedgetail-agent)
+          # Unattended: nobody is there to answer a question about agent.toml.
+          sudo dpkg -i dist/*.deb </dev/null
+          echo two | sudo tee -a "$log" >/dev/null
+          sleep 8
+          systemctl is-active wedgetail-agent
+          test "$(systemctl show -p MainPID --value wedgetail-agent)" != "$before"
+          cmp /usr/bin/wedgetail-agent "target/${{ matrix.target }}/release/wedgetail-agent"
+          sudo grep -q wt-upgrade /etc/wedgetail-agent/agent.toml
+          # It goes on from where 0.1.0 was.
+          sudo sh -c 'cat /var/lib/wedgetail-agent/buffer/*.seg' | python3 .github/scripts/buffered.py upgrade | tee bodies
+          test "$(tr '\n' ' ' < bodies)" = "one two "
+          sudo dpkg --purge wedgetail-agent
+          test ! -e /etc/wedgetail-agent
+          sudo rm "$log"
       - name: Install, start, stop and purge the .deb (Ubuntu 24.04 runner)
         run: |
           set -x
@@ -444,6 +476,47 @@ jobs:
           if ($p.ExitCode -ne 0) { Get-Content uninstall.log -Tail 50; throw "uninstall failed: $($p.ExitCode)" }
           if (Get-Service WedgetailAgent -ErrorAction SilentlyContinue) { throw "service still installed" }
           if (Test-Path "$env:ProgramFiles\Wedgetail Agent\wedgetail-agent.exe") { throw "binary still installed" }
+      - name: Upgrade a running 0.1.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./acl.ps1
+          $data = "$env:ProgramData\Wedgetail"
+          Remove-Item $data -Recurse -Force
+          $old = "$env:RUNNER_TEMP\wedgetail-agent-0.1.0-x86_64.msi"
+          Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 5 -OutFile $old https://github.com/yumaitau/wedgetail-agents/releases/download/v0.1.0/wedgetail-agent-0.1.0-x86_64.msi
+          if ((Get-FileHash $old -Algorithm SHA256).Hash -ne 'e4abd2fa2d18312689158521a3a0c00cd1a7d6ecd0cdae453b00b7c5b92b5cc7') { throw 'not the published 0.1.0' }
+          function Install($msi, [string[]] $properties, $log) {
+            $p = Start-Process msiexec -ArgumentList (@('/i', $msi, '/qn', '/l*v', $log) + $properties) -Wait -PassThru
+            if ($p.ExitCode -ne 0) { Get-Content $log -Tail 50; throw "$msi failed: $($p.ExitCode)" }
+          }
+          Install $old @('ENDPOINT=https://ingest.example.invalid/', 'PRESETS=none') 'old.log'
+          if (-not (OthersCanChange $data)) { throw 'expected 0.1.0 to leave the folder open' }
+          $log = "$env:ProgramData\wt-upgrade.log"
+          Set-Content $log 'one'
+          New-Item -ItemType Directory "$data\rules.d" | Out-Null
+          Set-Content "$data\rules.d\upgrade.toml" "[[rule]]`nid = `"upgrade`"`ntype = `"file`"`npaths = ['$log']`nstart_at = `"beginning`"`n"
+          Restart-Service WedgetailAgent
+          Start-Sleep -Seconds 8
+          Install 'upgrade\wedgetail-agent-x86_64.msi' @() 'from-old.log'
+          Add-Content $log 'two'
+          Start-Sleep -Seconds 10
+          $service = Get-Service WedgetailAgent
+          if ($service.Status -ne 'Running') { throw "the upgrade left the service $($service.Status)" }
+          foreach ($name in '', 'agent.toml', 'rules.d', 'rules.d\upgrade.toml') {
+            $others = OthersCanChange (Join-Path $data $name)
+            if ($others) { throw "after the upgrade Wedgetail\${name} can be changed by $others" }
+          }
+          # It goes on from where 0.1.0 was.
+          $text = foreach ($segment in Get-ChildItem "$data\state\buffer" -Filter *.seg) {
+            $file = [IO.File]::Open($segment.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+            try { [IO.StreamReader]::new($file).ReadToEnd() } finally { $file.Dispose() }
+          }
+          $bodies = [regex]::Matches(-join $text, '"rule_id":"upgrade","ts":"[^"]*","body":"([^"]*)"') | ForEach-Object { $_.Groups[1].Value }
+          Write-Host "collected: $bodies"
+          if ("$bodies" -ne 'one two') { throw 'not collected once each' }
+          $p = Start-Process msiexec -ArgumentList '/x', 'upgrade\wedgetail-agent-x86_64.msi', '/qn' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-msi-${{ matrix.runner }}
@@ -593,6 +666,36 @@ jobs:
           sudo packaging/macos/uninstall.sh --purge
           test ! -e /usr/local/bin/wedgetail-agent -a ! -L /usr/local/bin/wedgetail-agent
           test ! -e "$program"
+      - name: Upgrade a running 0.1.0
+        run: |
+          set -x
+          old=wedgetail-agent-0.1.0-universal.pkg
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/$old" "https://github.com/yumaitau/wedgetail-agents/releases/download/v0.1.0/$old"
+          echo "4648ef1cff3c5d64545570c59fa7429d776906bc5d5403179136e27f02609559  $RUNNER_TEMP/$old" | shasum -a 256 -c
+          sudo installer -pkg "$RUNNER_TEMP/$old" -target /
+          dir="/Library/Application Support/Wedgetail"
+          plist=/Library/LaunchDaemons/au.com.yumait.wedgetail-agent.plist
+          log=/var/log/wt-upgrade.log
+          printf '[agent]\nendpoint = "https://ingest.example.invalid"\npresets = []\n[[rule]]\nid = "upgrade"\ntype = "file"\npaths = ["%s"]\nstart_at = "beginning"\n' "$log" \
+            | sudo tee "$dir/agent.toml" >/dev/null
+          echo one | sudo tee "$log" >/dev/null
+          sudo launchctl bootstrap system "$plist"
+          sleep 10
+          packaging/macos/build-pkg.sh 0.1.1 \
+            target/aarch64-apple-darwin/release/wedgetail-agent \
+            target/x86_64-apple-darwin/release/wedgetail-agent "$RUNNER_TEMP/new.pkg"
+          sudo installer -pkg "$RUNNER_TEMP/new.pkg" -target /
+          echo two | sudo tee -a "$log" >/dev/null
+          sleep 10
+          sudo launchctl print system/au.com.yumait.wedgetail-agent | tee job
+          grep -q 'state = running' job
+          grep -qF "program = $dir/bin/wedgetail-agent" job
+          test "$(readlink /usr/local/bin/wedgetail-agent)" = "$dir/bin/wedgetail-agent"
+          sudo grep -q wt-upgrade "$dir/agent.toml"
+          sudo sh -c "cat '$dir/state/buffer/'*.seg" | python3 .github/scripts/buffered.py upgrade | tee bodies
+          test "$(tr '\n' ' ' < bodies)" = "one two "
+          sudo packaging/macos/uninstall.sh --purge
+          sudo rm "$log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.runner == 'macos-latest'
         with:

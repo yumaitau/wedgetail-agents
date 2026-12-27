@@ -1,5 +1,5 @@
 #!/bin/sh
-# On purge (deb) remove state and the service user. RPM erase keeps state like the deb
+# On purge (deb) remove agent.toml, state and the service user, but not your rules.d files. RPM erase keeps state like the deb
 # "remove" does; delete /var/lib/wedgetail-agent by hand if wanted.
 set -e
 if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
@@ -7,6 +7,10 @@ if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
 fi
 if [ "$1" = "purge" ]; then
     rm -rf /var/lib/wedgetail-agent
+    rm -f /etc/wedgetail-agent/agent.toml
+    for dir in /etc/wedgetail-agent/rules.d /etc/wedgetail-agent; do
+        if [ -d "$dir" ]; then rmdir --ignore-fail-on-non-empty "$dir"; fi
+    done
     if getent passwd wedgetail-agent >/dev/null; then
         userdel wedgetail-agent || true
     fi
