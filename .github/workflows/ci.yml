@@ -747,9 +747,11 @@ jobs:
           openssl req -x509 -new -newkey rsa:2048 -nodes -keyout "$work/ca.key" -out "$work/ca.pem" -days 2 -config "$work/ca.cnf"
           openssl req -new -newkey rsa:2048 -nodes -keyout "$work/leaf.key" -out "$work/leaf.csr" -config "$work/leaf.cnf"
           openssl x509 -req -in "$work/leaf.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial -out "$work/leaf.pem" -days 2 -extfile "$work/leaf.cnf" -extensions ext
-          # The runner is thrown away: trust the test root without asking anyone.
-          sudo security authorizationdb write com.apple.trust-settings.admin allow
-          sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$work/ca.pem"
+          # The runner is thrown away: trust the test root, for everyone or else for root, which the
+          # agent runs as. There is no one to answer a prompt, so do not wait for long.
+          trust() { sudo -H perl -e 'alarm 60; exec @ARGV' security add-trusted-cert "$@" -r trustRoot -k /Library/Keychains/System.keychain "$work/ca.pem"; }
+          sudo security authorizationdb write com.apple.trust-settings.admin allow || true
+          trust -d || trust
           : > "$work/received"
           python3 .github/scripts/mock-ingest.py 8443 "$work/leaf.pem" "$work/leaf.key" "$work/received" 2> "$work/mock.log" &
           for _ in $(seq 60); do nc -z localhost 8443 && break; sleep 0.5; done
