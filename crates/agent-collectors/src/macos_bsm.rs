@@ -754,6 +754,7 @@ mod collector {
         }
 
         fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
+            self.rotation_drained = false;
             let text = crate::read_bounded(&self.event_file, MAX_EVENT_FILE_BYTES)
                 .map_err(|e| CollectorError(format!("{}: {e}", self.event_file.display())))?;
             self.table = EventTable::parse(&text);
@@ -790,6 +791,7 @@ mod collector {
             loop {
                 let progressed = self.read(max_events, &mut events)?;
                 if !events.is_empty() {
+                    self.rotation_drained = false;
                     break;
                 }
                 if progressed {

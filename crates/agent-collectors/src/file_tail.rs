@@ -232,6 +232,10 @@ pub struct FileTail {
     next_harvester: usize,
     retired: Retired,
     saved: BTreeMap<PathBuf, FilePosition>,
+    /// Last known positions for plain (non-glob) watched paths so a rotation window or temporary
+    /// absence does not erase the path from `checkpoints.json` and cause `start_at = "end"` to
+    /// skip a newly created file after a restart.
+    plain_positions: BTreeMap<PathBuf, FilePosition>,
     first_scan: bool,
     scan_interval: Duration,
     next_scan: Instant,
@@ -257,6 +261,8 @@ struct Harvester {
     /// Matched by the latest scan.
     seen: bool,
     closed: bool,
+    /// Closed due to an I/O error rather than draining to EOF after rotation/removal.
+    failed: bool,
     file: File,
     id: FileId,
     /// After the last complete line: the checkpoint offset without multiline.
@@ -363,6 +369,7 @@ impl FileTail {
             next_harvester: 0,
             retired: Retired::default(),
             saved: BTreeMap::new(),
+            plain_positions: BTreeMap::new(),
             first_scan: true,
             scan_interval,
             next_scan: Instant::now(),
@@ -373,8 +380,14 @@ impl FileTail {
         })
     }
 
+    fn is_plain_watch(&self, path: &Path) -> bool {
+        self.watches
+            .iter()
+            .any(|w| w.glob.is_none() && w.path == path)
+    }
+
     fn checkpoint(&self) -> Checkpoint {
-        let mut files = BTreeMap::new();
+        let mut files = self.plain_positions.clone();
         // Files still matched win when a rotated file shares their path.
         let ordered = self
             .harvesters
@@ -382,18 +395,12 @@ impl FileTail {
             .filter(|h| !h.seen)
             .chain(self.harvesters.iter().filter(|h| h.seen));
         for h in ordered {
-            let offset = h
-                .assembler
-                .as_ref()
-                .and_then(Assembler::pending_start)
-                .or_else(|| h.audit.as_ref().and_then(auditd::Assembler::pending_start))
-                .unwrap_or(h.offset);
             files.insert(
                 h.path.clone(),
                 FilePosition {
                     dev: h.id.0,
                     ino: h.id.1,
-                    offset,
+                    offset: h.checkpoint_offset(),
                 },
             );
         }
@@ -652,6 +659,7 @@ impl Harvester {
             path,
             seen: true,
             closed: false,
+            failed: false,
             id,
             file,
             offset,
@@ -665,6 +673,18 @@ impl Harvester {
             last_line: Instant::now(),
             _slot: slot,
         }
+    }
+
+    fn checkpoint_offset(&self) -> u64 {
+        self.assembler
+            .as_ref()
+            .and_then(Assembler::pending_start)
+            .or_else(|| {
+                self.audit
+                    .as_ref()
+                    .and_then(auditd::Assembler::pending_start)
+            })
+            .unwrap_or(self.offset)
     }
 
     /// Read complete lines until EOF or until `out` holds `max` lines. Returns true at EOF.
@@ -870,6 +890,12 @@ impl Collector for FileTail {
             Some(Checkpoint::File { files }) => files,
             _ => BTreeMap::new(),
         };
+        self.plain_positions = self
+            .saved
+            .iter()
+            .filter(|(p, _)| self.is_plain_watch(p))
+            .map(|(p, &pos)| (p.clone(), pos))
+            .collect();
         self.harvesters.clear();
         self.next_harvester = 0;
         self.retired.clear();
@@ -929,6 +955,7 @@ impl Collector for FileTail {
                             return Err(CollectorError(format!("{}: {e}", path.display())));
                         }
                         h.closed = true;
+                        h.failed = true;
                         failed_warnings.push((path.clone(), format!("{}: {e}", path.display())));
                     }
                     self.to_events(
@@ -947,8 +974,21 @@ impl Collector for FileTail {
                 }
             }
             for h in self.harvesters.iter().filter(|h| h.closed) {
-                log::info!("{} was rotated or removed; done with it", h.path.display());
-                self.retired.insert(h.id, h.offset, MAX_RETIRED);
+                let offset = h.checkpoint_offset();
+                if !h.failed {
+                    log::info!("{} was rotated or removed; done with it", h.path.display());
+                }
+                self.retired.insert(h.id, offset, MAX_RETIRED);
+                if self.is_plain_watch(&h.path) {
+                    self.plain_positions.insert(
+                        h.path.clone(),
+                        FilePosition {
+                            dev: h.id.0,
+                            ino: h.id.1,
+                            offset,
+                        },
+                    );
+                }
             }
             self.harvesters.retain(|h| !h.closed);
             if self.harvesters.is_empty() {

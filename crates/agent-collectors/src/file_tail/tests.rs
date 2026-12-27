@@ -764,3 +764,117 @@ fn utmp_rotation_and_resume_preserve_record_alignment() {
         .collect();
     assert_eq!(users, ["bob"]);
 }
+
+#[test]
+fn plain_path_checkpoint_survives_rotation_window_and_absent_sibling() {
+    let dir = Dir::new("plain-cp-rotate");
+    let a = dir.0.join("a.log");
+    let b = dir.0.join("b.log");
+    append(&a, "a1\n");
+    append(&b, "b1\n");
+
+    let spec = FileSpec::new(vec![a.clone(), b.clone()], StartAt::End);
+    let mut t = tail_spec(spec.clone(), CollectorEnv::default());
+    t.start(None).expect("start");
+    append(&a, "a2\n");
+    append(&b, "b2\n");
+    let batch = t.poll(100, Duration::ZERO).expect("poll 1");
+    assert_eq!(batch.events.len(), 2);
+
+    // Rotate a.log away without immediately creating its replacement; b.log keeps running.
+    std::fs::rename(&a, dir.0.join("a.log.1")).expect("rename a");
+    append(&b, "b3\n");
+    let batch = t.poll(100, Duration::ZERO).expect("poll 2");
+    assert_eq!(batch.events.len(), 1);
+    let cp = batch.checkpoint.expect("checkpoint");
+    match &cp {
+        Checkpoint::File { files } => {
+            assert!(files.contains_key(&a), "closed plain watch kept: {files:?}");
+            assert!(files.contains_key(&b), "active sibling kept: {files:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(t);
+
+    // While stopped, a brand-new a.log appears with lines, and b.log is temporarily absent.
+    append(&a, "a-new-1\na-new-2\n");
+    std::fs::rename(&b, dir.0.join("b.log.1")).expect("rename b");
+
+    let mut t2 = tail_spec(spec.clone(), CollectorEnv::default());
+    t2.start(Some(cp)).expect("restart 1");
+    let batch = t2.poll(100, Duration::ZERO).expect("poll 3");
+    let got: Vec<_> = batch
+        .events
+        .iter()
+        .filter_map(|e| e.body.as_deref())
+        .collect();
+    assert_eq!(got, ["a-new-1", "a-new-2"]);
+    // b.log's saved checkpoint must survive even while b.log is absent during restart 1.
+    let cp2 = batch.checkpoint.expect("checkpoint 2");
+    drop(t2);
+
+    // Now b.log is recreated before restart 2: start_at = "end" must read it from byte 0.
+    append(&b, "b-new-1\n");
+    let mut t3 = tail_spec(spec, CollectorEnv::default());
+    t3.start(Some(cp2)).expect("restart 2");
+    assert_eq!(bodies(&mut t3), ["b-new-1"]);
+}
+
+#[test]
+fn failed_harvester_retires_at_multiline_pending_start() {
+    let dir = Dir::new("failed-multiline-retire");
+    let path = dir.0.join("app.log");
+    let sibling = dir.0.join("other.log");
+    append(
+        &path,
+        "2026-10-21 ERROR first\n2026-10-21 INFO pending\n  detail\n",
+    );
+    append(&sibling, "2026-10-21 INFO sib1\n");
+
+    let mut spec = FileSpec::new(vec![path.clone(), sibling.clone()], StartAt::Beginning);
+    spec.multiline =
+        Some(toml::from_str("pattern = '^\\d{4}-'\nnegate = true").expect("multiline"));
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(None).expect("start");
+    let first = t.poll(100, Duration::ZERO).expect("poll 1");
+    let first_bodies: Vec<_> = first
+        .events
+        .iter()
+        .filter_map(|e| e.body.as_deref())
+        .collect();
+    assert_eq!(first_bodies, ["2026-10-21 ERROR first"]);
+
+    // Swap app.log's handle to a write-only descriptor so `read()` returns a real I/O error
+    // while the second multiline event is still buffered in the assembler.
+    let app_idx = t
+        .harvesters
+        .iter()
+        .position(|h| h.path == path)
+        .expect("app harvester");
+    let pending_start = "2026-10-21 ERROR first\n".len() as u64;
+    assert_eq!(t.harvesters[app_idx].checkpoint_offset(), pending_start);
+    assert!(t.harvesters[app_idx].offset > pending_start);
+    t.harvesters[app_idx].file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("write-only open");
+
+    // Multi-file isolation closes and retires app.log at pending_start while sibling keeps going.
+    append(&sibling, "2026-10-21 INFO sib2\n");
+    let batch = t.poll(100, Duration::ZERO).expect("poll isolates error");
+    let sib_bodies: Vec<_> = batch
+        .events
+        .iter()
+        .filter_map(|e| e.body.as_deref())
+        .collect();
+    assert_eq!(sib_bodies, ["2026-10-21 INFO sib1"]);
+    match batch.checkpoint.expect("checkpoint") {
+        Checkpoint::File { files } => assert_eq!(files[&path].offset, pending_start),
+        other => panic!("{other:?}"),
+    }
+
+    // Next scan reopens app.log from pending_start and completes the buffered multiline event.
+    append(&path, "2026-10-21 INFO done\n");
+    let resumed = bodies(&mut t);
+    assert_eq!(resumed, ["2026-10-21 INFO pending\n  detail"]);
+}

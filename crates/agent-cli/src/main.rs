@@ -616,8 +616,7 @@ fn status(config_path: &Path, explicit_config: bool, json: bool) -> Result<(), S
             path.display()
         )
     })?;
-    let mut s: Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut s = parse_status_json(&path, &text)?;
     let now_us = time::now_us();
     let windows = windows_checks(config.as_ref());
     if json {
@@ -651,6 +650,15 @@ fn read_status_file(path: &Path) -> std::io::Result<String> {
         return Err(std::io::Error::other("file is larger than 1 MiB"));
     }
     Ok(text)
+}
+
+fn parse_status_json(path: &Path, text: &str) -> Result<Value, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !value.is_object() {
+        return Err(format!("{}: expected a JSON object", path.display()));
+    }
+    Ok(value)
 }
 
 /// Returns how many seconds stale `status.json` is when `agent_state` is not `"stopped"` and
@@ -942,6 +950,12 @@ mod tests {
         assert!(
             huge_err.to_string().contains("larger than 1 MiB"),
             "{huge_err}"
+        );
+
+        let non_object = parse_status_json(Path::new("status.json"), "[]").expect_err("array");
+        assert!(
+            non_object.contains("expected a JSON object"),
+            "{non_object}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
