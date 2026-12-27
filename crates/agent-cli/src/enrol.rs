@@ -4,12 +4,10 @@
 //! echo, never from the command line (other users can see arguments in the process list, and
 //! they end up in shell history).
 
-use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use agent_core::credential::{CredentialStore, Secret, is_enrolment_token};
+use agent_core::credential::{self, CredentialStore, Secret, is_enrolment_token};
 use agent_core::enrolment::{ApiError, Client, EnrolRequest, EnrolmentInfo, now_s, rfc3339};
 use serde_json::{Value, json};
 
@@ -145,20 +143,10 @@ pub fn enrol(
 /// Fail before using the token if the state directory cannot be written (not root, or the
 /// agent is not installed).
 fn check_writable(state_dir: &Path) -> Result<(), String> {
-    static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let probe = state_dir.join(format!(".enrol-check.{}.{seq}", std::process::id()));
-    let res = match OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(file) => {
-            drop(file);
-            fs::remove_file(&probe)
-        }
-        Err(e) => Err(e),
-    };
-    res.map_err(|e| {
+    credential::check_writable(state_dir).map_err(|e| {
         format!(
             "cannot write to {} ({e}). Run enrol as root (sudo) or an elevated \
-             administrator, after installing the agent.",
+             administrator, after installing the agent, and with room on the disk.",
             state_dir.display()
         )
     })
@@ -305,6 +293,7 @@ pub fn format_status(e: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use agent_core::FileCredential;
+    use std::fs;
 
     use super::*;
 

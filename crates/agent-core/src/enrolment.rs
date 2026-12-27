@@ -14,7 +14,9 @@ use agent_collectors::time;
 use serde::{Deserialize, Serialize};
 
 use crate::backoff::{Backoff, parse_retry_after};
-use crate::credential::{CredentialStore, Secret, is_host_credential, write_private};
+use crate::credential::{
+    CredentialStore, Secret, check_writable, is_host_credential, write_private,
+};
 use crate::host::{self, HostInfo};
 use crate::shipper::http_agent;
 use crate::stop::Stop;
@@ -400,6 +402,18 @@ pub struct Rotator {
     /// Updated metadata waiting to be saved after a credential was already rotated and stored,
     /// so a transient disk error on `enrolment.json` does not trigger a second rotation.
     pending_info: Option<EnrolmentInfo>,
+    /// A new credential the store has not taken yet.
+    unstored: Option<Unstored>,
+}
+
+#[derive(Debug)]
+struct Unstored {
+    /// The credential it replaces.
+    old: Secret,
+    new: Secret,
+    /// As it is to be saved once the credential is stored.
+    info: EnrolmentInfo,
+    previous_valid_until: Option<String>,
 }
 
 impl Rotator {
@@ -416,6 +430,7 @@ impl Rotator {
             backoff: Backoff::new(opts.retry_base, opts.retry_cap),
             opts,
             pending_info: None,
+            unstored: None,
         })
     }
 
@@ -426,10 +441,48 @@ impl Rotator {
                 break;
             }
         }
+        // The last chance: the server will soon refuse the old one.
+        if let Some(unstored) = self.unstored.take() {
+            self.keep(unstored);
+        }
+    }
+
+    /// Store a new credential and what goes with it. Returns how long to wait before the next
+    /// check.
+    fn keep(&mut self, unstored: Unstored) -> Duration {
+        // `enrol --force` may have been run since. Its credential must not be replaced by one
+        // of the host this was before.
+        if let Ok(stored) = self.store.credential()
+            && stored.as_ref() != Some(&unstored.old)
+        {
+            log::info!("rotation: the credential was replaced in the meantime; keeping that one");
+            self.backoff.reset();
+            return self.opts.check_interval;
+        }
+        if let Err(e) = self.store.store(&unstored.new) {
+            // The old one works for a while longer. Asking for yet another would not help.
+            log::error!("rotation: cannot store the new credential, trying again: {e}");
+            self.unstored = Some(unstored);
+            return self.retry_delay(None);
+        }
+        log::info!(
+            "host credential rotated; the previous one is accepted until {}",
+            unstored.previous_valid_until.as_deref().unwrap_or("-")
+        );
+        if let Err(e) = unstored.info.save(&self.state_dir) {
+            log::error!("rotation: {e}");
+            self.pending_info = Some(unstored.info);
+            return self.retry_delay(None);
+        }
+        self.backoff.reset();
+        self.opts.check_interval
     }
 
     /// Rotate if due. Returns how long to wait before the next check.
     pub fn check(&mut self, now: u64) -> Duration {
+        if let Some(unstored) = self.unstored.take() {
+            return self.keep(unstored);
+        }
         if let Some(pending) = self.pending_info.take() {
             let superseded = matches!(
                 EnrolmentInfo::load(&self.state_dir),
@@ -476,26 +529,25 @@ impl Rotator {
                 return self.retry_delay(None);
             }
         };
+        // The server refuses the old credential a day after it gave out a new one. Without a
+        // place for the new one the host would lose its enrolment.
+        if let Err(e) = check_writable(&self.state_dir) {
+            log::error!(
+                "rotation: put off, as nothing can be written in {}: {e}",
+                self.state_dir.display()
+            );
+            return self.retry_delay(None);
+        }
         match self.client.rotate(&current) {
             Ok(rotated) => {
-                if let Err(e) = self.store.store(&rotated.credential) {
-                    // The old credential still works during the overlap window; try again.
-                    log::error!("rotation: cannot store the new credential: {e}");
-                    return self.retry_delay(None);
-                }
                 let mut info = info;
                 info.credential_issued_at = rfc3339(now);
-                if let Err(e) = info.save(&self.state_dir) {
-                    log::error!("rotation: {e}");
-                    self.pending_info = Some(info);
-                    return self.retry_delay(None);
-                }
-                log::info!(
-                    "host credential rotated; the previous one is accepted until {}",
-                    rotated.previous_valid_until.as_deref().unwrap_or("-")
-                );
-                self.backoff.reset();
-                self.opts.check_interval
+                self.keep(Unstored {
+                    old: current,
+                    new: rotated.credential,
+                    info,
+                    previous_valid_until: rotated.previous_valid_until,
+                })
             }
             Err(ApiError::Unauthorized) => {
                 log::error!(
@@ -857,6 +909,121 @@ mod tests {
         assert!(after >= Duration::from_secs(2), "{after:?}");
         assert_eq!(stored(&store), CRED_A);
         assert_eq!(server.requests().len(), 3);
+    }
+
+    /// A store that refuses to store for a while.
+    #[derive(Debug)]
+    struct Refusing {
+        inner: Arc<FileCredential>,
+        refusals: AtomicU32,
+    }
+
+    impl CredentialProvider for Refusing {
+        fn credential(&self) -> Result<Option<Secret>, String> {
+            self.inner.credential()
+        }
+    }
+
+    impl CredentialStore for Refusing {
+        fn store(&self, credential: &Secret) -> Result<(), String> {
+            let left = self
+                .refusals
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            match left {
+                Ok(_) => Err("refused".into()),
+                Err(_) => self.inner.store(credential),
+            }
+        }
+
+        fn location(&self) -> String {
+            self.inner.location()
+        }
+    }
+
+    /// The server accepts the old credential for a day only, however often a new one is asked
+    /// for with it.
+    #[test]
+    fn a_new_credential_that_cannot_be_stored_is_kept_and_stored_later() {
+        let server =
+            Server::with_handler(|_| json_reply(200, &format!(r#"{{"credential":"{CRED_B}"}}"#)));
+        for stopped in [false, true] {
+            let (dir, inner) = enrolled_state("rotate-refused", 31);
+            let store = Arc::new(Refusing {
+                inner: inner.clone(),
+                refusals: AtomicU32::new(if stopped { 1 } else { 2 }),
+            });
+            let mut rotator = Rotator::new(&server.url, store, &dir.0, quick()).expect("rotator");
+            let before = server.requests().len();
+            let now = now_s();
+            if stopped {
+                // The agent stops while the credential waits.
+                rotator.check(now);
+                assert_eq!(stored(&inner), CRED_A);
+                let stop = Stop::new();
+                stop.stop();
+                rotator.run(stop);
+            } else {
+                rotator.check(now);
+                rotator.check(now);
+                assert_eq!(stored(&inner), CRED_A);
+                assert_eq!(rotator.check(now), Duration::from_millis(100));
+            }
+            assert_eq!(stored(&inner), CRED_B);
+            assert_eq!(server.requests().len(), before + 1);
+            let info = EnrolmentInfo::load(&dir.0).expect("load").expect("some");
+            assert_eq!(info.issued_at_s(), Some(now));
+        }
+    }
+
+    #[test]
+    fn a_rotation_does_not_replace_the_credential_of_a_new_enrolment() {
+        const NEW_HOST: &str = "wgh_h0st00000002_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+        let (dir, store) = enrolled_state("rotate-re-enrolled", 31);
+        let new_info =
+            EnrolmentInfo::new("h0st00000002", "https://ingest.example.com", 30, now_s());
+        let server = {
+            let (store, info, dir) = (store.clone(), new_info.clone(), dir.0.clone());
+            Server::with_handler(move |_| {
+                // `enrol --force` finishes while the server answers the rotation.
+                store.store(&Secret::new(NEW_HOST.into())).expect("store");
+                info.save(&dir).expect("save");
+                json_reply(200, &format!(r#"{{"credential":"{CRED_B}"}}"#))
+            })
+        };
+        let mut rotator =
+            Rotator::new(&server.url, store.clone(), &dir.0, quick()).expect("rotator");
+        rotator.check(now_s());
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(stored(&store), NEW_HOST);
+        assert_eq!(EnrolmentInfo::load(&dir.0).expect("load"), Some(new_info));
+    }
+
+    /// Run as in `buffer::tests::a_full_disk_is_emptied_by_sending`.
+    #[test]
+    #[ignore = "fills the volume TMPDIR is on; run it on one of a few MiB"]
+    fn no_rotation_is_asked_for_on_a_full_disk() {
+        let server =
+            Server::with_handler(|_| json_reply(200, &format!(r#"{{"credential":"{CRED_B}"}}"#)));
+        let (dir, store) = enrolled_state("rotate-full", 31);
+        let filler = dir.0.join("filler");
+        {
+            use std::io::Write;
+            let mut file = File::create(&filler).expect("filler");
+            for size in [1 << 20, 4096, 512, 1] {
+                while file.write_all(&vec![0; size]).is_ok() {
+                    let len = file.metadata().expect("metadata").len();
+                    assert!(len < 64 << 20, "the volume is too large for this test");
+                }
+            }
+        }
+        let mut rotator =
+            Rotator::new(&server.url, store.clone(), &dir.0, quick()).expect("rotator");
+        rotator.check(now_s());
+        assert!(server.requests().is_empty());
+        assert_eq!(stored(&store), CRED_A);
+        fs::remove_file(&filler).expect("remove");
+        rotator.check(now_s());
+        assert_eq!(stored(&store), CRED_B);
     }
 
     /// The acceptance test for rotation: an agent ships a continuous stream of events while its

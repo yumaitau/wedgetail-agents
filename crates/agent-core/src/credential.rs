@@ -241,6 +241,23 @@ pub fn owner_allowed(file_uid: u32, dir_uid: u32) -> bool {
     file_uid == 0 || file_uid == dir_uid
 }
 
+/// Whether a small file can be written in `dir`, asked before a credential is requested that
+/// could not be stored. On a full disk an empty file can often still be created.
+pub fn check_writable(dir: &Path) -> io::Result<()> {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".write-check.{}.{seq}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    let written = file
+        .write_all(&[0; 16 * 1024])
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let removed = fs::remove_file(&probe);
+    written.and(removed)
+}
+
 /// Write `name` in `dir` readable only by its owner: a new temporary file created with mode
 /// 0600 (never wider, not even briefly), fsynced, handed to the owner of `dir` (so a credential
 /// written by root during `enrol` is readable by the service account), then renamed over the

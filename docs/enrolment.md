@@ -187,8 +187,13 @@ backoff (1 minute doubling to 1 hour, with jitter; `Retry-After` honoured):
 - `401`: the current credential was not accepted (the host was revoked); logged as an error.
 - `408`, `425`, `429`, `5xx`, network and TLS errors: retried.
 - A malformed reply: nothing is stored; retried.
-- The new credential cannot be stored: the old one keeps working during the overlap, and the
-  next attempt rotates again with the old one.
+- Nothing can be written in the state directory, for example because the disk is full: the
+  agent does not ask for a new credential until it can be stored.
+- The new credential cannot be stored after all: the agent keeps it in memory and tries again
+  to store it. The old one keeps working during the overlap.
+
+If the host is enrolled again with `enrol --force` while a rotation is under way, the new
+enrolment's credential is kept.
 
 ## Revocation
 
