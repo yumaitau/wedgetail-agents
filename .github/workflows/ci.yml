@@ -48,7 +48,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
         run: |
           cargo test --locked -p agent-core --lib -- root_gives --nocapture | tee root.log
-          grep -q 'written as root' root.log
+          test "$(grep -c 'written as root' root.log)" = 2
       # Prints what the Event Log service accepts on this build (preset queries, long id lists).
       - name: Windows Event Log evidence
         if: runner.os == 'Windows'

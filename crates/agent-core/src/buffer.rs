@@ -31,6 +31,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::credential::give_to_owner;
+
 const HEADER: u64 = 8;
 const META: &str = "meta.json";
 const MAX_META_BYTES: u64 = 64 * 1024;
@@ -124,7 +126,7 @@ fn segment_path(dir: &Path, id: u64) -> PathBuf {
 impl DiskBuffer {
     /// Open or create the buffer in `dir`, capped at `max_bytes`.
     pub fn open(dir: &Path, max_bytes: u64) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+        create_dir(dir)?;
         let meta = match retry_read(|| open_meta(dir))? {
             None => Meta::new(),
             Some(file) => read_meta(file).unwrap_or_else(|e| {
@@ -316,10 +318,7 @@ impl DiskBuffer {
             tail.len = len;
             tail.starts.truncate(records);
             // If this fails, the next append cuts the file before writing to it.
-            let _ = OpenOptions::new()
-                .write(true)
-                .open(segment_path(&self.dir, tail.id))
-                .and_then(|f| f.set_len(len));
+            let _ = cut(&segment_path(&self.dir, tail.id), len);
         }
     }
 
@@ -335,11 +334,14 @@ impl DiskBuffer {
     fn roll(&mut self) -> io::Result<()> {
         self.sync_writer()?;
         let id = self.next_id.max(self.meta.cursor.segment);
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(segment_path(&self.dir, id))?;
+        let path = segment_path(&self.dir, id);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            // Gone: what is created is neither an old file nor what a link leads to.
+            _ => {}
+        }
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let _ = give_to_owner(&self.dir, &file);
         sync_dir(&self.dir)?;
         self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
         self.next_id = id.saturating_add(1);
@@ -874,12 +876,41 @@ fn retry_read<T>(mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 
 /// Open the segment at `path` to add to it after `len` bytes.
 fn open_tail(path: &Path, len: u64) -> io::Result<File> {
-    let file = OpenOptions::new().append(true).open(path)?;
+    let mut options = OpenOptions::new();
+    options.append(true);
+    // The agent may have been run as root, in a directory of the service's.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    let file = options.open(path)?;
     if file.metadata()?.len() > len {
         // Left by a failed append that could not be cut off at the time.
-        OpenOptions::new().write(true).open(path)?.set_len(len)?;
+        cut(path, len)?;
     }
     Ok(file)
+}
+
+fn cut(path: &Path, len: u64) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    options.open(path)?.set_len(len)
+}
+
+/// Create `dir` if it is not there, for the owner of the directory it is in.
+fn create_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    if let Some(parent) = dir.parent().and_then(|p| fs::metadata(p).ok()) {
+        use std::os::unix::fs::MetadataExt;
+        if fs::symlink_metadata(dir)?.uid() != parent.uid() {
+            let _ = std::os::unix::fs::lchown(dir, Some(parent.uid()), Some(parent.gid()));
+        }
+    }
+    Ok(())
 }
 
 /// Read a segment's record starts. A torn or corrupt tail on the newest segment is cut off;
@@ -925,10 +956,7 @@ fn scan_segment(dir: &Path, id: u64, newest: bool) -> io::Result<Segment> {
             file_len - offset
         );
         if newest {
-            OpenOptions::new()
-                .write(true)
-                .open(&path)?
-                .set_len(offset)?;
+            cut(&path, offset)?;
         }
     }
     Ok(Segment {
@@ -982,6 +1010,7 @@ pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let write_and_replace = || -> io::Result<()> {
         file.write_all(bytes)?;
+        let _ = give_to_owner(dir, &file);
         file.sync_all()?;
         drop(file);
         replace_file(&tmp, &dir.join(name))?;
@@ -1244,6 +1273,60 @@ pub(crate) mod tests {
                 "reopen {reopen}: the server would drop it as a repeat"
             );
         }
+    }
+
+    /// After `sudo wedgetail-agent run` on Linux the service has to be able to go on. Only root can
+    /// give files away: CI runs this one with sudo.
+    #[cfg(unix)]
+    #[test]
+    fn root_gives_the_buffer_to_the_owner_of_the_state_directory() {
+        use std::os::unix::fs::{MetadataExt, chown};
+        const SERVICE: u32 = 54_321;
+        let state = TempDir::new("give-buffer");
+        fs::create_dir_all(&state.0).expect("mkdir");
+        if chown(&state.0, Some(SERVICE), Some(SERVICE)).is_err() {
+            eprintln!("not root; skipping");
+            return;
+        }
+        let dir = state.0.join("buffer");
+        let mut buf = DiskBuffer::open(&dir, 1 << 20).expect("open");
+        buf.append(&lines(0..3)).expect("append");
+        write_atomic(&state.0, "checkpoints.json", b"{}").expect("write");
+        let (meta, segment) = (dir.join(META), segment_path(&dir, 0));
+        for path in [dir, meta, segment, state.0.join("checkpoints.json")] {
+            let owner = fs::metadata(&path).expect("metadata");
+            assert_eq!((owner.uid(), owner.gid()), (SERVICE, SERVICE), "{path:?}");
+        }
+        println!("written as root");
+    }
+
+    /// Run as root, the agent must not write where a link leads that the service's account put in
+    /// its own directory.
+    #[cfg(unix)]
+    #[test]
+    fn segments_are_not_written_through_links() {
+        let dir = TempDir::new("links");
+        let outside = TempDir::new("links-outside");
+        fs::create_dir_all(&outside.0).expect("mkdir");
+        let target = outside.0.join("target");
+        fs::write(&target, "untouched").expect("write");
+        let link = |id| {
+            let path = segment_path(&dir.0, id);
+            let _ = fs::remove_file(&path);
+            std::os::unix::fs::symlink(&target, path).expect("symlink");
+        };
+        let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+        // In the place of a segment that is about to be made.
+        link(0);
+        buf.append(&lines(0..3)).expect("append");
+        assert_eq!(take_batch(&mut buf, 9).1, lines(0..3));
+        drop(buf);
+        // In the place of the one to add to. What it leads to looks like torn data, to be cut.
+        link(0);
+        if let Ok(mut buf) = DiskBuffer::open(&dir.0, 1 << 20) {
+            buf.append(&lines(3..6)).expect("append");
+        }
+        assert_eq!(fs::read_to_string(&target).expect("read"), "untouched");
     }
 
     /// Four segments with one record each, the first of them sent. `spoil` gets the path of

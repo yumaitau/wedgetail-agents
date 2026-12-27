@@ -258,6 +258,22 @@ pub fn check_writable(dir: &Path) -> io::Result<()> {
     written.and(removed)
 }
 
+/// Give `file`, just created in `dir`, to the owner of `dir`. Only root needs to and can: what it
+/// writes in the state directory has to be readable by the service.
+pub(crate) fn give_to_owner(dir: &Path, file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = fs::metadata(dir)?;
+        if file.metadata()?.uid() != owner.uid() {
+            std::os::unix::fs::fchown(file, Some(owner.uid()), Some(owner.gid()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (dir, file);
+    Ok(())
+}
+
 /// Write `name` in `dir` readable only by its owner: a new temporary file created with mode
 /// 0600 (never wider, not even briefly), fsynced, handed to the owner of `dir` (so a credential
 /// written by root during `enrol` is readable by the service account), then renamed over the
@@ -281,14 +297,7 @@ pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = options.open(&tmp)?;
     let write_and_replace = || -> io::Result<()> {
         file.write_all(bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let owner = fs::metadata(dir)?;
-            if file.metadata()?.uid() != owner.uid() {
-                std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()))?;
-            }
-        }
+        give_to_owner(dir, &file)?;
         file.sync_all()?;
         drop(file);
         replace_file(&tmp, &dir.join(name))?;

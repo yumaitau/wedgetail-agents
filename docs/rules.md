@@ -78,8 +78,8 @@ configuration. On macOS and Windows that file is moved to `agent.log.1` at 10 Mi
 
 Only one agent runs with a state directory. To run one by hand, for example with
 `WEDGETAIL_LOG=debug`, stop the service first; otherwise it ends with `another agent is running`.
-On Linux run it as the service's user, so that the files it writes can be read by the service:
-`sudo -u wedgetail-agent wedgetail-agent run`.
+On Linux run it as the service's user, `sudo -u wedgetail-agent wedgetail-agent run`, so that it can
+read what the service can.
 
 ## Editor support (JSON Schema)
 

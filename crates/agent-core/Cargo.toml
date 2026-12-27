@@ -23,6 +23,9 @@ serde_json.workspace = true
 ureq.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-registry.workspace = true
 
