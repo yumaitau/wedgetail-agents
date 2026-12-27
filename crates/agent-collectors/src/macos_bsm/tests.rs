@@ -233,12 +233,29 @@ fn hostile_xml() {
         json!(["a</text></record> &amp; A  \u{1}\u{fffd}\nend"])
     );
 
-    // praudit leaves a record it cannot decode unclosed: earlier records are kept.
+    // praudit leaves a record it cannot decode unclosed and goes on with the next one.
     let xml = doc(&format!(
-        "{HEAD}<text>ok</text></record>\n<record version=\"153\" event=\"1\" time=\"9\" >"
+        "{HEAD}<text>1</text></record>\n{HEAD}<text>2</text>\n{HEAD}\n{HEAD}<text>4</text></record>\n{HEAD}<exec_args><arg>5"
     ));
     let p = parse_praudit(&xml, &table, &EventFilter::default());
-    assert_eq!((p.records.len(), p.errors), (1, 1));
+    let got: Vec<_> = p
+        .records
+        .iter()
+        .map(|r| (r.fields.get("text").cloned(), r.truncated))
+        .collect();
+    let text = |s: &str| Some(json!([s]));
+    assert_eq!(
+        got,
+        [
+            (text("1"), false),
+            (text("2"), true),
+            (None, true),
+            (text("4"), false),
+            (None, true),
+        ]
+    );
+    assert_eq!(p.records[4].fields["exec_args"], json!(["5\n"]));
+    assert_eq!(p.errors, 0);
 
     // No time, a bad time, leading '+', no event: counted, not sent.
     let xml = doc(concat!(
@@ -441,6 +458,32 @@ mod os_tests {
             rest = &rest[f.consumed..];
         }
         out
+    }
+
+    /// Such as one with a token that is longer than what is left of the record.
+    #[test]
+    fn a_record_praudit_cannot_decode_does_not_hide_the_ones_after_it() {
+        let table = EventTable::parse(AUDIT_EVENT);
+        let whole = parse_praudit(&praudit(TRAIL), &table, &EventFilter::default());
+        for damaged in 0..10 {
+            let mut trail = records(0..damaged);
+            // The first token comes after the header, which is 18 bytes long.
+            let token = trail.len() + 18;
+            trail.extend(records(damaged..10));
+            // A text token (0x28) of 65,535 bytes.
+            trail[token..token + 3].copy_from_slice(&[0x28, 0xff, 0xff]);
+            let got = parse_praudit(&praudit(&trail), &table, &EventFilter::default());
+            assert_eq!(got.records.len(), 10, "damaged {damaged}");
+            for (i, (got, want)) in got.records.iter().zip(&whole.records).enumerate() {
+                if i == damaged {
+                    assert!(got.truncated);
+                    assert_eq!(got.ts_us, want.ts_us);
+                    assert_eq!(got.fields["event"], want.fields["event"]);
+                } else {
+                    assert_eq!(got, want, "damaged {damaged}, record {i}");
+                }
+            }
+        }
     }
 
     fn append(path: &Path, data: &[u8]) {

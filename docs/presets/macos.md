@@ -361,7 +361,8 @@ A line the expression does not match is sent with no `fields` and `attrs.parse_e
 `body` is `null`; `ts` is the record time (header seconds and milliseconds, UTC);
 `attrs.path` is the trail file; `attrs.truncated = true` when strings were cut (more than
 128 KiB of strings, 256 tokens or 1,024 arguments in one record), so a huge command line is
-shortened rather than dropping the event. A record longer than 256 KiB, or bytes that are not
+shortened rather than dropping the event. It is also set on a record that `praudit` could not
+decode to its end, which is sent with the tokens before that point. A record longer than 256 KiB, or bytes that are not
 a record (checked against the header length and the trailer), are skipped and logged.
 `fields`:
 

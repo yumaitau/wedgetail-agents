@@ -233,36 +233,58 @@ impl Record {
 }
 
 /// Convert `praudit -x -r` output. Records `filter` refuses are counted as filtered.
+///
+/// A record praudit cannot decode it leaves unclosed, and goes on with the next. So each is read
+/// for itself, and one that ends early is kept with what there is of it and marked truncated.
+/// praudit escapes every `<` in a value, so that a record starts here is never part of one.
 pub fn parse_praudit(xml: &str, table: &EventTable, filter: &EventFilter) -> Parsed {
+    const START: &str = "<record ";
     let mut out = Parsed::default();
+    let mut starts = xml.match_indices(START).map(|(at, _)| at).peekable();
+    if starts.peek().is_none() && !is_empty_document(xml) {
+        out.errors += 1;
+    }
+    while let Some(start) = starts.next() {
+        let end = starts.peek().copied().unwrap_or(xml.len());
+        parse_record(&xml[start..end], table, filter, &mut out);
+    }
+    out
+}
+
+/// Whether this is what praudit prints when it was given no records, or nothing at all.
+fn is_empty_document(xml: &str) -> bool {
     let mut reader = quick_xml::Reader::from_str(xml);
-    // Depth 0: document, 1: <audit>, 2: <record>, 3: token, 4: arg/env.
-    let mut depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => return true,
+            Ok(Event::DocType(_)) | Err(_) => return false,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn parse_record(xml: &str, table: &EventTable, filter: &EventFilter, out: &mut Parsed) {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    // Depth 1: <audit>, 2: <record>, 3: token, 4: arg/env.
+    let mut depth = 1usize;
     let mut record: Option<Record> = None;
     loop {
-        let event = match reader.read_event() {
-            Ok(e) => e,
-            Err(_) => {
-                // praudit stops at a record it cannot decode, leaving it unclosed.
-                record.get_or_insert_default();
-                break;
-            }
-        };
-        match event {
-            Event::Start(e) => {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
                 depth += 1;
                 open(&mut record, depth, &e, true);
             }
-            Event::Empty(e) => {
+            Ok(Event::Empty(e)) => {
                 open(&mut record, depth + 1, &e, false);
-                if depth + 1 == 2 {
-                    finish(&mut record, table, filter, &mut out);
+                if depth == 1 {
+                    return finish(&mut record, table, filter, out);
                 }
             }
-            Event::End(_) => {
+            Ok(Event::End(_)) => {
                 if depth == 2 {
-                    finish(&mut record, table, filter, &mut out);
-                } else if let Some(r) = &mut record {
+                    return finish(&mut record, table, filter, out);
+                }
+                if let Some(r) = &mut record {
                     if depth == 3 {
                         r.skip_token = false;
                         r.skip_item = false;
@@ -272,27 +294,28 @@ pub fn parse_praudit(xml: &str, table: &EventTable, filter: &EventFilter) -> Par
                 }
                 depth = depth.saturating_sub(1);
             }
-            Event::Text(t) => text(&mut record, depth, &t.xml_content(XmlVersion::Implicit1_0)),
-            Event::CData(t) => text(&mut record, depth, &t.xml_content(XmlVersion::Implicit1_0)),
-            Event::GeneralRef(r) => {
+            Ok(Event::Text(t)) => text(&mut record, depth, &t.xml_content(XmlVersion::Implicit1_0)),
+            Ok(Event::CData(t)) => {
+                text(&mut record, depth, &t.xml_content(XmlVersion::Implicit1_0));
+            }
+            Ok(Event::GeneralRef(r)) => {
                 let resolved = match r.resolve_char_ref() {
                     Ok(Some(c)) => c.to_string(),
                     _ => resolve_predefined_entity(&r).unwrap_or_default().to_owned(),
                 };
                 text(&mut record, depth, &resolved);
             }
-            Event::DocType(_) => {
-                record.get_or_insert_default();
-                break;
+            // The record is not closed, or what follows is not XML.
+            Err(_) | Ok(Event::DocType(_) | Event::Eof) => {
+                match &mut record {
+                    Some(r) => r.truncated = true,
+                    None => out.errors += 1,
+                }
+                return finish(&mut record, table, filter, out);
             }
-            Event::Eof => break,
-            Event::Comment(_) | Event::Decl(_) | Event::PI(_) => {}
+            Ok(Event::Comment(_) | Event::Decl(_) | Event::PI(_)) => {}
         }
     }
-    if record.is_some() {
-        out.errors += 1;
-    }
-    out
 }
 
 fn attrs(e: &BytesStart<'_>) -> Vec<(String, String)> {
@@ -748,6 +771,15 @@ mod collector {
             };
             let own = [std::process::id(), own_last];
             let parsed = parse_praudit(&xml, &self.table, &self.filter);
+            let missing = frames
+                .records
+                .saturating_sub(parsed.records.len() + parsed.filtered + parsed.errors);
+            if missing > 0 {
+                log::warn!(
+                    "{}: praudit stopped before the last {missing} audit records",
+                    trail.path.display()
+                );
+            }
             if parsed.errors > 0 {
                 log::warn!(
                     "{}: {} audit records could not be converted",
