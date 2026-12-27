@@ -164,11 +164,12 @@ pub struct Dedupe {
 }
 
 impl Dedupe {
-    /// Without a checkpoint: from `now_us` on.
+    /// Without a checkpoint: from `now_us` on, and the overlap before it as after a restart,
+    /// because the times `log show` gives are a little off the wall clock.
     pub fn starting_at(now_us: u64) -> Self {
         Self {
             watermark_us: now_us,
-            resume_from_us: now_us,
+            resume_from_us: now_us.saturating_sub(OVERLAP_US),
             ..Self::default()
         }
     }
@@ -438,16 +439,14 @@ mod collector {
                 "--level",
                 self.level.name(),
             ]))?);
-            let from = self.dedupe.catch_up_from(self.started_us);
-            self.first_checkpoint = from.is_none();
+            self.first_checkpoint = self.dedupe.catch_up_from(self.started_us).is_none();
             if self.first_checkpoint {
                 self.dedupe = Dedupe::starting_at(self.started_us);
             }
             self.dedupe.catching_up = true;
-            self.catch_up_due = Some((
-                Instant::now() + self.settle,
-                from.unwrap_or(self.started_us),
-            ));
+            let due = Instant::now() + self.settle;
+            let from = self.dedupe.catch_up_from(self.started_us);
+            self.catch_up_due = from.map(|from| (due, from));
             self.last_poll = Instant::now();
             Ok(())
         }
@@ -919,13 +918,15 @@ cat "${0%/*}/events" 2>/dev/null"#,
             let template = EventTemplate::new("t", "macos.unified", None, &BTreeMap::new());
             let mut c = UnifiedLog::new(template, None, LogLevel::Default)
                 .with_log(log, Duration::from_millis(1500));
+            let started = crate::time::now_us();
             c.start(checkpoint).expect("start");
             // Held from the start, so that stopping now does not lose what is still to be read.
             let first = c.poll(10, Duration::from_millis(500)).expect("poll");
             assert_eq!(first.checkpoint.is_some(), name == "attach-new");
+            // `log show` works times out from another clock: measured, 11 ms early.
             let event = format!(
                 r#"{{"timestamp":"{}","eventType":"logEvent","machTimestamp":1,"eventMessage":"missed one"}}"#,
-                crate::time::format_rfc3339_us(crate::time::now_us())
+                crate::time::format_rfc3339_us(started - 50_000)
             );
             std::fs::write(dir.join("events"), event + "\n").expect("events");
             assert_eq!(read_all(&mut c, 1), (0, 1, None), "{name}");

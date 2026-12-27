@@ -398,7 +398,7 @@ All token values are strings exactly as `praudit -r` prints them (numbers in dec
   while still pruning expired hashes first if a burst reaches the 50,000-entry safety cap.
   `log stream` takes a second to deliver what processes that are already running log, so
   `log show` is started 5 seconds after it, and events reach Wedgetail that much later after a
-  start. A new rule is caught up from the moment it started.
+  start. A new rule is caught up from 2 seconds before it started.
   While nothing matches, the checkpoint still moves forward every 5 minutes, so a rule that
   seldom matches catches up on the outage as well. The catch-up covers at most the last 24
   hours. `log stream` drops events when it is not read (900 of 2,500 arrived after 8 seconds),
