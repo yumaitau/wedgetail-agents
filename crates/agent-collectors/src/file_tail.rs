@@ -240,7 +240,7 @@ pub struct FileTail {
     scan_interval: Duration,
     next_scan: Instant,
     flush_after: Duration,
-    warned: HashSet<PathBuf>,
+    warned: HashMap<PathBuf, bool>,
     warned_overflow: bool,
     chunk: Vec<u8>,
 }
@@ -374,7 +374,7 @@ impl FileTail {
             scan_interval,
             next_scan: Instant::now(),
             flush_after: multiline::FLUSH_AFTER,
-            warned: HashSet::new(),
+            warned: HashMap::new(),
             warned_overflow: false,
             chunk: vec![0; READ_CHUNK],
         })
@@ -418,7 +418,8 @@ impl FileTail {
     }
 
     fn warn_once(&mut self, path: &Path, message: &str) {
-        if self.warned.contains(path) {
+        if let Some(active) = self.warned.get_mut(path) {
+            *active = true;
             return;
         }
         if self.warned.len() >= MAX_WARNED {
@@ -431,12 +432,12 @@ impl FileTail {
             }
             return;
         }
-        self.warned.insert(path.to_path_buf());
+        self.warned.insert(path.to_path_buf(), true);
         log::warn!("{}: {message}", self.template.rule_id);
     }
 
     fn clear_warned(&mut self, path: &Path) {
-        if self.warned.remove(path) && self.warned.len() < MAX_WARNED {
+        if self.warned.remove(path).is_some() && self.warned.len() < MAX_WARNED {
             self.warned_overflow = false;
         }
     }
@@ -445,6 +446,9 @@ impl FileTail {
     fn scan(&mut self) {
         for h in &mut self.harvesters {
             h.seen = false;
+        }
+        for active in self.warned.values_mut() {
+            *active = false;
         }
         let mut matched: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut matched_paths: HashSet<PathBuf> = HashSet::new();
@@ -569,6 +573,10 @@ impl FileTail {
                 );
             }
             self.harvesters.push(h);
+        }
+        self.warned.retain(|_, active| *active);
+        if self.warned.len() < MAX_WARNED {
+            self.warned_overflow = false;
         }
         self.first_scan = false;
     }

@@ -323,6 +323,52 @@ fn huge_records_are_cut_not_dropped() {
     assert_eq!((p.records.len(), p.errors), (20_000, 0));
 }
 
+#[test]
+fn dropped_tokens_and_args_do_not_corrupt_kept_tokens_or_leak_env_values() {
+    let table = EventTable::parse(AUDIT_EVENT);
+
+    // 255 <text> tokens + 1 <exec_args> fills MAX_TOKENS (256). Token #257 is <exec_env> with a
+    // secret value, followed by another <text>: neither may bleed into <exec_args> or <text>.
+    let filler: String = (0..MAX_TOKENS - 1)
+        .map(|i| format!("<text>t{i}</text>"))
+        .collect();
+    let xml = doc(&format!(
+        "{HEAD}{filler}<exec_args><arg>sudo</arg></exec_args><exec_env><env>AWS_SECRET_ACCESS_KEY=hunter2</env></exec_env><text>overflow-text</text></record>"
+    ));
+    let p = parse_praudit(&xml, &table, &EventFilter::default());
+    assert_eq!((p.records.len(), p.errors), (1, 0));
+    let r = &p.records[0];
+    assert!(r.truncated);
+    assert_eq!(r.fields["exec_args"], json!(["sudo"]));
+    assert!(!r.fields.contains_key("exec_env"));
+    let serialised = serde_json::to_string(&r.fields).expect("json");
+    assert!(!serialised.contains("hunter2"), "{serialised}");
+    assert!(!serialised.contains("overflow-text"), "{serialised}");
+
+    // Token #256 is <text>last-kept</text> and token #257 is <text>must-not-append</text>.
+    let filler: String = (0..MAX_TOKENS - 1)
+        .map(|i| format!("<text>t{i}</text>"))
+        .collect();
+    let xml = doc(&format!(
+        "{HEAD}{filler}<text>last-kept</text><text>must-not-append</text></record>"
+    ));
+    let p = parse_praudit(&xml, &table, &EventFilter::default());
+    let texts = p.records[0].fields["text"].as_array().expect("texts");
+    assert_eq!(texts.len(), MAX_TOKENS);
+    assert_eq!(texts[MAX_TOKENS - 1], "last-kept");
+
+    // Over MAX_ARGS: extra <arg> elements must not concatenate onto arg #1024.
+    let args: String = (0..MAX_ARGS + 5)
+        .map(|i| format!("<arg>a{i}</arg>"))
+        .collect();
+    let xml = doc(&format!("{HEAD}<exec_args>{args}</exec_args></record>"));
+    let p = parse_praudit(&xml, &table, &EventFilter::default());
+    assert!(p.records[0].truncated);
+    let kept = p.records[0].fields["exec_args"].as_array().expect("args");
+    assert_eq!(kept.len(), MAX_ARGS);
+    assert_eq!(kept[MAX_ARGS - 1], format!("a{}", MAX_ARGS - 1));
+}
+
 /// Runs the real `praudit` and, through the collector, a trail directory with rotation.
 #[cfg(target_os = "macos")]
 mod os_tests {

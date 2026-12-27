@@ -672,11 +672,39 @@ fn warned_path_recovers_after_open_slot_frees() {
     let mut tb = tail_spec(FileSpec::new(vec![b.clone()], StartAt::Beginning), env);
     ta.start(None).expect("start a");
     tb.start(None).expect("start b");
-    assert!(tb.warned.contains(&b));
+    assert!(tb.warned.contains_key(&b));
 
     drop(ta);
     assert_eq!(bodies(&mut tb), ["b1"]);
-    assert!(!tb.warned.contains(&b));
+    assert!(!tb.warned.contains_key(&b));
+}
+
+#[test]
+fn vanished_warned_paths_are_pruned_on_scan() {
+    let dir = Dir::new("warn-prune");
+    let keep = dir.0.join("keep.log");
+    let gone = dir.0.join("gone.log");
+    append(&keep, "k1\n");
+    append(&gone, "g1\n");
+
+    let env = CollectorEnv::new(Vec::new(), 1);
+    let mut tk = tail_spec(
+        FileSpec::new(vec![keep.clone()], StartAt::Beginning),
+        env.clone(),
+    );
+    let mut tg = tail_spec(
+        FileSpec::new(vec![dir.0.join("gone*.log")], StartAt::Beginning),
+        env,
+    );
+    tk.start(None).expect("start keep");
+    tg.start(None).expect("start gone");
+    assert!(tg.warned.contains_key(&gone));
+
+    // Deleting the warned path clears its entry on the next scan instead of leaking until MAX_WARNED.
+    std::fs::remove_file(&gone).expect("remove gone");
+    assert!(bodies(&mut tg).is_empty());
+    assert!(!tg.warned.contains_key(&gone));
+    assert!(!tg.warned_overflow);
 }
 
 #[test]

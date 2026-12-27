@@ -201,6 +201,12 @@ struct Record {
     tokens: Vec<Token>,
     budget: usize,
     truncated: bool,
+    /// Inside a token dropped after `MAX_TOKENS`: ignore its text and nested children so they
+    /// never attach to the preceding kept token.
+    skip_token: bool,
+    /// Inside an `<arg>`/`<env>` item dropped after `MAX_ARGS`: ignore its text so it never
+    /// appends to the preceding kept item.
+    skip_item: bool,
 }
 
 impl Record {
@@ -239,10 +245,10 @@ pub fn parse_praudit(xml: &str, table: &EventTable, filter: &EventFilter) -> Par
         match event {
             Event::Start(e) => {
                 depth += 1;
-                open(&mut record, depth, &e);
+                open(&mut record, depth, &e, true);
             }
             Event::Empty(e) => {
-                open(&mut record, depth + 1, &e);
+                open(&mut record, depth + 1, &e, false);
                 if depth + 1 == 2 {
                     finish(&mut record, table, filter, &mut out);
                 }
@@ -250,6 +256,13 @@ pub fn parse_praudit(xml: &str, table: &EventTable, filter: &EventFilter) -> Par
             Event::End(_) => {
                 if depth == 2 {
                     finish(&mut record, table, filter, &mut out);
+                } else if let Some(r) = &mut record {
+                    if depth == 3 {
+                        r.skip_token = false;
+                        r.skip_item = false;
+                    } else if depth == 4 {
+                        r.skip_item = false;
+                    }
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -300,7 +313,7 @@ fn parse_ascii_u32(s: &str) -> Option<u32> {
         .flatten()
 }
 
-fn open(record: &mut Option<Record>, depth: usize, e: &BytesStart<'_>) {
+fn open(record: &mut Option<Record>, depth: usize, e: &BytesStart<'_>, has_body: bool) {
     let name = e.local_name();
     let name: &str = name.as_ref();
     match depth {
@@ -313,8 +326,15 @@ fn open(record: &mut Option<Record>, depth: usize, e: &BytesStart<'_>) {
         }
         3 => {
             if let Some(r) = record {
+                if has_body {
+                    r.skip_token = false;
+                    r.skip_item = false;
+                }
                 if r.tokens.len() >= MAX_TOKENS {
                     r.truncated = true;
+                    if has_body {
+                        r.skip_token = true;
+                    }
                     return;
                 }
                 let mut token = Token {
@@ -332,10 +352,17 @@ fn open(record: &mut Option<Record>, depth: usize, e: &BytesStart<'_>) {
         // `<arg>`/`<env>`: the text that follows is one item.
         4 => {
             if let Some(r) = record
+                && !r.skip_token
                 && let Some(token) = r.tokens.last_mut()
             {
+                if has_body {
+                    r.skip_item = false;
+                }
                 if token.items.len() >= MAX_ARGS {
                     r.truncated = true;
+                    if has_body {
+                        r.skip_item = true;
+                    }
                 } else {
                     token.items.push(String::new());
                 }
@@ -347,7 +374,10 @@ fn open(record: &mut Option<Record>, depth: usize, e: &BytesStart<'_>) {
 
 fn text(record: &mut Option<Record>, depth: usize, s: &str) {
     let Some(r) = record else { return };
-    if !(3..=4).contains(&depth) || r.tokens.is_empty() {
+    if !(3..=4).contains(&depth) || r.skip_token || r.tokens.is_empty() {
+        return;
+    }
+    if depth == 4 && r.skip_item {
         return;
     }
     let Some(kept) = r.keep(s) else { return };
