@@ -45,16 +45,14 @@ const RESTART_DELAYS_MS: [u32; 3] = [10_000, 60_000, 300_000];
 const FAILURE_RESET_S: u32 = 24 * 3600;
 static CANDIDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// `[agent] endpoint` and `presets` from ENDPOINT and PRESETS.
-/// CustomActionData: `<wedgetail-agent.exe>|<agent.toml>|<PRESETS>|<ENDPOINT>`.
+/// `[agent] endpoint`, `presets` and `proxy` from ENDPOINT, PRESETS and PROXY.
+/// CustomActionData: `<wedgetail-agent.exe>|<agent.toml>|<PRESETS>|<PROXY>|<ENDPOINT>`.
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub extern "system" fn WedgetailConfigure(install: MSIHANDLE) -> u32 {
     let result = custom_action_data(install).and_then(|data| {
-        let mut parts = data.splitn(4, '|');
-        let (Some(exe), Some(config), Some(presets), Some(endpoint)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let parts: Vec<&str> = data.splitn(5, '|').collect();
+        let [exe, config, presets, proxy, endpoint] = parts[..] else {
             return Err("malformed CustomActionData".into());
         };
         configure(
@@ -62,6 +60,7 @@ pub extern "system" fn WedgetailConfigure(install: MSIHANDLE) -> u32 {
             Path::new(exe),
             Path::new(config),
             presets,
+            proxy,
             endpoint,
         )
     });
@@ -204,6 +203,7 @@ fn configure(
     exe: &Path,
     config_path: &Path,
     presets: &str,
+    proxy: &str,
     endpoint: &str,
 ) -> Result<(), String> {
     let endpoint = endpoint.trim();
@@ -213,6 +213,9 @@ fn configure(
     let mut keys = vec![("endpoint", config::toml_string(endpoint))];
     if let Some(value) = config::presets_value(presets)? {
         keys.push(("presets", value));
+    }
+    if !proxy.trim().is_empty() {
+        keys.push(("proxy", config::toml_string(proxy.trim())));
     }
     let (bom, original) = match File::open(config_path) {
         Ok(file) => {
@@ -255,7 +258,7 @@ fn configure(
     log_output(install, "check-config", &output);
     if !output.status.success() {
         return Err(format!(
-            "the configuration with ENDPOINT and PRESETS is not valid ({}); {} is unchanged",
+            "the configuration with ENDPOINT, PRESETS and PROXY is not valid ({}); {} is unchanged",
             output.status,
             config_path.display()
         ));

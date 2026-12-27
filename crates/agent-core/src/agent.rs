@@ -105,6 +105,7 @@ impl Agent {
         let presets = config.presets.clone();
         let mut shipper_options = ShipperOptions::new(config.endpoint_base());
         shipper_options.limits = BatchLimits::from(&config.limits);
+        shipper_options.proxy.clone_from(&config.proxy);
         shipper_options.max_requests_per_minute = config.limits.max_requests_per_minute;
         Ok(Self {
             config,
@@ -184,10 +185,13 @@ impl Agent {
         let metrics = Arc::new(Metrics::default());
 
         let rotator = match rotation {
-            Some((store, options)) => Some(
-                Rotator::new(&shipper_options.endpoint, store, &state_dir, options)
-                    .map_err(AgentError)?,
-            ),
+            Some((store, mut options)) => {
+                options.proxy.clone_from(&shipper_options.proxy);
+                Some(
+                    Rotator::new(&shipper_options.endpoint, store, &state_dir, options)
+                        .map_err(AgentError)?,
+                )
+            }
             None => None,
         };
         let shipper =
@@ -1052,6 +1056,88 @@ paths = [{:?}]
         });
         stop.stop();
         runner.join().expect("join").expect("run");
+    }
+
+    /// `[agent] proxy` carries everything: events, enrolment and rotation. The endpoint's name
+    /// means nothing on this host, as behind a proxy, so only the proxy can lead to the server.
+    #[test]
+    fn everything_goes_through_the_configured_proxy() {
+        use crate::enrolment::{Client, EnrolRequest, EnrolmentInfo};
+        use crate::shipper::test_server::connect_proxy;
+
+        const NEW: &str = "wgh_abc123def456_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let endpoint = "http://ingest.example.invalid:8000";
+        let server = Server::with_handler(|req| {
+            let body = if req.path == "/v1/agent/events" {
+                return crate::shipper::test_server::ok_reply(req.lines.len());
+            } else {
+                format!(r#"{{"host_id":"h0st00000001","credential":"{NEW}"}}"#)
+            };
+            Some((200, vec![], body))
+        });
+        let (proxy, asked) = connect_proxy(&server);
+
+        let request = EnrolRequest {
+            hostname: "web-01".into(),
+            os: "linux".into(),
+            os_version: "test".into(),
+            arch: "x86_64".into(),
+            machine_id: "4c4c4544004d3510804bc4c04f4e4a32".into(),
+            agent_version: "0.1.0".into(),
+        };
+        let token =
+            Secret::new("wge_0123456789az_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+        Client::through(endpoint, Some(&proxy))
+            .expect("client")
+            .enrol(&token, &request)
+            .expect("enrol through the proxy");
+
+        // A credential long due for rotation.
+        let dir = TempDir::new("agent-proxy");
+        std::fs::create_dir_all(&dir.0).expect("mkdir");
+        let store = Arc::new(crate::credential::FileCredential {
+            path: dir.0.join("credential"),
+        });
+        store
+            .store(&Secret::new(
+                "wgh_abc123def456_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            ))
+            .expect("store");
+        EnrolmentInfo::new("h0st00000001", endpoint, 30, 1_000_000_000)
+            .save(&dir.0)
+            .expect("save");
+        let config = AgentConfig::parse(&format!(
+            "[agent]\nendpoint = {endpoint:?}\nproxy = {proxy:?}\nstate_dir = {:?}\n",
+            dir.0
+        ))
+        .expect("config");
+        let agent = Agent::new(config, store.clone())
+            .expect("agent")
+            .with_rotation(store, RotationOptions::default());
+        let stop = Stop::new();
+        let runner = {
+            let stop = stop.clone();
+            thread::spawn(move || agent.run(stop))
+        };
+        let paths = || -> std::collections::BTreeSet<String> {
+            server.requests().into_iter().map(|r| r.path).collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while paths().len() < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop.stop();
+        runner.join().expect("join").expect("run");
+        assert_eq!(
+            paths().into_iter().collect::<Vec<_>>(),
+            ["/v1/agent/enrol", "/v1/agent/events", "/v1/agent/rotate"]
+        );
+        let asked = asked.lock().expect("lock").clone();
+        assert!(asked.len() >= 3, "{asked:?}");
+        assert!(
+            asked.iter().all(|a| a == "ingest.example.invalid:8000"),
+            "{asked:?}"
+        );
     }
 
     /// A stop or reload must not wait out a request the server never answers, and the reply, if

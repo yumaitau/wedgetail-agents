@@ -1049,3 +1049,44 @@ fn utf8_bom_is_accepted_in_agent_toml_and_rules_d() {
     .to_string();
     assert!(err.starts_with("agent.toml:2:"), "{err}");
 }
+
+#[test]
+fn proxy_setting() {
+    let load = |proxy: &str| {
+        AgentConfig::from_sources(
+            Path::new("agent.toml"),
+            &format!(
+                "[agent]\nendpoint = \"https://ingest.example.com\"\npresets = []\nproxy = {proxy:?}\n"
+            ),
+            &[],
+            &[],
+            "linux",
+            None,
+        )
+    };
+    for good in [
+        "http://proxy.example.com:3128",
+        "http://proxy.example.com/",
+        "http://192.0.2.10:8080",
+        "http://[2001:db8::1]:3128",
+    ] {
+        assert_eq!(load(good).expect(good).proxy.as_deref(), Some(good));
+    }
+    for bad in [
+        "",
+        "proxy.example.com:3128",
+        "https://proxy.example.com",
+        "socks5://proxy.example.com",
+        "http://",
+        "http://proxy.example.com:0",
+        "http://proxy.example.com/path",
+    ] {
+        let err = load(bad).expect_err(bad).to_string();
+        assert!(err.contains("agent.toml:4: proxy must be"), "{bad}: {err}");
+    }
+    let err = load("http://alice:hunter2@proxy.example.com:3128")
+        .expect_err("password")
+        .to_string();
+    assert!(err.contains("user name or password"), "{err}");
+    assert!(!err.contains("hunter2"), "{err}");
+}

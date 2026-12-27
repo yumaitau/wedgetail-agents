@@ -30,6 +30,8 @@ const CREDENTIAL_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub struct ShipperOptions {
     /// Base URL, `https://` only outside tests.
     pub endpoint: String,
+    /// See [`agent_config::AgentConfig::proxy`].
+    pub proxy: Option<String>,
     pub limits: BatchLimits,
     pub max_requests_per_minute: u32,
     /// A partly filled batch is sent once its oldest record has waited this long.
@@ -42,6 +44,7 @@ impl ShipperOptions {
     pub fn new(endpoint: &str) -> Self {
         Self {
             endpoint: endpoint.trim_end_matches('/').to_owned(),
+            proxy: None,
             limits: BatchLimits::default(),
             max_requests_per_minute: agent_config::SERVER_MAX_REQUESTS_PER_MINUTE,
             flush_interval: Duration::from_secs(5),
@@ -138,7 +141,10 @@ fn not_the_ingest_api(status: u16) -> Outcome {
 /// The HTTP client for every agent request: rustls (TLS 1.2 and 1.3 only, the ring provider)
 /// with the OS certificate verifier, which is always on; no redirects; `https://` only. Plain
 /// HTTP exists only for the in-process test server, so release builds cannot use it.
-pub(crate) fn http_agent(endpoint: &str) -> Result<ureq::Agent, String> {
+///
+/// Through a proxy the connection is a `CONNECT` tunnel: the proxy looks up the endpoint's name
+/// and relays the encrypted connection.
+pub(crate) fn http_agent(endpoint: &str, proxy: Option<&str>) -> Result<ureq::Agent, String> {
     let allow_http = cfg!(test);
     check_scheme(endpoint, allow_http)?;
     let tls = TlsConfig::builder()
@@ -146,7 +152,13 @@ pub(crate) fn http_agent(endpoint: &str) -> Result<ureq::Agent, String> {
         .root_certs(RootCerts::PlatformVerifier)
         .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .build();
+    let proxy = match proxy {
+        // The address is validated with the configuration; the error does not repeat it.
+        Some(address) => Some(ureq::Proxy::new(address).map_err(|_| "proxy is not a valid URL")?),
+        None => ureq::Proxy::try_from_env(),
+    };
     Ok(ureq::Agent::config_builder()
+        .proxy(proxy)
         .https_only(!allow_http)
         .tls_config(tls)
         .http_status_as_error(false)
@@ -189,7 +201,13 @@ impl Shipper {
         credential: Arc<dyn CredentialProvider>,
         metrics: Arc<Metrics>,
     ) -> Result<Self, String> {
-        let agent = http_agent(&opts.endpoint)?;
+        let agent = http_agent(&opts.endpoint, opts.proxy.as_deref())?;
+        match (&opts.proxy, agent.config().proxy()) {
+            (Some(proxy), _) => log::info!("sending through the proxy {proxy}"),
+            // Not shown: it may hold a password.
+            (None, Some(_)) => log::info!("sending through the proxy set in the environment"),
+            (None, None) => {}
+        }
         Ok(Self {
             url: format!("{}{EVENTS_PATH}", opts.endpoint),
             rate: RateLimiter::new(opts.max_requests_per_minute),
@@ -504,7 +522,7 @@ pub(crate) mod test_server {
 
     use std::collections::{HashMap, VecDeque};
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Instant;
@@ -554,6 +572,42 @@ pub(crate) mod test_server {
             vec![],
             format!(r#"{{"accepted":{n},"skipped":0,"errors":[]}}"#),
         ))
+    }
+
+    /// A `CONNECT` proxy that leads to `server` whatever name it is asked for. Returns its
+    /// address and the `host:port` of each request.
+    pub fn connect_proxy(server: &Server) -> (String, Arc<Mutex<Vec<String>>>) {
+        let to = server.url.trim_start_matches("http://").to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = format!("http://{}", listener.local_addr().expect("addr"));
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&asked);
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(mut client) = client else { continue };
+                // Byte by byte, so nothing after the head is taken.
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && client.read(&mut byte).is_ok_and(|n| n > 0) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let mut words = head.split_whitespace();
+                assert_eq!(words.next(), Some("CONNECT"), "{head}");
+                let target = words.next().unwrap_or_default().to_owned();
+                seen.lock().expect("lock").push(target);
+                let mut upstream = TcpStream::connect(&to).expect("connect");
+                client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").expect("reply");
+                let (mut from, mut into) = (
+                    client.try_clone().expect("clone"),
+                    upstream.try_clone().expect("clone"),
+                );
+                thread::spawn(move || std::io::copy(&mut from, &mut into));
+                let _ = std::io::copy(&mut upstream, &mut client);
+                let _ = client.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        (address, asked)
     }
 
     impl Server {
@@ -1069,8 +1123,8 @@ mod tests {
                 v.version
             );
         }
-        assert!(http_agent("https://ingest.example.com").is_ok());
-        assert!(http_agent("ftp://ingest.example.com").is_err());
+        assert!(http_agent("https://ingest.example.com", None).is_ok());
+        assert!(http_agent("ftp://ingest.example.com", None).is_err());
     }
 
     #[test]

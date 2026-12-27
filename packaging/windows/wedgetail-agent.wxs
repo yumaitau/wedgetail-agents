@@ -20,6 +20,8 @@
                            not start the service, as it needs an endpoint first; an upgrade does.
     PRESETS                auto, none or a comma-separated list of preset ids, written to
                            [agent] presets together with ENDPOINT.
+    PROXY                  http://host:port of the HTTP proxy this host needs to reach the
+                           endpoint, written to [agent] proxy together with ENDPOINT.
     ENROLTOKEN             enrolment token (hidden: never in the installer log). Given to
                            `wedgetail-agent enrol` on standard input; skipped when the host is
                            already enrolled. A failed enrolment fails the install.
@@ -40,6 +42,7 @@
 
     <Property Id="ENDPOINT" Secure="yes" />
     <Property Id="PRESETS" Secure="yes" />
+    <Property Id="PROXY" Secure="yes" />
     <Property Id="ENROLTOKEN" Secure="yes" Hidden="yes" />
     <Property Id="ADD_EVENT_LOG_READERS" Value="1" Secure="yes" />
     <!-- The enrol action's data holds the token, so it is hidden from the log as well. -->
@@ -55,7 +58,7 @@
     <CustomAction Id="WedgetailServiceRecovery" BinaryRef="WedgetailCA" DllEntry="WedgetailServiceRecovery"
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <!-- CustomActionData for the deferred actions, "|"-separated (the last field may hold "|"). -->
-    <SetProperty Id="WedgetailConfigure" Value="[INSTALLFOLDER]wedgetail-agent.exe|[DataFolder]agent.toml|[PRESETS]|[ENDPOINT]"
+    <SetProperty Id="WedgetailConfigure" Value="[INSTALLFOLDER]wedgetail-agent.exe|[DataFolder]agent.toml|[PRESETS]|[PROXY]|[ENDPOINT]"
                  Before="WedgetailConfigure" Sequence="execute" />
     <SetProperty Id="WedgetailEnrol" Value="[INSTALLFOLDER]wedgetail-agent.exe|[DataFolder]agent.toml|[StateFolder]|[ENROLTOKEN]"
                  Before="WedgetailEnrol" Sequence="execute" />

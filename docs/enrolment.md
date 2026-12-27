@@ -223,6 +223,26 @@ Every request (enrol, rotate, events) uses the same HTTP client:
   again under the same batch id. After three in a row the batch counts as delivered, and `status`
   shows `empty reply from the server; taken as delivered`.
 
+## Proxies
+
+On a network that only lets hosts out through an HTTP proxy, set it in `agent.toml`:
+
+```toml
+[agent]
+endpoint = "https://ingest.example.com/"
+proxy = "http://proxy.example.com:3128"
+```
+
+Enrolment, events and rotation all use it. The proxy must allow `CONNECT` to the endpoint; it
+looks up the endpoint's name, so the host needs no external DNS, and it relays the encrypted
+connection without seeing the events or the credential. A user name or password in the setting is
+refused, because `agent.toml` is not a safe place for one: have the proxy allow the host instead.
+
+Without the setting the agent uses `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY` from its
+environment, with `NO_PROXY`. An administrator's shell often has these while the service does not,
+so `enrol` can work and the service still not reach the endpoint. The setting avoids that; it
+takes precedence, and `NO_PROXY` does not apply to it.
+
 ## status
 
 `wedgetail-agent status` starts with the enrolment, without secrets:

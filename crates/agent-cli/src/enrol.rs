@@ -85,6 +85,7 @@ pub fn read_token(
 pub fn enrol(
     store: &dyn CredentialStore,
     endpoint: &str,
+    proxy: Option<&str>,
     state_dir: &Path,
     force: bool,
     token: impl FnOnce() -> Result<Secret, String>,
@@ -110,7 +111,7 @@ pub fn enrol(
     }
     check_writable(state_dir)?;
     let request = EnrolRequest::detect()?;
-    let client = Client::new(endpoint)?;
+    let client = Client::through(endpoint, proxy)?;
     let token = token()?;
     let enrolled = client
         .enrol(&token, &request)
@@ -426,9 +427,14 @@ mod tests {
         EnrolmentInfo::new("h0st00000001", "https://ingest.example.com", 30, now_s())
             .save(&dir)
             .expect("save");
-        let err = enrol(&store, "https://ingest.example.com", &dir, false, || {
-            panic!("the token must not be read")
-        })
+        let err = enrol(
+            &store,
+            "https://ingest.example.com",
+            None,
+            &dir,
+            false,
+            || panic!("the token must not be read"),
+        )
         .expect_err("already enrolled");
         assert!(
             err.contains("already enrolled as host h0st00000001"),
@@ -451,9 +457,14 @@ mod tests {
         let store = FileCredential {
             path: dir.join("credential"),
         };
-        let err = enrol(&store, "https://ingest.example.com", &dir, false, || {
-            panic!("the token must not be read")
-        })
+        let err = enrol(
+            &store,
+            "https://ingest.example.com",
+            None,
+            &dir,
+            false,
+            || panic!("the token must not be read"),
+        )
         .expect_err("not writable");
         assert!(err.contains("cannot write to"), "{err}");
     }

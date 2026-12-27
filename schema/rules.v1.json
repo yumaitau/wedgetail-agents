@@ -135,6 +135,14 @@
             }
           ]
         },
+        "proxy": {
+          "description": "HTTP proxy for every request to the endpoint, `http://host[:port]`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "state_dir": {
           "description": "Disk buffer, checkpoints, status and credential. Defaults per OS.",
           "type": [

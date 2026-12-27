@@ -65,6 +65,9 @@ const MAX_RULE_FILES: usize = 1000;
 pub struct AgentConfig {
     /// Base URL of the Wedgetail ingest endpoint, `https://` only.
     pub endpoint: String,
+    /// `http://host[:port]` of the proxy every request goes through. `None` leaves it to the
+    /// environment (`HTTPS_PROXY` and so on), which services usually do not have.
+    pub proxy: Option<String>,
     /// Directory for the disk buffer, checkpoints, status file and credential.
     pub state_dir: PathBuf,
     pub buffer: BufferConfig,
@@ -92,6 +95,7 @@ pub struct AgentConfig {
 struct SettingLines {
     file: Option<PathBuf>,
     endpoint: Option<usize>,
+    proxy: Option<usize>,
     state_dir: Option<usize>,
     buffer: Option<usize>,
     limits: Option<usize>,
@@ -702,6 +706,10 @@ struct AgentSection {
     #[serde(default)]
     #[schemars(with = "Option<String>")]
     endpoint: Option<Spanned<String>>,
+    /// HTTP proxy for every request to the endpoint, `http://host[:port]`.
+    #[serde(default)]
+    #[schemars(with = "Option<String>")]
+    proxy: Option<Spanned<String>>,
     /// Disk buffer, checkpoints, status and credential. Defaults per OS.
     #[serde(default)]
     #[schemars(with = "Option<PathBuf>")]
@@ -1026,6 +1034,10 @@ impl AgentConfig {
             }
             (None, None) => String::new(),
         };
+        let proxy = agent.proxy.map(|p| {
+            lines.proxy = line(p.span());
+            p.into_inner()
+        });
         let state_dir = match (agent.state_dir, file.state_dir) {
             (Some(a), Some(b)) => {
                 problems.at(
@@ -1102,6 +1114,7 @@ impl AgentConfig {
 
         Some(Self {
             endpoint,
+            proxy,
             state_dir,
             buffer,
             limits,
@@ -1144,6 +1157,9 @@ impl AgentConfig {
             );
         } else if let Err(e) = validate_endpoint(&self.endpoint) {
             problems.at(file, self.lines.endpoint, e);
+        }
+        if let Some(Err(e)) = self.proxy.as_deref().map(validate_proxy) {
+            problems.at(file, self.lines.proxy, e);
         }
         if let Err(e) = validate_state_dir(&self.state_dir) {
             problems.at(file, self.lines.state_dir, e);
@@ -1354,6 +1370,23 @@ pub fn validate_endpoint(endpoint: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// `http://host[:port]`. The proxy only relays the TLS connection to the endpoint, so the
+/// connection to the proxy itself need not be encrypted. A password would be readable by
+/// everyone who can read `agent.toml`, so none is accepted.
+fn validate_proxy(proxy: &str) -> Result<(), String> {
+    let authority = proxy
+        .strip_prefix("http://")
+        .map(|rest| rest.strip_suffix('/').unwrap_or(rest));
+    if authority.is_some_and(valid_authority) {
+        Ok(())
+    } else if proxy.contains('@') {
+        // Not repeated: it may hold a password.
+        Err("proxy must not have a user name or password; let the proxy allow this host".into())
+    } else {
+        Err("proxy must be http://host[:port], for example http://proxy.example.com:3128".into())
+    }
 }
 
 fn valid_authority(authority: &str) -> bool {

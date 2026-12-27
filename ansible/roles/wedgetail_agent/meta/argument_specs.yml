@@ -104,7 +104,7 @@ argument_specs:
       wedgetail_agent_settings:
         type: dict
         default: {}
-        description: Other C([agent]) settings, such as C(max_open_files) or C(state_dir).
+        description: Other C([agent]) settings, such as C(proxy), C(max_open_files) or C(state_dir).
       wedgetail_agent_rules:
         type: list
         elements: dict

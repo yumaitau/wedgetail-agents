@@ -26,6 +26,7 @@ upgrade needs none of them: it keeps `agent.toml` and the enrolment, and starts 
 | --- | --- | --- |
 | `ENDPOINT` | Your ingest URL, `https://...` | Sets `endpoint` under `[agent]` in `agent.toml`, and starts the service at the end of the install. |
 | `PRESETS` | `auto`, `none` or a comma-separated list of preset ids, such as `windows-security,windows-powershell` | Sets `presets` under `[agent]`. Only used together with `ENDPOINT`. |
+| `PROXY` | `http://host:port` | Sets `proxy` under `[agent]`, for hosts that reach the endpoint through an HTTP proxy ([docs/enrolment.md](../../docs/enrolment.md#proxies)). Only used together with `ENDPOINT`. |
 | `ENROLTOKEN` | An enrolment token, `wge_...` | Enrols the host (see below). Skipped when the host is already enrolled. |
 | `ADD_EVENT_LOG_READERS` | `1` (default) or `0` | `1` adds `NT AUTHORITY\LOCAL SERVICE` to the built-in Event Log Readers group (`S-1-5-32-573`), which the Security and Sysmon presets need. `0` leaves group membership alone. |
 
@@ -35,10 +36,10 @@ msiexec /i wedgetail-agent-0.1.0-x86_64.msi /qn /l*v install.log `
   PRESETS=auto
 ```
 
-### ENDPOINT and PRESETS
+### ENDPOINT, PRESETS and PROXY
 
-The installer edits the existing `agent.toml`: it replaces `endpoint` and `presets` in the
-`[agent]` table (and a deprecated top-level `endpoint`), or adds the table, and keeps every
+The installer edits the existing `agent.toml`: it replaces `endpoint`, `presets` and `proxy`
+(those you give) in the `[agent]` table (and a deprecated top-level `endpoint`), or adds the table, and keeps every
 other line, comment and rule. The new file is checked with `wedgetail-agent check-config`
 (including `rules.d`) before it replaces the old one; if it is not valid, for example an
 `http://` endpoint or an unknown preset id, the install fails with exit code 1603, the
@@ -50,7 +51,7 @@ file a plain install creates, only SYSTEM and Administrators can change it, and 
 Running the same `msiexec /i` again on an installed host (as Intune and Group Policy do)
 applies the properties again and asks a running service to reload
 (`sc.exe control WedgetailAgent paramchange`). Edit your own rules in `rules.d\*.toml` or
-outside the `[agent]` table: the installer only ever touches those two keys.
+outside the `[agent]` table: the installer only ever touches those keys.
 
 ### ENROLTOKEN
 

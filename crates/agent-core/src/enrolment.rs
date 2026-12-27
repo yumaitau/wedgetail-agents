@@ -138,8 +138,13 @@ pub struct Client {
 impl Client {
     /// `endpoint` is the ingest base URL; `https://` only outside tests.
     pub fn new(endpoint: &str) -> Result<Self, String> {
+        Self::through(endpoint, None)
+    }
+
+    /// [`new`](Self::new) with the configured proxy, if there is one.
+    pub fn through(endpoint: &str, proxy: Option<&str>) -> Result<Self, String> {
         let endpoint = endpoint.trim_end_matches('/').to_owned();
-        let agent = http_agent(&endpoint)?;
+        let agent = http_agent(&endpoint, proxy)?;
         Ok(Self { endpoint, agent })
     }
 
@@ -366,6 +371,8 @@ pub struct RotationOptions {
     pub check_interval: Duration,
     pub retry_base: Duration,
     pub retry_cap: Duration,
+    /// See [`agent_config::AgentConfig::proxy`]; set by the agent.
+    pub proxy: Option<String>,
 }
 
 impl Default for RotationOptions {
@@ -374,6 +381,7 @@ impl Default for RotationOptions {
             check_interval: Duration::from_secs(3600),
             retry_base: Duration::from_secs(60),
             retry_cap: Duration::from_secs(3600),
+            proxy: None,
         }
     }
 }
@@ -402,7 +410,7 @@ impl Rotator {
         opts: RotationOptions,
     ) -> Result<Self, String> {
         Ok(Self {
-            client: Client::new(endpoint)?,
+            client: Client::through(endpoint, opts.proxy.as_deref())?,
             store,
             state_dir: state_dir.to_owned(),
             backoff: Backoff::new(opts.retry_base, opts.retry_cap),
@@ -786,6 +794,7 @@ mod tests {
             check_interval: Duration::from_millis(100),
             retry_base: Duration::from_millis(100),
             retry_cap: Duration::from_millis(400),
+            proxy: None,
         }
     }
 
@@ -1053,6 +1062,7 @@ mod tests {
                 check_interval: Duration::from_secs(60),
                 retry_base: Duration::from_millis(100),
                 retry_cap: Duration::from_millis(400),
+                proxy: None,
             },
         )
         .expect("rotator");
@@ -1106,6 +1116,7 @@ mod tests {
                 check_interval: Duration::from_secs(60),
                 retry_base: Duration::from_millis(100),
                 retry_cap: Duration::from_millis(400),
+                proxy: None,
             },
         )
         .expect("rotator");

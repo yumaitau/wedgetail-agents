@@ -280,6 +280,26 @@ jobs:
           $status = Get-Content "$env:ProgramData\Wedgetail\state\status.json" -Raw | ConvertFrom-Json
           if (-not ($status.collectors.rule_id -contains 'kept')) { throw 'the upgrade did not keep agent.toml' }
           if (-not (sc.exe qfailure WedgetailAgent | Select-String 'RESTART')) { throw 'no recovery actions after the upgrade' }
+      - name: The installer properties set agent.toml
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toml = "$env:ProgramData\Wedgetail\agent.toml"
+          function Msi([string[]] $properties, [string] $log) {
+            $p = Start-Process msiexec -ArgumentList (@('/i', 'upgrade\wedgetail-agent-x86_64.msi', '/qn', '/l*v', $log) + $properties) -Wait -PassThru
+            Select-String -Path $log -Pattern 'Wedgetail:' | ForEach-Object { Write-Host $_.Line }
+            $p.ExitCode
+          }
+          $code = Msi @('ENDPOINT=https://ingest.example.invalid/a', 'PRESETS=windows-system', 'PROXY=http://proxy.example.invalid:3128') 'properties.log'
+          if ($code -ne 0) { throw "install with properties failed: $code" }
+          $text = Get-Content $toml -Raw
+          foreach ($line in 'endpoint = "https://ingest.example.invalid/a"', 'presets = ["windows-system"]', 'proxy = "http://proxy.example.invalid:3128"', 'id = "kept"') {
+            if (-not $text.Contains($line)) { Write-Host $text; throw "agent.toml has no $line" }
+          }
+          # An invalid value fails the install and leaves the file alone.
+          $code = Msi @('ENDPOINT=https://ingest.example.invalid/b', 'PROXY=proxy.example.invalid') 'invalid.log'
+          if ($code -eq 0) { throw 'an invalid PROXY was accepted' }
+          if ((Get-Content $toml -Raw) -ne $text) { throw 'a failed install changed agent.toml' }
       # Full presets and MSI property checks are in .github/scripts/windows-e2e.ps1
       # and .github/scripts/windows-msi-properties.ps1.
       - name: Agent log

@@ -114,6 +114,7 @@ max_open_files = 1000
 | Field | Type | Default | Valid values |
 | --- | --- | --- | --- |
 | `endpoint` | string | required | `https://host[:port][/path]`; no credentials, query or fragment; at most 2,048 characters. Plain `http://` is refused. |
+| `proxy` | string | none | `http://host[:port]` of an HTTP proxy for every request to the endpoint, with no user name or password. See [Proxies](enrolment.md#proxies). |
 | `buffer_max_mb` | integer | `256` | 16 to 65,536. When the disk buffer is full the oldest unsent events are dropped and counted in the heartbeat (`dropped.buffer_full`). If the disk itself is full or failing, no event is dropped for it: collection waits, the affected rule shows the error in `wedgetail-agent status`, and it carries on once the disk can be written. Sending does not stop, so the agent's own share of a full disk is freed as soon as the server can be reached. |
 | `presets` | string or list | `"auto"` | `"auto"`, a list of preset ids, a list with `"auto"` plus opt-in presets (`["auto", "linux-containers"]`), or `[]` for none. Unknown ids are errors; ids for another OS are skipped with a warning. |
 | `disable_rules` | list of rule ids | `[]` | Rule ids from presets or rule files to switch off. An id also switches off the rules under it: `linux-core.auth` switches off `linux-core.auth.journald` too, and `linux-core` every rule of that preset. An id that matches no rule is a warning, not an error, so one file can be shared by hosts that load different presets. |

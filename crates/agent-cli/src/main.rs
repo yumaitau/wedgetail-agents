@@ -268,6 +268,7 @@ fn credential_store(_state_dir: &Path) -> Arc<dyn CredentialStore> {
 
 fn enrol_command(config_path: &Path, explicit_config: bool, args: &Args) -> Result<(), String> {
     let config = AgentConfig::load(config_path);
+    let proxy = config.as_ref().ok().and_then(|c| c.proxy.clone());
     let (endpoint, state_dir) = match (&args.endpoint, config) {
         (Some(endpoint), Ok(config)) => {
             let endpoint = endpoint.trim_end_matches('/').to_owned();
@@ -302,7 +303,7 @@ fn enrol_command(config_path: &Path, explicit_config: bool, args: &Args) -> Resu
     };
     agent_config::validate_endpoint(&endpoint)?;
     let store = credential_store(&state_dir);
-    let message = enrol::enrol(store.as_ref(), &endpoint, &state_dir, args.force, || {
+    let token = || {
         let stdin = std::io::stdin();
         let is_terminal = stdin.is_terminal();
         enrol::read_token(
@@ -312,7 +313,15 @@ fn enrol_command(config_path: &Path, explicit_config: bool, args: &Args) -> Resu
             is_terminal,
             &mut || rpassword::prompt_password("Enrolment token (not shown): "),
         )
-    })?;
+    };
+    let message = enrol::enrol(
+        store.as_ref(),
+        &endpoint,
+        proxy.as_deref(),
+        &state_dir,
+        args.force,
+        token,
+    )?;
     out(&message);
     Ok(())
 }
@@ -500,6 +509,7 @@ fn check_config(config_path: &Path, json: bool) -> Result<ExitCode, String> {
             "ok": true,
             "config": config_path.display().to_string(),
             "endpoint": config.endpoint_base(),
+            "proxy": config.proxy,
             "state_dir": config.state_dir.display().to_string(),
             "buffer_max_mb": config.buffer.max_mb,
             "presets": config.presets,
@@ -518,8 +528,12 @@ fn check_config(config_path: &Path, json: bool) -> Result<ExitCode, String> {
     } else {
         config.presets.join(", ")
     };
+    let proxy = config
+        .proxy
+        .as_ref()
+        .map_or_else(String::new, |p| format!("\n  proxy: {p}"));
     out(&format!(
-        "{}: OK\n  endpoint: {}\n  state_dir: {}\n  buffer: {} MiB\n  presets: {presets}\n  rules: {enabled} enabled, {} disabled",
+        "{}: OK\n  endpoint: {}{proxy}\n  state_dir: {}\n  buffer: {} MiB\n  presets: {presets}\n  rules: {enabled} enabled, {} disabled",
         config_path.display(),
         config.endpoint_base(),
         config.state_dir.display(),

@@ -134,7 +134,7 @@ the role.
 | `wedgetail_agent_presets` | `[auto]` | `auto`, a list of preset ids, or `[]` |
 | `wedgetail_agent_disable_rules` | `[]` | Rule ids to switch off |
 | `wedgetail_agent_buffer_max_mb` | `256` | Disk buffer cap in MiB |
-| `wedgetail_agent_settings` | `{}` | Other `[agent]` settings (`max_open_files`, `state_dir`) |
+| `wedgetail_agent_settings` | `{}` | Other `[agent]` settings (`proxy`, `max_open_files`, `state_dir`) |
 | `wedgetail_agent_rules` | `[]` | Rules written as `[[rule]]` in `agent.toml` |
 | `wedgetail_agent_config_extra` | `""` | TOML text added after `[agent]` (`[limits]`, `[heartbeat]`) |
 | `wedgetail_agent_rules_d` | `{}` | `rules.d` files: name (without `.toml`) to a list of rules or TOML text |

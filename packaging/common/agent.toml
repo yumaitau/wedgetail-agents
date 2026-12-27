@@ -17,6 +17,8 @@ schema_version = 1
 [agent]
 # Your Wedgetail ingest URL (https only), from the Wedgetail console.
 # endpoint = "https://<your ingest URL>"
+# HTTP proxy, if this host needs one to reach it.
+# proxy = "http://proxy.example.com:3128"
 
 # Disk buffer cap in MiB. When full, the oldest unsent events are dropped and counted.
 buffer_max_mb = 256
