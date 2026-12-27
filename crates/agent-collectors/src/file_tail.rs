@@ -14,7 +14,8 @@
 //! Each file's checkpoint is its identity plus the byte offset after the last complete event
 //! handed to the pipeline. A partial last line is not sent until its newline arrives, or until
 //! the file is rotated away; a pending multiline event is checkpointed at its first line, so a
-//! restart reads and joins it again.
+//! restart reads and joins it again. Lines left in a file that was rotated while the agent was
+//! stopped are read from the renamed file next to it.
 //!
 //! The rule's `format` picks how bytes become events: text lines (default), audit records
 //! merged per event ([`crate::auditd`], checkpointed at the first record of the oldest
@@ -60,6 +61,8 @@ const MAX_RETIRED: usize = 4096;
 const MAX_WARNED: usize = 4096;
 /// Most paths one glob expansion walks.
 const MAX_GLOB_MATCHES: usize = 100_000;
+/// Rotated copies that no longer hold the lines as they were written.
+const COMPRESSED: &[&str] = &[".gz", ".bz2", ".xz", ".zst", ".lz4", ".zip", ".Z"];
 
 type FileId = (u64, u64);
 
@@ -581,19 +584,7 @@ impl FileTail {
                 self.warn_once(&path, &format!("{}: {e}", path.display()));
                 continue;
             }
-            let assembler = self
-                .multiline
-                .is_some()
-                .then(|| Assembler::new(self.max_line_bytes));
-            let mut h =
-                Harvester::from_open(file, actual_id, path.clone(), offset, slot, assembler);
-            match self.format {
-                FileFormat::Auditd => {
-                    h.audit = Some(auditd::Assembler::new(self.max_line_bytes));
-                }
-                FileFormat::Utmp => h.record_size = Some(self.utmp_layout.utmp_size()),
-                FileFormat::Lines | FileFormat::Lastlog => {}
-            }
+            let h = self.harvester(file, actual_id, path.clone(), offset, slot);
             self.clear_warned(&path);
             if self.is_plain_watch(&path) {
                 self.plain_positions.insert(
@@ -614,29 +605,137 @@ impl FileTail {
         self.first_scan = false;
     }
 
-    fn initial_offset(&mut self, path: &Path, id: FileId, len: u64) -> u64 {
-        let align = |offset: u64| {
-            if self.format == FileFormat::Utmp {
-                let size = self.utmp_layout.utmp_size() as u64;
-                offset - offset % size
-            } else {
-                offset
+    /// A reader for an open file, set up for the rule's format.
+    fn harvester(
+        &self,
+        file: File,
+        id: FileId,
+        path: PathBuf,
+        offset: u64,
+        slot: FileSlot,
+    ) -> Harvester {
+        let assembler = self
+            .multiline
+            .is_some()
+            .then(|| Assembler::new(self.max_line_bytes));
+        let mut h = Harvester::from_open(file, id, path, offset, slot, assembler);
+        match self.format {
+            FileFormat::Auditd => {
+                h.audit = Some(auditd::Assembler::new(self.max_line_bytes));
             }
-        };
-        let resume = |offset: u64| if offset <= len { align(offset) } else { 0 };
-        if let Some(offset) = self.retired.remove(&id) {
+            FileFormat::Utmp => h.record_size = Some(self.utmp_layout.utmp_size()),
+            FileFormat::Lines | FileFormat::Lastlog => {}
+        }
+        h
+    }
+
+    /// Whether the rule reads `path`: named or matched by a glob, and not excluded.
+    fn reads(&self, path: &Path) -> bool {
+        !self.excluded(path)
+            && self.watches.iter().any(|w| match &w.glob {
+                None => w.path == path,
+                Some(pattern) => glob::Pattern::new(pattern)
+                    .is_ok_and(|p| p.matches_path_with(path, match_options())),
+            })
+    }
+
+    /// Read what was left in files that were rotated while the agent was stopped. Such a file
+    /// is still in its directory, usually under its old name with something added
+    /// (`auth.log.1`, `auth.log-20261227`), which a plain path does not match. It is found by
+    /// inode number, read from its checkpoint, and let go like any other rotated file.
+    fn resume_rotated(&mut self) {
+        let mut listings: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for (path, pos) in self.saved.clone() {
+            let open =
+                |h: &Harvester| h.id == (pos.dev, pos.ino) || (h.path == path && h.id.1 == pos.ino);
+            if self.harvesters.iter().any(open) || !self.reads(&path) {
+                continue;
+            }
+            let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            let name = name.to_string_lossy();
+            let names = listings.entry(dir.to_path_buf()).or_insert_with(|| {
+                std::fs::read_dir(dir)
+                    .map(|entries| {
+                        entries
+                            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            let found = names
+                .iter()
+                .filter(|n| n.len() > name.len() && n.starts_with(&*name))
+                .filter(|n| !COMPRESSED.iter().any(|c| n.ends_with(c)))
+                .map(|n| dir.join(n))
+                .filter(|p| !self.excluded(p))
+                .find_map(|p| {
+                    let canonical = paths::check_file(&p, dir, &self.env.protected).ok()?;
+                    let mut file = File::open(canonical).ok()?;
+                    let (id, len) = (handle_id(&file).ok()?, file.metadata().ok()?.len());
+                    // The device number is not compared: see `initial_offset`.
+                    if id.1 != pos.ino
+                        || len < pos.offset
+                        || self.harvesters.iter().any(|h| h.id == id)
+                    {
+                        return None;
+                    }
+                    let offset = self.align(pos.offset);
+                    file.seek(SeekFrom::Start(offset)).ok()?;
+                    Some((file, id, offset))
+                });
+            let Some((file, id, offset)) = found else {
+                continue;
+            };
+            let Some(slot) = self.env.open_files.acquire() else {
+                log::warn!(
+                    "{}: not reading the rest of {} from before it was rotated: too many files are open",
+                    self.template.rule_id,
+                    path.display()
+                );
+                continue;
+            };
+            log::info!(
+                "{} was rotated while the agent was stopped; reading the rest of it",
+                path.display()
+            );
+            let mut h = self.harvester(file, id, path, offset, slot);
+            h.seen = false;
+            // Before the files opened by the scan: these lines are older.
+            self.harvesters.insert(0, h);
+        }
+    }
+
+    /// Binary records start at a record boundary.
+    fn align(&self, offset: u64) -> u64 {
+        if self.format == FileFormat::Utmp {
+            offset - offset % self.utmp_layout.utmp_size() as u64
+        } else {
+            offset
+        }
+    }
+
+    fn initial_offset(&mut self, path: &Path, id: FileId, len: u64) -> u64 {
+        let retired = self.retired.remove(&id);
+        let resume = |offset: u64| if offset <= len { self.align(offset) } else { 0 };
+        if let Some(offset) = retired {
             return resume(offset);
         }
         if let Some(pos) = self.saved.values().find(|p| (p.dev, p.ino) == id) {
             return resume(pos.offset);
         }
-        if self.saved.contains_key(path) {
-            // A different file at a checkpointed path: rotated while the agent was stopped.
+        if let Some(pos) = self.saved.get(path) {
+            // The same inode number at the same path is the same file: device numbers can
+            // change when the host reboots (btrfs, LVM, several NVMe disks).
+            if self.first_scan && pos.ino == id.1 {
+                return resume(pos.offset);
+            }
+            // A different file: rotated while the agent was stopped.
             return 0;
         }
         match (self.first_scan, self.start_at) {
-            // Binary records start at a record boundary.
-            (true, StartAt::End) => align(len),
+            (true, StartAt::End) => self.align(len),
             // New since the agent started, or start_at = "beginning".
             _ => 0,
         }
@@ -971,6 +1070,7 @@ impl Collector for FileTail {
         self.warned_overflow = false;
         self.first_scan = true;
         self.scan();
+        self.resume_rotated();
         self.next_scan = Instant::now() + self.scan_interval;
         Ok(())
     }

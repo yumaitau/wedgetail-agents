@@ -221,7 +221,10 @@ is read once, a renamed file is drained before it is let go, and a glob that als
 rotated names (`app.log*`) does not read the same lines twice. On Linux and macOS a rotated
 file stays open until it has had no new lines for 30 seconds, because a daemon keeps writing
 to it until logrotate tells it to reopen its log; at the `max_open_files` cap it is let go as
-soon as it is drained. Exclude compressed rotations (`*.gz`) anyway: they are not text.
+soon as it is drained. Lines left in a file that was rotated while the agent was stopped are
+read too, as long as it is next to the new one, not compressed, and named like it with
+something added (`app.log.1`, `app.log-20261227`). Exclude compressed rotations (`*.gz`)
+anyway: they are not text.
 
 ### `format`
 
@@ -263,7 +266,8 @@ multiline = { pattern = '\\$', match = "before" }
 Linux only. Follows the systemd journal through `journalctl`. Events carry the journal fields
 `MESSAGE`, `_SYSTEMD_UNIT`, `SYSLOG_IDENTIFIER`, `_PID`, `_UID`, `PRIORITY`,
 `SYSLOG_FACILITY`, `_TRANSPORT`, `_COMM` and `_EXE` in `fields`, and no `body`. Text over
-64 KiB is cut and the event marked `attrs.truncated = true`.
+64 KiB is cut and the event marked `attrs.truncated = true`. A new rule starts at new entries;
+after that a restart continues where the rule left off.
 
 ```toml
 [[rule]]

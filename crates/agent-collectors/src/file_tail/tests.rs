@@ -1100,3 +1100,89 @@ fn a_line_longer_than_a_poll_is_read_without_waiting() {
     assert_eq!(batch.events[0].attrs["truncated"], true);
     assert_eq!(batch.events[1].body.as_deref(), Some("ok"));
 }
+
+fn file_positions(cp: &Checkpoint) -> BTreeMap<PathBuf, FilePosition> {
+    match cp {
+        Checkpoint::File { files } => files.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Reads what is there and stops, returning the checkpoint.
+fn read_and_stop(spec: &FileSpec) -> Checkpoint {
+    let mut t = tail_spec(spec.clone(), CollectorEnv::default());
+    t.start(None).expect("start");
+    let batch = t.poll(1000, Duration::ZERO).expect("poll");
+    batch.checkpoint.expect("checkpoint")
+}
+
+#[test]
+fn lines_left_in_a_file_rotated_while_stopped_are_read_first() {
+    for rotated in ["auth.log.1", "auth.log-20261227"] {
+        let dir = Dir::new("rotated-stopped");
+        let path = dir.0.join("auth.log");
+        append(&path, "one\n");
+        let spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
+        let cp = read_and_stop(&spec);
+
+        // While stopped: more lines, a rotation, an older compressed copy, a new file.
+        append(&path, "two\nthree\n");
+        std::fs::rename(&path, dir.0.join(rotated)).expect("rename");
+        append(&dir.0.join("auth.log.2.gz"), "not text\n");
+        append(&path, "four\n");
+
+        let mut t = tail_spec(spec, CollectorEnv::default());
+        t.start(Some(cp)).expect("restart");
+        assert_eq!(
+            paths_of(&mut t),
+            [
+                ("auth.log".to_owned(), "two".to_owned()),
+                ("auth.log".to_owned(), "three".to_owned()),
+                ("auth.log".to_owned(), "four".to_owned())
+            ],
+            "{rotated}"
+        );
+        assert!(bodies(&mut t).is_empty());
+        assert_eq!(t.harvesters.len(), 1, "the rotated file is let go");
+    }
+}
+
+#[test]
+fn a_rotated_file_is_only_resumed_for_a_path_the_rule_still_reads() {
+    let dir = Dir::new("rotated-scope");
+    let (kept, dropped) = (dir.0.join("kept.log"), dir.0.join("dropped.log"));
+    append(&kept, "k1\n");
+    append(&dropped, "d1\n");
+    let cp = read_and_stop(&FileSpec::new(
+        vec![dir.0.join("*.log")],
+        StartAt::Beginning,
+    ));
+    for path in [&kept, &dropped] {
+        append(path, "while stopped\n");
+        std::fs::rename(path, path.with_extension("log.1")).expect("rename");
+    }
+    // The rule now excludes one of them.
+    let mut spec = FileSpec::new(vec![dir.0.join("*.log")], StartAt::Beginning);
+    spec.exclude = vec!["dropped*".into()];
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(Some(cp)).expect("restart");
+    assert_eq!(
+        paths_of(&mut t),
+        [("kept.log".to_owned(), "while stopped".to_owned())]
+    );
+}
+
+/// st_dev is not stable across reboots on btrfs, LVM and some NVMe hosts.
+#[test]
+fn a_new_device_number_after_a_reboot_does_not_resend_the_file() {
+    let dir = Dir::new("new-dev");
+    let path = dir.0.join("a.log");
+    append(&path, "one\ntwo\n");
+    let spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
+    let mut files = file_positions(&read_and_stop(&spec));
+    files.get_mut(&path).expect("position").dev ^= 1;
+    append(&path, "three\n");
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(Some(Checkpoint::File { files })).expect("restart");
+    assert_eq!(bodies(&mut t), ["three"]);
+}

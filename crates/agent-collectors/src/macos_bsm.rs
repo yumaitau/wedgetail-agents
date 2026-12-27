@@ -623,15 +623,13 @@ mod collector {
             })
         }
 
-        /// The file in the trail directory with this identity (a rotated, renamed trail).
-        fn find(&self, dev: u64, ino: u64) -> Option<PathBuf> {
+        /// The file in the trail directory with this inode number (a rotated, renamed trail).
+        /// The device number can change when the Mac restarts, so it is not compared.
+        fn find(&self, ino: u64) -> Option<PathBuf> {
             fs::read_dir(&self.dir)
                 .ok()?
                 .filter_map(Result::ok)
-                .find(|e| {
-                    e.metadata()
-                        .is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino)
-                })
+                .find(|e| e.metadata().is_ok_and(|m| m.is_file() && m.ino() == ino))
                 .map(|e| e.path())
         }
 
@@ -815,7 +813,7 @@ mod collector {
                 )
             });
             self.trail = Some(match saved.or(previous) {
-                Some((_, pos)) => match self.find(pos.dev, pos.ino) {
+                Some((_, pos)) => match self.find(pos.ino) {
                     // The trail we were reading, possibly renamed by a rotation since.
                     Some(path) => Trail::open(&path, Some(pos.offset))?,
                     // Gone: everything in the current trail is new to us.
