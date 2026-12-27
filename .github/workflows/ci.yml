@@ -696,6 +696,20 @@ jobs:
           sudo /usr/bin/true
           .github/scripts/macos-sshd-login.sh
           sleep 10
+          # The agent holds live messages back until it has caught up with those from before it
+          # started, which can take a while on a busy runner.
+          for i in $(seq 0 80); do
+            if sudo sh -c 'cat "/Library/Application Support/Wedgetail/state/buffer/"*.seg' | grep -a 'Accepted publickey' >/dev/null; then
+              echo "the login was buffered after $((10 + i)) s or less"
+              break
+            fi
+            if [ "$i" = 80 ]; then
+              ps -axo pid,etime,time,command | grep '[/]usr/bin/log' || true
+              sudo log show --last 5m --info --style compact --predicate 'process BEGINSWITH "sshd"' | tail -n 20 || true
+              sudo tail -n 40 /Library/Logs/Wedgetail/agent.log
+            fi
+            sleep 1
+          done
           # Read the buffered wire lines back and check for the two events.
           sudo sh -c 'cat "/Library/Application Support/Wedgetail/state/buffer/"*.seg' > buffer.bin
           sudo log show --last 3m --style syslog --predicate 'process == "sudo"' > sudo.log || true
