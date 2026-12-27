@@ -4,7 +4,7 @@
 // and file ACL FFI.
 #![deny(unsafe_code)]
 
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -211,9 +211,17 @@ fn main() -> ExitCode {
     }
 }
 
-#[allow(clippy::print_stdout)]
+/// Print to standard output. `println!` would panic when the reader has gone, as in
+/// `status | head`; there is no one left to tell. Anything else, such as a full disk behind a
+/// redirect, is an error.
 fn out(text: &str) {
-    println!("{text}");
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = writeln!(stdout, "{text}").and_then(|()| stdout.flush())
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        let _ = fail(&format!("cannot write the output: {e}"));
+        std::process::exit(1);
+    }
 }
 
 #[allow(clippy::print_stderr)]

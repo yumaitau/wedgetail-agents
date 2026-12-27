@@ -262,3 +262,22 @@ fn check_config_accepts_bare_relative_config_filename() {
     assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
     assert!(stdout.contains("OK"), "{stdout}");
 }
+
+/// As in `wedgetail-agent help | head -1` or `status | grep -q ...`: the reader has gone before
+/// everything is written.
+#[test]
+fn a_closed_pipe_is_not_a_crash() {
+    for args in [&["help"][..], &["list-presets", "--json"], &["version"]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_wedgetail-agent"))
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        drop(child.stdout.take());
+        let out = child.wait_with_output().expect("wait");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {} {stderr}", out.status);
+        assert!(stderr.is_empty(), "{args:?}: {stderr}");
+    }
+}
