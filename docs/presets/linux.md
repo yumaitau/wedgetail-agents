@@ -55,7 +55,7 @@ Authentication (`linux-core.sshd`, `linux-core.auth`):
    Alma, Oracle and Amazon Linux (`rhel`, `fedora`, `centos`, `rocky`, `almalinux`, `ol`,
    `amzn`) `/var/log/secure`; others either.
 2. Otherwise the journal, when journald runs (`/run/systemd/journal` exists) and
-   `/usr/bin/journalctl` is installed: `.journald`.
+   `journalctl` (`/usr/bin/journalctl` or `/bin/journalctl`) is installed: `.journald`.
 3. Otherwise `/var/log/auth.log` or `/var/log/secure` if either exists, then busybox
    `/var/log/messages` (`.messages`).
 4. With none of them the file rule stays on and picks the file up when it appears.

@@ -265,10 +265,10 @@ allowed events are not collected: App Control does not log allowed files by defa
   The presets keep every rule at 20 ids or fewer (a test enforces it) and split categories
   into separate rules instead, which also lets you disable one category.
 - **Bookmarks.** After every batch is written to the disk buffer, the agent saves the
-  subscription's bookmark (`<state>\checkpoints`). A restart, reload or crash resumes after
+  subscription's bookmark (`<state>\checkpoints.json`). A restart, reload or crash resumes after
   the bookmark, so events written while the agent was stopped are sent once and nothing is
-  sent twice. With no bookmark (first start, or a new rule) a subscription starts at new
-  events only; history is not back-filled.
+  sent twice. With no bookmark (first start, a new rule, or a stale/mismatched bookmark after a
+  channel change) a subscription starts at new events only; history is not back-filled.
 - **Shape.** The rendered event XML (`EvtRenderEventXml`) becomes `fields`: `System` (numbers
   for `EventID`, `Version`, `Level`, `Task`, `Opcode`, `EventRecordID`; attributes as objects
   such as `Provider.Name` and `TimeCreated.SystemTime`), `EventData` (named `Data` elements as

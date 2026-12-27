@@ -7,13 +7,14 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
 use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::Control;
@@ -44,6 +45,7 @@ fn service_main(_arguments: Vec<OsString>) {
 }
 
 fn status(state: ServiceState, exit: u32) -> ServiceStatus {
+    let pending = state == ServiceState::StopPending;
     ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: state,
@@ -55,16 +57,25 @@ fn status(state: ServiceState, exit: u32) -> ServiceStatus {
             ServiceControlAccept::empty()
         },
         exit_code: ServiceExitCode::Win32(exit),
-        checkpoint: 0,
-        wait_hint: Duration::from_secs(30),
+        checkpoint: u32::from(pending),
+        wait_hint: if pending {
+            Duration::from_secs(30)
+        } else {
+            Duration::ZERO
+        },
         process_id: None,
     }
 }
 
 fn run_service() -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
+    let status_handle: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
+    let handler_status = Arc::clone(&status_handle);
     let handle = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
+            if let Some(h) = handler_status.get() {
+                let _ = h.set_service_status(status(ServiceState::StopPending, 0));
+            }
             let _ = tx.send(Control::Stop);
             ServiceControlHandlerResult::NoError
         }
@@ -77,6 +88,7 @@ fn run_service() -> Result<(), String> {
         _ => ServiceControlHandlerResult::NotImplemented,
     })
     .map_err(|e| e.to_string())?;
+    let _ = status_handle.set(handle);
     handle
         .set_service_status(status(ServiceState::Running, 0))
         .map_err(|e| e.to_string())?;

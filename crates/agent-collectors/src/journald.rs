@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::MAX_LINE_BYTES;
+use crate::{Checkpoint, MAX_LINE_BYTES};
 
 /// Journal fields kept in `fields` (the wire contract's subset).
 pub const FIELDS: &[&str] = &[
@@ -37,7 +37,7 @@ pub fn parse_line(line: &[u8]) -> Option<JournalEntry> {
         return None;
     };
     let cursor = match obj.remove("__CURSOR")? {
-        Value::String(c) if !c.is_empty() && c.len() <= 1024 => c,
+        Value::String(c) if is_valid_cursor(&c) => c,
         _ => return None,
     };
     let ts_us = match obj.get("__REALTIME_TIMESTAMP")? {
@@ -96,6 +96,37 @@ fn cut(mut s: String) -> String {
     s
 }
 
+/// Whether `cursor` is a syntactically valid journald cursor token (non-empty printable
+/// non-whitespace ASCII, at most 1,024 bytes).
+pub fn is_valid_cursor(cursor: &str) -> bool {
+    !cursor.is_empty() && cursor.len() <= 1024 && cursor.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Whether a `journalctl` exit error indicates that `--after-cursor` rejected the saved cursor.
+pub fn is_cursor_error(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("cursor")
+}
+
+/// Pick the starting cursor for `journalctl`, dropping invalid checkpoints or a cursor that
+/// `journalctl` already rejected so the collector recovers to live entries instead of looping.
+pub fn select_start_cursor(
+    checkpoint: Option<Checkpoint>,
+    rejected_cursor: Option<&str>,
+) -> (Option<String>, Option<&'static str>) {
+    match checkpoint {
+        Some(Checkpoint::Journald { cursor }) if !is_valid_cursor(&cursor) => (
+            None,
+            Some("ignoring invalid journal cursor checkpoint; starting from live entries"),
+        ),
+        Some(Checkpoint::Journald { cursor }) if rejected_cursor == Some(cursor.as_str()) => (
+            None,
+            Some("journalctl rejected saved cursor; starting from live entries"),
+        ),
+        Some(Checkpoint::Journald { cursor }) => (Some(cursor), None),
+        _ => (None, None),
+    }
+}
+
 /// `journalctl` arguments for a start position, match list and highest priority kept.
 pub fn journalctl_args(
     cursor: Option<&str>,
@@ -127,14 +158,18 @@ pub use collector::Journald;
 
 #[cfg(target_os = "linux")]
 mod collector {
+    use std::path::Path;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use super::{journalctl_args, parse_line};
+    use super::{is_cursor_error, journalctl_args, parse_line, select_start_cursor};
     use crate::subprocess::LineProcess;
     use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate};
 
-    const JOURNALCTL: &str = "/usr/bin/journalctl";
+    pub(super) fn journalctl_bin() -> &'static str {
+        agent_config::linux::journalctl_path(&|p| Path::new(p).exists())
+            .unwrap_or(agent_config::linux::JOURNALCTL)
+    }
 
     #[derive(Debug)]
     pub struct Journald {
@@ -142,6 +177,8 @@ mod collector {
         matches: Vec<String>,
         priority_max: Option<u8>,
         cursor: Option<String>,
+        resumed_with_cursor: Option<String>,
+        rejected_cursor: Option<String>,
         process: Option<LineProcess>,
     }
 
@@ -156,6 +193,8 @@ mod collector {
                 matches,
                 priority_max,
                 cursor: None,
+                resumed_with_cursor: None,
+                rejected_cursor: None,
                 process: None,
             }
         }
@@ -167,12 +206,15 @@ mod collector {
         }
 
         fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
-            self.cursor = match checkpoint {
-                Some(Checkpoint::Journald { cursor }) => Some(cursor),
-                _ => None,
-            };
+            let (cursor, warning) =
+                select_start_cursor(checkpoint, self.rejected_cursor.as_deref());
+            if let Some(msg) = warning {
+                log::warn!("{}: {msg}", self.template.rule_id);
+            }
+            self.cursor = cursor;
+            self.resumed_with_cursor = self.cursor.clone();
             self.process = None;
-            let mut command = Command::new(JOURNALCTL);
+            let mut command = Command::new(journalctl_bin());
             command.args(journalctl_args(
                 self.cursor.as_deref(),
                 &self.matches,
@@ -191,7 +233,17 @@ mod collector {
             let mut events = Vec::new();
             while events.len() < max_events {
                 let line = if events.is_empty() {
-                    process.recv(deadline.saturating_duration_since(Instant::now()))?
+                    match process.recv(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(line) => line,
+                        Err(e) => {
+                            if let Some(bad) = self.resumed_with_cursor.take()
+                                && is_cursor_error(&e.0)
+                            {
+                                self.rejected_cursor = Some(bad);
+                            }
+                            return Err(e);
+                        }
+                    }
                 } else {
                     match process.try_recv() {
                         Ok(line) => line,
@@ -207,6 +259,8 @@ mod collector {
                     );
                     continue;
                 };
+                self.resumed_with_cursor = None;
+                self.rejected_cursor = None;
                 self.cursor = Some(entry.cursor);
                 events.push(self.template.event(entry.ts_us, None, entry.fields));
             }
@@ -297,6 +351,43 @@ mod tests {
         assert!(!args.iter().any(|a| a.starts_with("--priority")));
         assert!(args.contains(&"--output=json".to_owned()));
     }
+
+    #[test]
+    fn validates_cursors_and_recovers_from_bad_or_rejected_checkpoints() {
+        assert!(is_valid_cursor("s=abc;i=1f;b=deadbeef;m=10;t=20;x=30"));
+        assert!(!is_valid_cursor(""));
+        assert!(!is_valid_cursor("s=1\ni=2"));
+        assert!(!is_valid_cursor("s=1 i=2"));
+        assert!(!is_valid_cursor(&"a".repeat(1025)));
+
+        assert!(is_cursor_error(
+            "/usr/bin/journalctl exited (exit status: 1): Failed to parse cursor: Invalid argument"
+        ));
+        assert!(is_cursor_error("Failed to seek to CURSOR"));
+        assert!(!is_cursor_error(
+            "/usr/bin/journalctl exited (exit status: 1): Permission denied"
+        ));
+
+        // Corrupt control-character checkpoint is ignored immediately.
+        let bad = Checkpoint::Journald {
+            cursor: "bad\ncursor".into(),
+        };
+        let (cur, warn) = select_start_cursor(Some(bad), None);
+        assert_eq!(cur, None);
+        assert!(warn.is_some());
+
+        // A syntactically valid cursor that journalctl previously rejected falls back to live.
+        let rejected = Checkpoint::Journald {
+            cursor: "s=bad;i=zzz".into(),
+        };
+        assert_eq!(
+            select_start_cursor(Some(rejected.clone()), None),
+            (Some("s=bad;i=zzz".into()), None)
+        );
+        let (cur, warn) = select_start_cursor(Some(rejected), Some("s=bad;i=zzz"));
+        assert_eq!(cur, None);
+        assert!(warn.is_some());
+    }
 }
 
 /// Runs the real `journalctl`; skipped where the journal is not readable.
@@ -307,11 +398,11 @@ mod os_tests {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::Journald;
+    use super::{Journald, collector::journalctl_bin};
     use crate::{Checkpoint, Collector, EventTemplate};
 
     fn journal_readable() -> bool {
-        Command::new("/usr/bin/journalctl")
+        Command::new(journalctl_bin())
             .args(["--lines=1", "--quiet"])
             .stdout(Stdio::null())
             .status()
@@ -368,5 +459,33 @@ mod os_tests {
         c.start(cp).expect("restart");
         let (got, _) = collect(&mut c, 2, 5);
         assert_eq!(got, ["two"]);
+    }
+
+    #[test]
+    fn recovers_from_rejected_cursor() {
+        if !journal_readable() {
+            eprintln!("journal not readable here; skipping");
+            return;
+        }
+        let ident = format!("wt-bad-cursor-{}", std::process::id());
+        let template = EventTemplate::new("j", "journald", None, &BTreeMap::new());
+        let matches = vec![format!("SYSLOG_IDENTIFIER={ident}")];
+        let bad = Some(Checkpoint::Journald {
+            cursor: "not-a-valid-systemd-cursor".into(),
+        });
+        let mut c = Journald::new(template, matches, None);
+        c.start(bad.clone()).expect("start with bad cursor");
+        let err = c
+            .poll(100, Duration::from_secs(5))
+            .expect_err("journalctl should reject bad cursor");
+        assert!(super::is_cursor_error(&err.0), "{err}");
+
+        // Restarting with the same rejected checkpoint falls back to live entries.
+        c.start(bad).expect("restart after rejection");
+        std::thread::sleep(Duration::from_secs(1));
+        send(&ident, "recovered");
+        let (got, cp) = collect(&mut c, 1, 20);
+        assert_eq!(got, ["recovered"]);
+        assert!(cp.is_some());
     }
 }

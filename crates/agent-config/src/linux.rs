@@ -23,6 +23,8 @@ pub const AUDIT_LOG: &str = "/var/log/audit/audit.log";
 pub const JOURNAL_RUNTIME_DIR: &str = "/run/systemd/journal";
 /// The binary the journald collector runs.
 pub const JOURNALCTL: &str = "/usr/bin/journalctl";
+/// Fallback location on older non-usrmerge Linux distributions.
+pub const JOURNALCTL_FALLBACK: &str = "/bin/journalctl";
 
 /// Longest os-release file read.
 const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
@@ -143,9 +145,17 @@ pub enum Source {
     Messages,
 }
 
+/// Path to `journalctl` on this host (`/usr/bin/journalctl`, or `/bin/journalctl` on older
+/// non-usrmerge distributions).
+pub fn journalctl_path(exists: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+    [JOURNALCTL, JOURNALCTL_FALLBACK]
+        .into_iter()
+        .find(|&p| exists(p))
+}
+
 /// Whether the journal can be read: journald is running and `journalctl` is installed.
 pub fn has_journal(exists: &dyn Fn(&str) -> bool) -> bool {
-    exists(JOURNAL_RUNTIME_DIR) && exists(JOURNALCTL)
+    exists(JOURNAL_RUNTIME_DIR) && journalctl_path(exists).is_some()
 }
 
 /// Where authentication messages (sshd, sudo, su, PAM, logind, useradd, ...) are read.
@@ -219,7 +229,10 @@ pub mod checks {
 
     /// The journal runtime directory and `journalctl` must exist; log files must open.
     fn exists(path: &str) -> bool {
-        if path == super::JOURNAL_RUNTIME_DIR || path == super::JOURNALCTL {
+        if path == super::JOURNAL_RUNTIME_DIR
+            || path == super::JOURNALCTL
+            || path == super::JOURNALCTL_FALLBACK
+        {
             Path::new(path).exists()
         } else {
             std::fs::File::open(path).is_ok()
@@ -409,6 +422,20 @@ mod tests {
         assert_eq!(
             auth_source(&debian, &host(&[JOURNAL_RUNTIME_DIR, MESSAGES_LOG])),
             Source::Messages
+        );
+        // Non-usrmerge hosts with /bin/journalctl are also detected.
+        assert_eq!(
+            journalctl_path(&host(&[JOURNALCTL_FALLBACK])),
+            Some(JOURNALCTL_FALLBACK)
+        );
+        assert_eq!(
+            journalctl_path(&host(&[JOURNALCTL, JOURNALCTL_FALLBACK])),
+            Some(JOURNALCTL)
+        );
+        assert_eq!(journalctl_path(&host(&[])), None);
+        assert_eq!(
+            auth_source(&debian, &host(&[JOURNAL_RUNTIME_DIR, JOURNALCTL_FALLBACK])),
+            Source::Journald
         );
     }
 
