@@ -237,6 +237,10 @@ rotation:    issued 2026-10-21T08:00:00Z (3 days old), next rotation 2026-11-20T
 `unreadable: ...`, and `credential_store`), along with `agent_state` (`running` or `stopped`)
 and `stale` (`true` if a running `status.json` has not been updated within 30 seconds).
 
+If `endpoint` in `agent.toml` is no longer the one the host enrolled with, `status` and the agent
+log say so (`warning` in the JSON). A credential only works with the install that issued it, so
+after moving a host to another one, enrol it again with `--force`.
+
 ## Removing a host
 
 Revoke the host in the console, then uninstall. Purging removes the credential: on Linux

@@ -207,8 +207,31 @@ fn start_hint() -> &'static str {
     }
 }
 
-/// Enrolment facts for `status`, without secrets.
-pub fn status(state_dir: &Path, store: &dyn CredentialStore, now: u64) -> Value {
+/// What to say when the agent sends to an endpoint other than the one it enrolled with. That
+/// server most likely does not know the credential and answers `401`, which by itself looks as
+/// if the host had been revoked.
+pub fn endpoint_mismatch(state_dir: &Path, sends_to: &str) -> Option<String> {
+    let enrolled = EnrolmentInfo::load(state_dir).ok()??.endpoint;
+    let same = |a: &str, b: &str| {
+        a.trim_end_matches('/')
+            .eq_ignore_ascii_case(b.trim_end_matches('/'))
+    };
+    (!same(&enrolled, sends_to)).then(|| {
+        format!(
+            "this host enrolled with {enrolled} but agent.toml sends to {sends_to}; if that is \
+             another Wedgetail install, enrol again with wedgetail-agent enrol --force"
+        )
+    })
+}
+
+/// Enrolment facts for `status`, without secrets. `sends_to` is the endpoint in `agent.toml`,
+/// if that could be read.
+pub fn status(
+    state_dir: &Path,
+    store: &dyn CredentialStore,
+    sends_to: Option<&str>,
+    now: u64,
+) -> Value {
     let credential = match store.credential() {
         Ok(Some(_)) => "stored".to_owned(),
         Ok(None) => "missing".to_owned(),
@@ -233,6 +256,9 @@ pub fn status(state_dir: &Path, store: &dyn CredentialStore, now: u64) -> Value 
     };
     value["credential"] = credential.into();
     value["credential_store"] = store.location().into();
+    if let Some(warning) = sends_to.and_then(|e| endpoint_mismatch(state_dir, e)) {
+        value["warning"] = warning.into();
+    }
     value
 }
 
@@ -268,6 +294,9 @@ pub fn format_status(e: &Value) -> String {
             text(&e["credential_age_days"]),
             text(&e["next_rotation"])
         ));
+    }
+    if let Some(warning) = e["warning"].as_str() {
+        lines.push(format!("warning:     {warning}"));
     }
     lines.join("\n")
 }
@@ -481,7 +510,8 @@ mod tests {
         let store = FileCredential {
             path: dir.join("credential"),
         };
-        let s = status(&dir, &store, now_s());
+        let sends_to = Some("https://ingest.example.com");
+        let s = status(&dir, &store, sends_to, now_s());
         assert_eq!(s["enrolled"], false);
         assert_eq!(s["credential"], "missing");
         assert!(format_status(&s).contains("not enrolled"));
@@ -491,7 +521,7 @@ mod tests {
         EnrolmentInfo::new("h0st00000001", "https://ingest.example.com", 30, issued)
             .save(&dir)
             .expect("save");
-        let s = status(&dir, &store, issued + 3 * 86_400 + 5);
+        let s = status(&dir, &store, sends_to, issued + 3 * 86_400 + 5);
         assert_eq!(s["host_id"], "h0st00000001");
         assert_eq!(s["credential"], "stored");
         assert_eq!(s["credential_age_days"], 3);
@@ -503,6 +533,21 @@ mod tests {
         );
         assert!(text.contains("(3 days old)"), "{text}");
         assert!(!text.contains("wgh_") && !s.to_string().contains("wgh_"));
+        assert!(!text.contains("warning"), "{text}");
+
+        // agent.toml was pointed somewhere else since.
+        let s = status(&dir, &store, Some("https://other.example.com"), issued);
+        let text = format_status(&s);
+        assert!(
+            text.contains("enrolled with https://ingest.example.com")
+                && text.contains("sends to https://other.example.com")
+                && text.contains("enrol --force"),
+            "{text}"
+        );
+        for same in ["https://ingest.example.com/", "https://Ingest.Example.com"] {
+            assert_eq!(endpoint_mismatch(&dir, same), None, "{same}");
+        }
         let _ = fs::remove_dir_all(&dir);
+        assert_eq!(endpoint_mismatch(&dir, "https://x.example.com"), None);
     }
 }

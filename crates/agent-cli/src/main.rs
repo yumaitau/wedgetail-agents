@@ -236,6 +236,9 @@ fn build_agent(config: AgentConfig) -> Result<Agent, String> {
     for warning in &config.warnings {
         log::warn!("{warning}");
     }
+    if let Some(warning) = enrol::endpoint_mismatch(&config.state_dir, config.endpoint_base()) {
+        log::warn!("{warning}");
+    }
     let store = credential_store(&config.state_dir);
     Agent::new(config, store.clone())
         .map(|agent| agent.with_rotation(store, RotationOptions::default()))
@@ -604,6 +607,7 @@ fn status(config_path: &Path, explicit_config: bool, json: bool) -> Result<(), S
     let enrolment = enrol::status(
         &state_dir,
         credential_store(&state_dir).as_ref(),
+        config.as_ref().map(AgentConfig::endpoint_base),
         agent_core::enrolment::now_s(),
     );
     if !json {
