@@ -256,6 +256,30 @@ jobs:
           Start-Sleep -Seconds 3
           if ((Get-Service WedgetailAgent).Status -ne 'Running') { throw "service stopped after an invalid reload" }
           if (-not (Select-String -Path "$env:ProgramData\Wedgetail\state\agent.log" -Pattern 'keeping the running configuration' -Quiet)) { throw "invalid reload not logged" }
+      - name: Upgrade without any property keeps the agent configured and running
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force upgrade | Out-Null
+          wix build packaging/windows/wedgetail-agent.wxs -arch x64 `
+            -d Version=0.1.1 -d BinPath=target/release/wedgetail-agent.exe `
+            -d CaPath=target/release/wedgetail_msi.dll `
+            -d ConfigPath=packaging/common/agent.toml -o upgrade/wedgetail-agent-x86_64.msi
+          if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
+          # The reload checks above left an invalid file.
+          $config = "endpoint = `"https://ingest.example.invalid`"`n[[rule]]`nid = `"kept`"`ntype = `"wineventlog`"`nchannel = `"Application`"`n"
+          Set-Content -Path "$env:ProgramData\Wedgetail\agent.toml" -Value $config -Encoding utf8NoBOM
+          $p = Start-Process msiexec -ArgumentList '/i', 'upgrade\wedgetail-agent-x86_64.msi', '/qn', '/l*v', 'upgrade.log' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content upgrade.log -Tail 50; throw "upgrade failed: $($p.ExitCode)" }
+          $versions = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+            Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'Wedgetail Agent' } | ForEach-Object DisplayVersion)
+          if ("$versions" -ne '0.1.1') { throw "installed versions: $versions" }
+          Start-Sleep -Seconds 8
+          $svc = Get-Service WedgetailAgent
+          if ($svc.Status -ne 'Running') { throw "the upgrade left the service $($svc.Status)" }
+          $status = Get-Content "$env:ProgramData\Wedgetail\state\status.json" -Raw | ConvertFrom-Json
+          if (-not ($status.collectors.rule_id -contains 'kept')) { throw 'the upgrade did not keep agent.toml' }
+          if (-not (sc.exe qfailure WedgetailAgent | Select-String 'RESTART')) { throw 'no recovery actions after the upgrade' }
       # Full presets and MSI property checks are in .github/scripts/windows-e2e.ps1
       # and .github/scripts/windows-msi-properties.ps1.
       - name: Agent log
@@ -267,7 +291,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Stop-Service WedgetailAgent -ErrorAction SilentlyContinue
-          $p = Start-Process msiexec -ArgumentList '/x', 'dist\wedgetail-agent-x86_64.msi', '/qn', '/l*v', 'uninstall.log' -Wait -PassThru
+          $p = Start-Process msiexec -ArgumentList '/x', 'upgrade\wedgetail-agent-x86_64.msi', '/qn', '/l*v', 'uninstall.log' -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content uninstall.log -Tail 50; throw "uninstall failed: $($p.ExitCode)" }
           if (Get-Service WedgetailAgent -ErrorAction SilentlyContinue) { throw "service still installed" }
           if (Test-Path "$env:ProgramFiles\Wedgetail Agent\wedgetail-agent.exe") { throw "binary still installed" }

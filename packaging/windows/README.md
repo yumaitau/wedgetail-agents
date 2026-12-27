@@ -18,8 +18,9 @@ wix build packaging/windows/wedgetail-agent.wxs -arch x64 `
 
 ## Properties
 
-All optional. Without any, the MSI installs the files and the service and leaves it stopped
-until you set `endpoint` in `agent.toml` and enrol (the agent guide's manual steps).
+All optional. Without any, a first install puts the files and the service in place and leaves it
+stopped until you set `endpoint` in `agent.toml` and enrol (the agent guide's manual steps). An
+upgrade needs none of them: it keeps `agent.toml` and the enrolment, and starts the service again.
 
 | Property | Value | What the installer does |
 | --- | --- | --- |
