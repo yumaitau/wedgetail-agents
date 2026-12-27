@@ -8,7 +8,8 @@
       -d ConfigPath=packaging\common\agent.toml -o wedgetail-agent.msi
 
   Installs the binary and the WedgetailAgent service (NT AUTHORITY\LocalService, automatic
-  start). The state directory is writable only by SYSTEM, Administrators and LocalService.
+  start, restarted if it fails). The state directory is writable only by SYSTEM, Administrators
+  and LocalService.
   agent.toml is kept on upgrade and uninstall.
 
   Public properties, for msiexec, Intune and Group Policy transforms (packaging/windows/README.md):
@@ -51,6 +52,8 @@
                   Execute="deferred" Impersonate="no" Return="check" HideTarget="yes" />
     <CustomAction Id="WedgetailEventLogReaders" BinaryRef="WedgetailCA" DllEntry="WedgetailEventLogReaders"
                   Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="WedgetailServiceRecovery" BinaryRef="WedgetailCA" DllEntry="WedgetailServiceRecovery"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
     <!-- CustomActionData for the deferred actions, "|"-separated (the last field may hold "|"). -->
     <SetProperty Id="WedgetailConfigure" Value="[INSTALLFOLDER]wedgetail-agent.exe|[DataFolder]agent.toml|[PRESETS]|[ENDPOINT]"
                  Before="WedgetailConfigure" Sequence="execute" />
@@ -64,6 +67,9 @@
               Condition="ENROLTOKEN AND NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="WedgetailEventLogReaders" After="WedgetailEnrol"
               Condition="ADD_EVENT_LOG_READERS=&quot;1&quot; AND NOT (REMOVE~=&quot;ALL&quot;)" />
+      <!-- Once the service exists, before it starts. -->
+      <Custom Action="WedgetailServiceRecovery" After="InstallServices"
+              Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
     </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">

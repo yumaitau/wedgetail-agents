@@ -1,7 +1,7 @@
 //! Windows Installer custom actions for the wedgetail-agent MSI
 //! (`packaging/windows/wedgetail-agent.wxs`), built as `wedgetail_msi.dll`.
 //!
-//! Three deferred actions, run as LocalSystem after the files are installed and before the
+//! Four deferred actions, run as LocalSystem after the files are installed and before the
 //! service is started:
 //!
 //! - `WedgetailConfigure` (ENDPOINT, PRESETS): sets `[agent] endpoint` and `presets` in
@@ -14,6 +14,8 @@
 //!   host is already enrolled.
 //! - `WedgetailEventLogReaders` (ADD_EVENT_LOG_READERS=1): adds NT AUTHORITY\LOCAL SERVICE to
 //!   the built-in Event Log Readers group (S-1-5-32-573).
+//! - `WedgetailServiceRecovery`: has Windows start the service again when the agent fails, as
+//!   systemd and launchd do. Windows Installer's own table for this is unreliable.
 
 pub mod config;
 

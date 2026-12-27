@@ -92,6 +92,13 @@ the channels it cannot read. Uninstalling does not remove the membership, since 
 else may rely on it:
 `Remove-LocalGroupMember -SID 'S-1-5-32-573' -Member 'NT AUTHORITY\LOCAL SERVICE'`.
 
+## Service recovery
+
+If the agent fails, Windows starts the service again: after 10 seconds the first time, a minute
+the second, and 5 minutes from then on. A day without a failure starts the count again.
+`sc.exe qfailure WedgetailAgent` shows the setting and `sc.exe failure WedgetailAgent` changes
+it; an upgrade or repair sets it back.
+
 ## Intune
 
 A Win32 app (`.intunewin` holding the MSI), install command run as System:

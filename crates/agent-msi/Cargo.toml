@@ -17,7 +17,7 @@ name = "wedgetail_msi"
 crate-type = ["cdylib"]
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_NetworkManagement_NetManagement", "Win32_System_ApplicationInstallationAndServicing"] }
+windows = { workspace = true, features = ["Win32_NetworkManagement_NetManagement", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_Services"] }
 
 [dev-dependencies]
 toml.workspace = true

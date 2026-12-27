@@ -232,6 +232,17 @@ jobs:
           # The Windows presets load first ("auto"); find the rule from agent.toml by id.
           $app = $status.collectors | Where-Object rule_id -eq 'app'
           if ($app.state -ne 'running') { throw "collector is $($app.state): $($app.last_error)" }
+          # The service manager starts a crashed agent again (after 10 seconds).
+          sc.exe qfailure WedgetailAgent
+          function AgentPid { (Get-CimInstance Win32_Service -Filter "Name='WedgetailAgent'").ProcessId }
+          $before = AgentPid
+          Stop-Process -Id $before -Force
+          $deadline = (Get-Date).AddSeconds(60)
+          while (-not (AgentPid) -or (AgentPid) -eq $before) {
+            if ((Get-Date) -gt $deadline) { throw 'the service was not restarted after a crash' }
+            Start-Sleep -Seconds 1
+          }
+          Start-Sleep -Seconds 5
           # Reload through the service control: valid changes apply, invalid ones are refused.
           $config = "endpoint = `"https://ingest.example.invalid`"`n[[rule]]`nid = `"app`"`ntype = `"wineventlog`"`nchannel = `"Application`"`n[[rule]]`nid = `"system`"`ntype = `"wineventlog`"`nchannel = `"System`"`n"
           Set-Content -Path "$env:ProgramData\Wedgetail\agent.toml" -Value $config -Encoding utf8NoBOM

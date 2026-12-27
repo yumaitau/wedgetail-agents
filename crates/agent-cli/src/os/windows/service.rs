@@ -98,7 +98,7 @@ fn run_service() -> Result<(), String> {
         .cloned()
         .unwrap_or_else(agent_config::paths::default_config_path);
     let result = crate::supervise(&config_path, &rx);
-    // ERROR_SERVICE_SPECIFIC_ERROR-style failure code so the SCM recovery actions restart us.
+    // A failure code, so the recovery actions the installer sets restart the service.
     let exit = if result.is_ok() { 0 } else { 1 };
     let _ = handle.set_service_status(status(ServiceState::Stopped, exit));
     result

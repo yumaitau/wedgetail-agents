@@ -19,6 +19,12 @@ use windows::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLMESSAGE_INFO, MSIHANDLE, MsiCloseHandle, MsiCreateRecord, MsiGetPropertyW,
     MsiProcessMessage, MsiRecordSetStringW,
 };
+use windows::Win32::System::Services::{
+    ChangeServiceConfig2W, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_ACTION,
+    SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+    SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_START,
+};
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::config;
@@ -31,6 +37,12 @@ const NO_WINDOW: u32 = 0x0800_0000;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// Largest `CustomActionData` UTF-16 string read from Windows Installer.
 const MAX_ACTION_DATA_CHARS: usize = 64 * 1024;
+/// Waits before the first, second and every later restart of a failed service, in
+/// milliseconds. The last one is long so that a host left without a valid configuration does
+/// not fill its event log.
+const RESTART_DELAYS_MS: [u32; 3] = [10_000, 60_000, 300_000];
+/// Seconds without a failure after which the count starts again.
+const FAILURE_RESET_S: u32 = 24 * 3600;
 static CANDIDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// `[agent] endpoint` and `presets` from ENDPOINT and PRESETS.
@@ -102,6 +114,79 @@ pub extern "system" fn WedgetailEventLogReaders(install: MSIHANDLE) -> u32 {
         ),
     }
     ERROR_SUCCESS.0
+}
+
+/// Start the service again after a failure. A problem here is logged and the install carries
+/// on: the agent runs without it.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn WedgetailServiceRecovery(install: MSIHANDLE) -> u32 {
+    match set_service_recovery() {
+        Ok(()) => log(install, "the service is restarted if the agent fails"),
+        Err(e) => log(
+            install,
+            &format!("warning: cannot set the service to restart after a failure: {e}"),
+        ),
+    }
+    ERROR_SUCCESS.0
+}
+
+/// A service control manager handle, closed on drop.
+struct ScHandle(SC_HANDLE);
+
+impl Drop for ScHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from an Open* call, is owned by this wrapper and is closed
+        // exactly once.
+        let _ = unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+fn set_service_recovery() -> windows::core::Result<()> {
+    // SAFETY: null names mean this machine and its active services database.
+    let manager =
+        ScHandle(unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }?);
+    // SERVICE_START is needed to set a restart action.
+    // SAFETY: the manager handle is open; the name is a static, NUL-terminated string.
+    let service = ScHandle(unsafe {
+        OpenServiceW(
+            manager.0,
+            w!("WedgetailAgent"),
+            SERVICE_CHANGE_CONFIG | SERVICE_START,
+        )
+    }?);
+    let mut actions = RESTART_DELAYS_MS.map(|delay| SC_ACTION {
+        Type: SC_ACTION_RESTART,
+        Delay: delay,
+    });
+    let failure = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: FAILURE_RESET_S,
+        lpRebootMsg: PWSTR::null(),
+        lpCommand: PWSTR::null(),
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    // SAFETY: the service handle is open; `failure` is the structure for this level and, with
+    // the `actions` array it points to, outlives the call.
+    unsafe {
+        ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some(std::ptr::from_ref(&failure).cast()),
+        )
+    }?;
+    // Also when the agent reports an error and stops, not only when its process dies.
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG {
+        fFailureActionsOnNonCrashFailures: true.into(),
+    };
+    // SAFETY: as above, for the structure of this level.
+    unsafe {
+        ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            Some(std::ptr::from_ref(&flag).cast()),
+        )
+    }
 }
 
 fn finish(install: MSIHANDLE, action: &str, result: Result<(), String>) -> u32 {
