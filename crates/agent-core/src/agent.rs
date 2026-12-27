@@ -470,11 +470,13 @@ fn collect(
 ) {
     let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
     let mut running = false;
+    let mut problem: Option<String> = None;
     while !stop.is_stopped() {
         if !running {
             match collector.start(checkpoint.clone()) {
                 Ok(()) => {
                     running = true;
+                    problem = None;
                     metrics.collector_running(idx);
                 }
                 Err(e) => {
@@ -488,6 +490,13 @@ fn collect(
         match collector.poll(POLL_MAX_EVENTS, POLL_WAIT) {
             Ok(batch) => {
                 backoff.reset();
+                if collector.problem() != problem.as_deref() {
+                    problem = collector.problem().map(str::to_owned);
+                    match &problem {
+                        Some(e) => metrics.collector_error(idx, e),
+                        None => metrics.collector_running(idx),
+                    }
+                }
                 let checkpoint_changed = batch
                     .checkpoint
                     .as_ref()
@@ -984,6 +993,65 @@ paths = [{:?}]
             status().expect("status")["collectors"][0]["state"],
             "running"
         );
+    }
+
+    /// A rule that can read nothing, such as the audit log without the right to open it, must
+    /// not look healthy in `status` and the heartbeat.
+    #[test]
+    fn a_rule_that_cannot_read_its_file_is_reported() {
+        let dir = TempDir::new("agent-unreadable");
+        // Refused on every OS and for every user, unlike a file without read permission.
+        let path = dir.0.join("audit.log");
+        std::fs::create_dir_all(&path).expect("mkdir");
+        let fine = dir.0.join("fine.log");
+        std::fs::write(&fine, "").expect("write");
+        let state = dir.0.join("state");
+        let config = AgentConfig::parse(&format!(
+            "endpoint = \"https://ingest.example.com\"\nstate_dir = {state:?}\n\
+             [[rule]]\nid = \"audit\"\ntype = \"file\"\npaths = [{path:?}]\n\
+             [[rule]]\nid = \"fine\"\ntype = \"file\"\npaths = [{fine:?}, {path:?}]\n"
+        ))
+        .expect("config");
+        let agent = Agent::new(config, Arc::new(StaticCredential(None))).expect("agent");
+        let stop = Stop::new();
+        let runner = {
+            let stop = stop.clone();
+            thread::spawn(move || agent.run(stop))
+        };
+        let health = |rule: usize| -> Option<(String, String)> {
+            let status: Value =
+                serde_json::from_slice(&std::fs::read(state.join("status.json")).ok()?).ok()?;
+            let c = &status["collectors"][rule];
+            Some((
+                c["state"].as_str()?.to_owned(),
+                c["last_error"].as_str().unwrap_or_default().to_owned(),
+            ))
+        };
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !done() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {what}: {:?} {:?}",
+                    health(0),
+                    health(1)
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait_for("the rule to be in error", &|| {
+            health(0).is_some_and(|(state, e)| state == "error" && e.contains("audit.log"))
+        });
+        // The other rule still reads one of its files.
+        assert_eq!(health(1).map(|h| h.0).as_deref(), Some("running"));
+
+        std::fs::remove_dir(&path).expect("rmdir");
+        std::fs::write(&path, "readable now\n").expect("write");
+        wait_for("the rule to recover", &|| {
+            health(0).is_some_and(|(state, _)| state == "running")
+        });
+        stop.stop();
+        runner.join().expect("join").expect("run");
     }
 
     /// A stop or reload must not wait out a request the server never answers, and the reply, if

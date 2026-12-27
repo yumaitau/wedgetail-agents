@@ -65,6 +65,12 @@ pub trait Collector: Send {
 
     /// Return up to `max_events` new events, waiting at most `wait` for the first one.
     fn poll(&mut self, max_events: usize, wait: Duration) -> Result<Batch, CollectorError>;
+
+    /// Why a collector that is otherwise working has nothing to read, such as a file it may
+    /// not open. The runtime reports it as an error until it is `None` again.
+    fn problem(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A collector failure. The runtime records it in the heartbeat, backs off and restarts the

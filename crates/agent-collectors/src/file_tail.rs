@@ -261,6 +261,8 @@ pub struct FileTail {
     rotated_grace: Duration,
     warned: HashMap<PathBuf, bool>,
     warned_overflow: bool,
+    /// The first file or directory the latest scan could not read, and why.
+    unreadable: Option<String>,
     chunk: Vec<u8>,
 }
 
@@ -412,6 +414,7 @@ impl FileTail {
             rotated_grace: ROTATED_GRACE,
             warned: HashMap::new(),
             warned_overflow: false,
+            unreadable: None,
             chunk: vec![0; READ_CHUNK],
         })
     }
@@ -454,6 +457,7 @@ impl FileTail {
     }
 
     fn warn_once(&mut self, path: &Path, message: &str) {
+        self.unreadable.get_or_insert_with(|| message.to_owned());
         if let Some(active) = self.warned.get_mut(path) {
             *active = true;
             return;
@@ -486,19 +490,33 @@ impl FileTail {
         for active in self.warned.values_mut() {
             *active = false;
         }
+        self.unreadable = None;
         let mut matched: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut matched_paths: HashSet<PathBuf> = HashSet::new();
         let mut refused: Vec<(PathBuf, String)> = Vec::new();
         for watch in &self.watches {
             let candidates: Vec<PathBuf> = match &watch.glob {
                 None => vec![watch.path.clone()],
-                Some(pattern) => match glob::glob_with(pattern, match_options()) {
-                    Ok(found) => found
-                        .take(MAX_GLOB_MATCHES)
-                        .filter_map(Result::ok)
-                        .collect(),
-                    Err(_) => Vec::new(),
-                },
+                Some(pattern) => {
+                    let mut found = Vec::new();
+                    let mut unlisted = None;
+                    let matches = glob::glob_with(pattern, match_options());
+                    for entry in matches.into_iter().flatten().take(MAX_GLOB_MATCHES) {
+                        match entry {
+                            Ok(path) => found.push(path),
+                            Err(e) => unlisted = unlisted.or(Some(e)),
+                        }
+                    }
+                    // A directory that cannot be listed matters when nothing else matched; a
+                    // broad glob passes many that hold no logs.
+                    if found.is_empty()
+                        && let Some(e) = unlisted
+                    {
+                        let message = format!("{}: {}", e.path().display(), e.error());
+                        refused.push((e.path().to_path_buf(), message));
+                    }
+                    found
+                }
             };
             for path in candidates {
                 if self.excluded(&path) || matched_paths.contains(&path) {
@@ -1052,6 +1070,14 @@ impl Collector for FileTail {
         &self.template.rule_id
     }
 
+    /// Only while no file is open: a rule often names files of which a host has just one.
+    fn problem(&self) -> Option<&str> {
+        self.harvesters
+            .is_empty()
+            .then_some(self.unreadable.as_deref())
+            .flatten()
+    }
+
     fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
         self.saved = match checkpoint {
             Some(Checkpoint::File { files }) => files,
@@ -1068,6 +1094,7 @@ impl Collector for FileTail {
         self.retired.clear();
         self.warned.clear();
         self.warned_overflow = false;
+        self.unreadable = None;
         self.first_scan = true;
         self.scan();
         self.resume_rotated();

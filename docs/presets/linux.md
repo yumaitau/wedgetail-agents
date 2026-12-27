@@ -324,8 +324,9 @@ and no capabilities. That reads:
 - `/var/log/wtmp`, `/var/log/lastlog`, `/var/log/dnf.rpm.log`, `/var/log/zypp/history`
   (world-readable on most distributions).
 
-These need more, and are reported once in the agent log (`journalctl -u wedgetail-agent`) when
-they cannot be opened:
+These need more. A rule that can open none of its files is shown as `error`, with the reason, in
+`wedgetail-agent status` and in the heartbeat's `collectors`, and once in the agent log
+(`journalctl -u wedgetail-agent`):
 
 | File | Why | Grant |
 | --- | --- | --- |
@@ -333,6 +334,9 @@ they cannot be opened:
 | `/var/log/btmp` | `0600 root:utmp` (RHEL) or `0660 root:utmp` (Debian) | `CAP_DAC_READ_SEARCH`. Adding the agent to `utmp` also works on Debian but gives write access to wtmp and utmp, so it is not recommended |
 | `/var/log/audit/audit.log` | `0600 root`, directory `0700` | `CAP_DAC_READ_SEARCH`, or `log_group = wedgetail-agent` (or `adm`) in `/etc/audit/auditd.conf` |
 | `/var/log/kubernetes/audit/*.log` | usually `0600 root` | `CAP_DAC_READ_SEARCH` |
+
+As installed, that is usually `linux-core.btmp`, and `linux-auditd.audit` where auditd runs.
+Grant the access, or switch off a rule you do not want: `disable_rules = ["linux-core.btmp"]`.
 
 `CAP_DAC_READ_SEARCH` lets the agent read any file, which its path rules still confine (see
 [Which files a rule may read](../rules.md#which-files-a-rule-may-read)). Grant it with a

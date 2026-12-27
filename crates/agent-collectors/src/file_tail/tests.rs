@@ -682,6 +682,56 @@ fn warned_path_recovers_after_open_slot_frees() {
 }
 
 #[test]
+fn a_rule_with_nothing_it_may_read_has_a_problem() {
+    let dir = Dir::new("problem");
+    let (a, b) = (dir.0.join("a.log"), dir.0.join("b.log"));
+    // Not there yet is not a problem.
+    let mut t = tail_spec(
+        FileSpec::new(vec![a.clone(), b.clone()], StartAt::Beginning),
+        CollectorEnv::default(),
+    );
+    t.start(None).expect("start");
+    assert_eq!(t.problem(), None);
+    // A directory is refused whoever runs the test.
+    std::fs::create_dir(&a).expect("mkdir");
+    assert!(bodies(&mut t).is_empty());
+    let problem = t.problem().expect("problem");
+    assert!(problem.contains("a.log"), "{problem}");
+    // One readable file is enough.
+    append(&b, "b1\n");
+    assert_eq!(bodies(&mut t), ["b1"]);
+    assert_eq!(t.problem(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_glob_in_a_directory_that_cannot_be_listed_has_a_problem() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new("unlisted");
+    let private = dir.0.join("private");
+    std::fs::create_dir(&private).expect("mkdir");
+    append(&private.join("a.log"), "a1\n");
+    let mode = |mode| {
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    mode(0o000);
+    if std::fs::read_dir(&private).is_ok() {
+        eprintln!("running as root; skipping");
+        return;
+    }
+    let mut t = tail_spec(
+        FileSpec::new(vec![private.join("*.log")], StartAt::Beginning),
+        CollectorEnv::default(),
+    );
+    t.start(None).expect("start");
+    let problem = t.problem().map(str::to_owned);
+    mode(0o700);
+    assert!(problem.expect("problem").contains("private"));
+    assert_eq!(bodies(&mut t), ["a1"]);
+    assert_eq!(t.problem(), None);
+}
+
+#[test]
 fn vanished_warned_paths_are_pruned_on_scan() {
     let dir = Dir::new("warn-prune");
     let keep = dir.0.join("keep.log");
