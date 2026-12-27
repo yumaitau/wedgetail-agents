@@ -510,18 +510,22 @@ mod os_tests {
         link(&dir, "20261021100000.not_terminated");
 
         // The Mac restarted too, and the volume came up with another device number.
-        let Some(Checkpoint::File { mut files }) = checkpoint else {
+        let Some(Checkpoint::File { mut files, .. }) = checkpoint else {
             panic!("no checkpoint")
         };
         files.values_mut().for_each(|p| p.dev ^= 1);
         let mut c = new();
-        c.start(Some(Checkpoint::File { files })).expect("restart");
+        c.start(Some(Checkpoint::File {
+            files,
+            rotated: Vec::new(),
+        }))
+        .expect("restart");
         let (ids, checkpoint) = drain(&mut c);
         // The rest of the old trail, the whole middle one, then the current one (the file
         // read and the unknown event are filtered out).
         assert_eq!(ids, [45021, 6153, 6207, 23]);
         match checkpoint {
-            Some(Checkpoint::File { files }) => {
+            Some(Checkpoint::File { files, .. }) => {
                 let (path, pos) = files.into_iter().next().expect("position");
                 assert!(path.ends_with("20261021100000.not_terminated"), "{path:?}");
                 assert_eq!(pos.offset, records(7..10).len() as u64);

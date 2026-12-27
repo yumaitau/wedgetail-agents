@@ -97,7 +97,7 @@ fn beginning_and_resume_from_checkpoint() {
     assert_eq!(batch.events.len(), 2);
     let cp = batch.checkpoint.expect("checkpoint");
     match &cp {
-        Checkpoint::File { files } => assert_eq!(files[&path].offset, 4),
+        Checkpoint::File { files, .. } => assert_eq!(files[&path].offset, 4),
         other => panic!("{other:?}"),
     }
     assert_eq!(
@@ -199,7 +199,7 @@ fn over_long_and_binary_lines_are_bounded() {
     );
     assert_eq!(batch.events[2].body.as_deref(), Some("ok"));
     match batch.checkpoint.expect("cp") {
-        Checkpoint::File { files } => {
+        Checkpoint::File { files, .. } => {
             assert_eq!(
                 files[&path].offset,
                 std::fs::metadata(&path).expect("meta").len()
@@ -310,7 +310,7 @@ fn glob_rotation_is_not_read_twice() {
     append(&dir.0.join("app.log.1"), "late write to the old file\n");
     assert_eq!(bodies(&mut t), ["late write to the old file"]);
     match t.checkpoint() {
-        Checkpoint::File { files } => {
+        Checkpoint::File { files, .. } => {
             let names: Vec<_> = files.keys().filter_map(|p| p.file_name()).collect();
             assert_eq!(names.len(), 2, "{files:?}");
         }
@@ -407,7 +407,7 @@ fn multiline_joins_and_checkpoints_at_the_pending_event() {
     let cp = batch.checkpoint.expect("checkpoint");
     let pending_at = "2026-10-21 ERROR boom\nTraceback:\n  at x\n".len() as u64;
     match &cp {
-        Checkpoint::File { files } => assert_eq!(files[&path].offset, pending_at),
+        Checkpoint::File { files, .. } => assert_eq!(files[&path].offset, pending_at),
         other => panic!("{other:?}"),
     }
 
@@ -474,7 +474,7 @@ fn auditd_format_merges_records_and_checkpoints_pending_events() {
     // Serial 11 is still open: the checkpoint is at its first record.
     let cp = batch.checkpoint.expect("checkpoint");
     match &cp {
-        Checkpoint::File { files } => assert_eq!(files[&path].offset, first.len() as u64),
+        Checkpoint::File { files, .. } => assert_eq!(files[&path].offset, first.len() as u64),
         other => panic!("{other:?}"),
     }
     // After a restart it is read again and finished by its EOE.
@@ -570,7 +570,7 @@ fn utmp_format_reads_whole_records() {
         ]
     );
     match batch.checkpoint.expect("checkpoint") {
-        Checkpoint::File { files } => assert_eq!(files[&path].offset, 3 * 384),
+        Checkpoint::File { files, .. } => assert_eq!(files[&path].offset, 3 * 384),
         other => panic!("{other:?}"),
     }
 }
@@ -837,7 +837,11 @@ fn utmp_rotation_and_resume_preserve_record_alignment() {
         },
     );
     let mut t2 = tail_spec(spec, CollectorEnv::default());
-    t2.start(Some(Checkpoint::File { files })).expect("restart");
+    t2.start(Some(Checkpoint::File {
+        files,
+        rotated: Vec::new(),
+    }))
+    .expect("restart");
     let batch = t2.poll(100, Duration::ZERO).expect("poll aligned");
     let users: Vec<_> = batch
         .events
@@ -870,7 +874,7 @@ fn plain_path_checkpoint_survives_rotation_window_and_absent_sibling() {
     assert_eq!(batch.events.len(), 1);
     let cp = batch.checkpoint.expect("checkpoint");
     match &cp {
-        Checkpoint::File { files } => {
+        Checkpoint::File { files, .. } => {
             assert!(files.contains_key(&a), "closed plain watch kept: {files:?}");
             assert!(files.contains_key(&b), "active sibling kept: {files:?}");
         }
@@ -951,7 +955,7 @@ fn failed_harvester_retires_at_multiline_pending_start() {
         .collect();
     assert_eq!(sib_bodies, ["2026-10-21 INFO sib1"]);
     match batch.checkpoint.expect("checkpoint") {
-        Checkpoint::File { files } => assert_eq!(files[&path].offset, pending_start),
+        Checkpoint::File { files, .. } => assert_eq!(files[&path].offset, pending_start),
         other => panic!("{other:?}"),
     }
 
@@ -1004,7 +1008,7 @@ fn rapid_double_rotation_keeps_newest_plain_path_checkpoint() {
     // Even though file 1 closed last, the persisted plain-path checkpoint must retain file 2's
     // identity instead of regressing to stale file 1.
     match last_cp.expect("checkpoint") {
-        Checkpoint::File { files } => {
+        Checkpoint::File { files, .. } => {
             let pos = files[&path];
             assert_eq!(
                 (pos.dev, pos.ino),
@@ -1074,7 +1078,7 @@ fn a_deleted_file_leaves_no_offset_for_a_reused_inode() {
     // agent is still running or has restarted since.
     assert_eq!(t.initial_offset(&path, id, 1000), 0);
     match batch.checkpoint.expect("checkpoint") {
-        Checkpoint::File { files } => assert_eq!(files[&path].offset, 0),
+        Checkpoint::File { files, .. } => assert_eq!(files[&path].offset, 0),
         other => panic!("{other:?}"),
     }
 }
@@ -1155,7 +1159,7 @@ fn a_line_longer_than_a_poll_is_read_without_waiting() {
 
 fn file_positions(cp: &Checkpoint) -> BTreeMap<PathBuf, FilePosition> {
     match cp {
-        Checkpoint::File { files } => files.clone(),
+        Checkpoint::File { files, .. } => files.clone(),
         other => panic!("{other:?}"),
     }
 }
@@ -1235,7 +1239,11 @@ fn a_new_device_number_after_a_reboot_does_not_resend_the_file() {
     files.get_mut(&path).expect("position").dev ^= 1;
     append(&path, "three\n");
     let mut t = tail_spec(spec, CollectorEnv::default());
-    t.start(Some(Checkpoint::File { files })).expect("restart");
+    t.start(Some(Checkpoint::File {
+        files,
+        rotated: Vec::new(),
+    }))
+    .expect("restart");
     assert_eq!(bodies(&mut t), ["three"]);
 }
 
@@ -1449,6 +1457,73 @@ fn a_file_rotated_while_stopped_waits_for_a_slot() {
     append(&path, "three\n");
     let mut t = frugal(spec, &env);
     t.start(Some(cp)).expect("restart");
+    let mut got = drain(&mut t);
+    got.sort();
+    assert_eq!(got, ["three", "two"]);
+}
+
+/// Killed while it still reads a file that was just rotated, the agent has two files of one path
+/// to go on with.
+#[test]
+fn a_file_being_finished_after_rotation_is_resumed_after_a_crash() {
+    let dir = Dir::new("rotated-crash");
+    let path = dir.0.join("auth.log");
+    append(&path, "one\ntwo\nthree\nfour\n");
+    let spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
+    let mut t = tail_spec(spec.clone(), CollectorEnv::default());
+    t.start(None).expect("start");
+    let some = |t: &mut FileTail, max: usize| {
+        let batch = t.poll(max, Duration::ZERO).expect("poll");
+        let bodies: Vec<String> = batch.events.into_iter().filter_map(|e| e.body).collect();
+        (bodies, batch.checkpoint)
+    };
+    assert_eq!(some(&mut t, 1).0, ["one"]);
+    std::fs::rename(&path, dir.0.join("auth.log.1")).expect("rename");
+    append(&path, "five\n");
+
+    // One event at a time, with a crash after each: only the checkpoint of the last batch is left.
+    let mut got = Vec::new();
+    for _ in 0..12 {
+        let (bodies, cp) = some(&mut t, 1);
+        got.extend(bodies);
+        // As it is saved and read back.
+        let json = serde_json::to_string(&cp.expect("checkpoint")).expect("json");
+        let cp = serde_json::from_str(&json).expect("checkpoint");
+        t = tail_spec(spec.clone(), CollectorEnv::default());
+        t.start(Some(cp)).expect("restart");
+    }
+    got.sort();
+    assert_eq!(got, ["five", "four", "three", "two"]);
+    // Nothing is kept of a file that is done with.
+    assert!(bodies(&mut t).is_empty());
+    let cp = serde_json::to_string(&t.checkpoint()).expect("json");
+    assert!(!cp.contains("\"rotated\":"), "{cp}");
+}
+
+/// The names of older files shift while the agent looks for the one it was reading.
+#[test]
+fn a_file_renamed_while_it_is_looked_for_is_still_found() {
+    let dir = Dir::new("shifting");
+    let path = dir.0.join("auth.log");
+    let named = |i: u32| dir.0.join(format!("auth.log.{i}"));
+    append(&path, "one\n");
+    let spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
+    let cp = read_and_stop(&spec);
+    append(&path, "two\n");
+    std::fs::rename(&path, named(1)).expect("rename");
+    append(&path, "three\n");
+    // As after the listing: the name it had is gone, and the new one is not there yet.
+    std::fs::rename(named(1), dir.0.join("moving")).expect("rename");
+    let mover = {
+        let (from, to) = (dir.0.join("moving"), named(2));
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            std::fs::rename(from, to).expect("rename");
+        })
+    };
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(Some(cp)).expect("restart");
+    mover.join().expect("join");
     let mut got = drain(&mut t);
     got.sort();
     assert_eq!(got, ["three", "two"]);

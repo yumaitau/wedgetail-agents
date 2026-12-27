@@ -169,6 +169,10 @@ pub struct FilePosition {
 pub enum Checkpoint {
     File {
         files: BTreeMap<PathBuf, FilePosition>,
+        /// Files that were renamed by rotation and not read to their end yet, by the path they
+        /// had, where there is a new file at that path.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rotated: Vec<(PathBuf, FilePosition)>,
     },
     Journald {
         cursor: String,

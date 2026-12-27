@@ -224,7 +224,9 @@ file stays open until it has had no new lines for 30 seconds, because a daemon k
 to it until logrotate tells it to reopen its log; at the `max_open_files` cap it is let go as
 soon as it is drained. Lines left in a file that was rotated while the agent was stopped are
 read too, as long as it is next to the new one, not compressed, and named like it with
-something added (`app.log.1`, `app.log-20261227`). Exclude compressed rotations (`*.gz`)
+something added (`app.log.1`, `app.log-20261227`). A rule that names a plain path does not read a
+file that was both created and rotated while the agent was stopped; with a glob (`app.log*`) it
+does. Exclude compressed rotations (`*.gz`)
 anyway: they are not text.
 
 ### `format`

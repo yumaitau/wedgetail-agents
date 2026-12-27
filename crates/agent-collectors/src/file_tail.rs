@@ -65,6 +65,9 @@ const SLOT_WAIT: Duration = Duration::from_secs(30);
 const MAX_PARKED: usize = 4096;
 /// How much of what was last read of a parked file is kept, to tell whether it was written anew.
 const TAIL_BYTES: u64 = 64;
+/// How often, and how far apart, files rotated while the agent was stopped are looked for.
+const RESUME_TRIES: u32 = 3;
+const RESUME_RETRY: Duration = Duration::from_millis(100);
 /// Identities of rotated-away files remembered so a rename into a matched name resumes
 /// instead of re-reading.
 const MAX_RETIRED: usize = 4096;
@@ -76,6 +79,25 @@ const MAX_GLOB_MATCHES: usize = 100_000;
 const COMPRESSED: &[&str] = &[".gz", ".bz2", ".xz", ".zst", ".lz4", ".zip", ".Z"];
 
 type FileId = (u64, u64);
+
+/// The names in some directories, with their inode numbers where the listing has them.
+type Listings = HashMap<PathBuf, Vec<(String, Option<u64>)>>;
+
+/// The inode number of what `entry` is, without opening it. `None` for a link, which counts as
+/// what it leads to, and on Windows.
+#[cfg(unix)]
+fn listed_ino(entry: &std::fs::DirEntry) -> Option<u64> {
+    use std::os::unix::fs::DirEntryExt;
+    entry
+        .file_type()
+        .is_ok_and(|t| !t.is_symlink())
+        .then(|| entry.ino())
+}
+
+#[cfg(windows)]
+fn listed_ino(_: &std::fs::DirEntry) -> Option<u64> {
+    None
+}
 
 /// A cap on files open for tailing, shared by every `file` rule.
 #[derive(Debug)]
@@ -297,6 +319,8 @@ pub struct FileTail {
     next_harvester: usize,
     retired: Retired,
     saved: BTreeMap<PathBuf, FilePosition>,
+    /// Saved positions in files that were already rotated away.
+    saved_rotated: Vec<(PathBuf, FilePosition)>,
     /// Last known positions for plain (non-glob) watched paths so a rotation window or temporary
     /// absence does not erase the path from `checkpoints.json` and cause `start_at = "end"` to
     /// skip a newly created file after a restart.
@@ -329,6 +353,9 @@ struct Parked {
     tail: Vec<u8>,
     /// Matched by the latest scan.
     seen: bool,
+    /// Not found by the latest scan. Only a file missed twice in a row is gone: it may have been
+    /// renamed while it was looked for.
+    missed: bool,
     waiting_since: Option<Instant>,
     /// Since when it is no longer matched, with nothing new.
     quiet_since: Option<Instant>,
@@ -498,6 +525,7 @@ impl FileTail {
             next_harvester: 0,
             retired: Retired::default(),
             saved: BTreeMap::new(),
+            saved_rotated: Vec::new(),
             plain_positions: BTreeMap::new(),
             first_scan: true,
             scan_interval,
@@ -534,7 +562,17 @@ impl FileTail {
                     }),
             );
         }
-        Checkpoint::File { files }
+        // A file that is still being finished must not be forgotten for the new one at its path.
+        let parked = self.parked.iter().filter(|(_, p)| !p.seen);
+        let open = self.harvesters.iter().filter(|h| !h.seen);
+        let mut rotated: Vec<(PathBuf, FilePosition)> = parked
+            .map(|(&id, p)| (&p.path, id, p.offset))
+            .chain(open.map(|h| (&h.path, h.id, h.checkpoint_offset())))
+            .filter(|(path, id, _)| files.get(*path).is_some_and(|f| (f.dev, f.ino) != *id))
+            .map(|(path, (dev, ino), offset)| (path.clone(), FilePosition { dev, ino, offset }))
+            .collect();
+        rotated.sort_unstable_by(|(a, x), (b, y)| (a, x.dev, x.ino).cmp(&(b, y.dev, y.ino)));
+        Checkpoint::File { files, rotated }
     }
 
     fn excluded(&self, path: &Path) -> bool {
@@ -649,6 +687,7 @@ impl FileTail {
             }
             if let Some(p) = self.parked.get_mut(&id) {
                 p.seen = true;
+                p.missed = false;
                 p.quiet_since = None;
                 if p.path != path && !matches!(path_id(&p.path), Ok(Some((now, _))) if now == id) {
                     p.path = path.clone();
@@ -758,6 +797,7 @@ impl FileTail {
                     len: offset,
                     tail: Vec::new(),
                     seen: true,
+                    missed: false,
                     waiting_since: None,
                     quiet_since: None,
                     _slot: slot,
@@ -809,10 +849,17 @@ impl FileTail {
                 .find_rotated(&p.canonical, pos, &mut listings)
                 .filter(|(file, _, len)| p.continues_in(file, *len));
             let Some((file, _, len)) = found else {
+                if let Some(p) = self.parked.get_mut(&id).filter(|p| !p.missed) {
+                    p.missed = true;
+                    continue;
+                }
                 self.parked.remove(&id);
                 self.let_go(&path, id, None);
                 continue;
             };
+            if let Some(p) = self.parked.get_mut(&id) {
+                p.missed = false;
+            }
             if len > pos.offset {
                 let Some(slot) = self.env.open_files.acquire() else {
                     waiting += 1;
@@ -873,6 +920,7 @@ impl FileTail {
                         tail: tail(&h.file, h.read_pos).unwrap_or_default(),
                         path: h.path,
                         seen: true,
+                        missed: false,
                         waiting_since: None,
                         quiet_since: None,
                         _slot: slot,
@@ -890,7 +938,11 @@ impl FileTail {
         match offset {
             Some(offset) => self.retired.insert(id, offset, MAX_RETIRED),
             // A later file with this identity is a new one: read it from the start.
-            None => self.saved.retain(|_, pos| (pos.dev, pos.ino) != id),
+            None => {
+                self.saved.retain(|_, pos| (pos.dev, pos.ino) != id);
+                self.saved_rotated
+                    .retain(|(_, pos)| (pos.dev, pos.ino) != id);
+            }
         }
         if self.is_plain_watch(path)
             && self
@@ -951,20 +1003,25 @@ impl FileTail {
         &self,
         path: &Path,
         pos: FilePosition,
-        listings: &mut HashMap<PathBuf, Vec<String>>,
+        listings: &mut Listings,
     ) -> Option<(File, FileId, u64)> {
         let (dir, name) = (path.parent()?, path.file_name()?.to_string_lossy());
         let names = listings.entry(dir.to_path_buf()).or_insert_with(|| {
             std::fs::read_dir(dir)
                 .map(|entries| {
                     entries
-                        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                        .filter_map(|e| {
+                            let e = e.ok()?;
+                            Some((e.file_name().into_string().ok()?, listed_ino(&e)))
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
         });
         names
             .iter()
+            .filter(|(_, ino)| ino.is_none_or(|ino| ino == pos.ino))
+            .map(|(n, _)| n)
             .filter(|n| n.starts_with(&*name))
             .filter(|n| !COMPRESSED.iter().any(|c| n.ends_with(c)))
             .map(|n| dir.join(n))
@@ -1002,50 +1059,67 @@ impl FileTail {
 
     /// Read what was left in files that were rotated while the agent was stopped.
     fn resume_rotated(&mut self) {
-        let mut listings = HashMap::new();
-        for (path, pos) in self.saved.clone() {
-            let known = |id: FileId, at: &Path| {
-                id == (pos.dev, pos.ino) || (id.1 == pos.ino && at == path.as_path())
-            };
-            if self.harvesters.iter().any(|h| known(h.id, &h.path))
-                || self.parked.iter().any(|(&id, p)| known(id, &p.path))
-                || !self.reads(&path)
-            {
-                continue;
+        let saved = self.saved.clone().into_iter();
+        let mut left: Vec<(PathBuf, FilePosition)> =
+            saved.chain(self.saved_rotated.clone()).collect();
+        for attempt in 0..RESUME_TRIES {
+            if attempt > 0 {
+                // Files being renamed right now (at boot, logrotate may run as the agent starts)
+                // are missed between listing the directory and opening them.
+                thread::sleep(RESUME_RETRY);
             }
-            let Some((file, id, len)) = self.find_rotated(&path, pos, &mut listings) else {
-                continue;
-            };
-            if self.parked.contains_key(&id) {
-                continue;
-            }
-            let offset = self.align(pos.offset);
-            if let Some(slot) = self.env.open_files.acquire() {
-                log::info!(
-                    "{} was rotated while the agent was stopped; reading the rest of it",
-                    path.display()
-                );
-                self.resume(file, id, path, offset, slot);
-            } else if len > offset
-                && let Some(slot) = self.env.parked_files.acquire()
-            {
-                // The next scan looks for a slot.
-                self.parked.insert(
-                    id,
-                    Parked {
-                        canonical: path.clone(),
-                        path,
-                        offset,
-                        len: offset,
-                        tail: Vec::new(),
-                        seen: false,
-                        waiting_since: None,
-                        quiet_since: None,
-                        _slot: slot,
-                    },
-                );
+            let mut listings = HashMap::new();
+            left.retain(|(path, pos)| !self.resume_one(path, *pos, &mut listings));
+            if left.is_empty() {
+                break;
             }
         }
+    }
+
+    /// Resume one saved position. False if its file is not found.
+    fn resume_one(&mut self, path: &Path, pos: FilePosition, listings: &mut Listings) -> bool {
+        let known =
+            |id: FileId, at: &Path| id == (pos.dev, pos.ino) || (id.1 == pos.ino && at == path);
+        if self.harvesters.iter().any(|h| known(h.id, &h.path))
+            || self.parked.iter().any(|(&id, p)| known(id, &p.path))
+            || !self.reads(path)
+        {
+            return true;
+        }
+        let Some((file, id, len)) = self.find_rotated(path, pos, listings) else {
+            return false;
+        };
+        if self.parked.contains_key(&id) {
+            return true;
+        }
+        let offset = self.align(pos.offset);
+        if let Some(slot) = self.env.open_files.acquire() {
+            log::info!(
+                "{} was rotated while the agent was stopped; reading the rest of it",
+                path.display()
+            );
+            self.resume(file, id, path.to_path_buf(), offset, slot);
+        } else if len > offset
+            && let Some(slot) = self.env.parked_files.acquire()
+        {
+            // The next scan looks for a slot.
+            self.parked.insert(
+                id,
+                Parked {
+                    canonical: path.to_path_buf(),
+                    path: path.to_path_buf(),
+                    offset,
+                    len: offset,
+                    tail: Vec::new(),
+                    seen: false,
+                    missed: false,
+                    waiting_since: None,
+                    quiet_since: None,
+                    _slot: slot,
+                },
+            );
+        }
+        true
     }
 
     /// Binary records start at a record boundary.
@@ -1063,7 +1137,13 @@ impl FileTail {
         if let Some(offset) = retired {
             return resume(offset);
         }
-        if let Some(pos) = self.saved.values().find(|p| (p.dev, p.ino) == id) {
+        let rotated = self.saved_rotated.iter().map(|(_, pos)| pos);
+        if let Some(pos) = self
+            .saved
+            .values()
+            .chain(rotated)
+            .find(|p| (p.dev, p.ino) == id)
+        {
             return resume(pos.offset);
         }
         if let Some(pos) = self.saved.get(path) {
@@ -1415,9 +1495,9 @@ impl Collector for FileTail {
     }
 
     fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
-        self.saved = match checkpoint {
-            Some(Checkpoint::File { files }) => files,
-            _ => BTreeMap::new(),
+        (self.saved, self.saved_rotated) = match checkpoint {
+            Some(Checkpoint::File { files, rotated }) => (files, rotated),
+            _ => (BTreeMap::new(), Vec::new()),
         };
         self.plain_positions = self
             .saved

@@ -781,7 +781,10 @@ mod collector {
                     offset: t.offset,
                 },
             );
-            Some(Checkpoint::File { files })
+            Some(Checkpoint::File {
+                files,
+                rotated: Vec::new(),
+            })
         }
     }
 
@@ -848,7 +851,7 @@ mod collector {
             self.table = EventTable::parse(&text);
             let current = self.current()?;
             let saved = match checkpoint {
-                Some(Checkpoint::File { files }) => files.into_iter().next(),
+                Some(Checkpoint::File { files, .. }) => files.into_iter().next(),
                 _ => None,
             };
             let previous = self.trail.take().map(|t| {
