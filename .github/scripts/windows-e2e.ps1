@@ -169,7 +169,10 @@ $user = "wte2e$run"
 $password = ConvertTo-SecureString ("Aa1!" + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
 New-LocalUser -Name $user -Password $password -Description 'Wedgetail CI' | Out-Null
 Add-LocalGroupMember -Group 'Users' -Member $user
-Remove-LocalUser -Name $user
+Remove-LocalGroupMember -Group 'Users' -Member $user
+$renamed = "r$user"
+Rename-LocalUser -Name $user -NewName $renamed
+Remove-LocalUser -Name $renamed
 cmd /c "net use \\127.0.0.1\IPC$ /user:wtnobody$run Wrong-Passw0rd-$run >nul 2>&1"
 cmd /c "echo wt-e2e-proc-$run >nul"
 sc.exe create "WtE2e$run" binPath= "C:\Windows\System32\cmd.exe /c exit 0" | Out-Null
@@ -187,7 +190,9 @@ WaitFor 'Application rule (user rule next to presets)' { $_.rule_id -eq 'app' -a
 $e = WaitFor '4720 user created (windows-security.accounts)' { $_.rule_id -eq 'windows-security.accounts' -and $_.fields.System.EventID -eq 4720 -and $_.fields.EventData.TargetUserName -eq $user }
 $e[0].fields | ConvertTo-Json -Depth 5
 WaitFor '4732 member added to a local group' { $_.rule_id -eq 'windows-security.accounts' -and $_.fields.System.EventID -eq 4732 } | Out-Null
-WaitFor '4726 user deleted' { $_.rule_id -eq 'windows-security.accounts' -and $_.fields.System.EventID -eq 4726 -and $_.fields.EventData.TargetUserName -eq $user } | Out-Null
+WaitFor '4733 member removed from a local group' { $_.rule_id -eq 'windows-security.accounts' -and $_.fields.System.EventID -eq 4733 } | Out-Null
+WaitFor '4781 account renamed' { $_.rule_id -eq 'windows-security.accounts' -and $_.fields.System.EventID -eq 4781 -and $_.fields.EventData.NewTargetUserName -eq $renamed } | Out-Null
+WaitFor '4726 user deleted' { $_.rule_id -eq 'windows-security.accounts' -and $_.fields.System.EventID -eq 4726 -and $_.fields.EventData.TargetUserName -eq $renamed } | Out-Null
 WaitFor '4625 failed logon (windows-security.logon)' { $_.rule_id -eq 'windows-security.logon' -and $_.fields.System.EventID -eq 4625 -and $_.fields.EventData.TargetUserName -eq "wtnobody$run" } | Out-Null
 $e = WaitFor '4688 with command line (windows-security.process)' { $_.rule_id -eq 'windows-security.process' -and $_.fields.EventData.CommandLine -like "*wt-e2e-proc-$run*" }
 $e[0] | ConvertTo-Json -Depth 5

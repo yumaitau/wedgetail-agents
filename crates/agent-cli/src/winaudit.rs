@@ -111,14 +111,14 @@ pub static RECOMMENDED: &[Recommendation] = &[
         "User Account Management",
         SF,
         SECURITY,
-        "4720, 4722-4726, 4738, 4740, 4767",
+        "4720, 4722-4726, 4738, 4740, 4767, 4781",
     ),
     rec(
         "{0CCE9237-69AE-11D9-BED3-505054503030}",
         "Security Group Management",
         S,
         SECURITY,
-        "4728, 4732, 4756",
+        "4728, 4729, 4732, 4733, 4756, 4757",
     ),
     rec(
         "{0CCE922F-69AE-11D9-BED3-505054503030}",

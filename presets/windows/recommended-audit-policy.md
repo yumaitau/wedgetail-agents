@@ -31,8 +31,8 @@ language. "S" is Success, "F" is Failure.
 | Logon/Logoff | Other Logon/Logoff Events | `{0CCE921C-69AE-11D9-BED3-505054503030}` | S and F | 4778, 4779 |
 | Detailed Tracking | Process Creation | `{0CCE922B-69AE-11D9-BED3-505054503030}` | S | 4688 |
 | Detailed Tracking | Process Termination | `{0CCE922C-69AE-11D9-BED3-505054503030}` | S | 4689 |
-| Account Management | User Account Management | `{0CCE9235-69AE-11D9-BED3-505054503030}` | S and F | 4720, 4722 to 4726, 4738, 4740, 4767 |
-| Account Management | Security Group Management | `{0CCE9237-69AE-11D9-BED3-505054503030}` | S | 4728, 4732, 4756 |
+| Account Management | User Account Management | `{0CCE9235-69AE-11D9-BED3-505054503030}` | S and F | 4720, 4722 to 4726, 4738, 4740, 4767, 4781 |
+| Account Management | Security Group Management | `{0CCE9237-69AE-11D9-BED3-505054503030}` | S | 4728, 4729, 4732, 4733, 4756, 4757 |
 | Policy Change | Audit Policy Change | `{0CCE922F-69AE-11D9-BED3-505054503030}` | S and F | 4719, 4904, 4905 |
 | Policy Change | Authentication Policy Change | `{0CCE9230-69AE-11D9-BED3-505054503030}` | S | 4739 |
 | Policy Change | MPSSVC Rule-Level Policy Change | `{0CCE9232-69AE-11D9-BED3-505054503030}` | S and F | 4946, 4947, 4948 |
