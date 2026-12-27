@@ -275,7 +275,10 @@ allowed events are not collected: App Control does not log allowed files by defa
   such as `Provider.Name` and `TimeCreated.SystemTime`), `EventData` (named `Data` elements as
   strings; unnamed ones as a `Data` array) and `UserData` (as nested objects). `body` is null
   and `ts` is `TimeCreated`. XML is parsed with depth, node and size limits; a value longer
-  than 64 KiB is cut and the event marked `attrs.truncated = true`.
+  than 64 KiB is cut and the event marked `attrs.truncated = true`. XML that cannot be parsed is
+  sent in `body`, with no `fields` and `attrs.parse_error = "xml"`. An event that Windows itself
+  cannot render, as after disk damage, is tried three times and then skipped with an error in
+  the agent log.
 
 Example wire line (shortened):
 

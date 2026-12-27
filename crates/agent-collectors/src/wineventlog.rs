@@ -12,7 +12,7 @@ use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
 use serde_json::{Map, Value};
 
-use crate::MAX_LINE_BYTES;
+use crate::{EventTemplate, MAX_LINE_BYTES, RawEvent, time};
 
 pub mod script_block;
 
@@ -199,6 +199,30 @@ pub fn parse_event(xml: &str) -> Result<(Map<String, Value>, bool), String> {
     Ok((out, root.truncated()))
 }
 
+/// The event for rendered XML. XML that cannot be parsed is sent as it is, in `body`, with
+/// `attrs.parse_error`: something odd in one value must not hide the event.
+pub fn to_event(template: &EventTemplate, xml: &str) -> RawEvent {
+    match parse_event(xml) {
+        Ok((wef, truncated)) => {
+            let ts = wef_time_us(&wef).unwrap_or_else(time::now_us);
+            let mut event = template.event(ts, None, wef);
+            if truncated {
+                event.attrs.insert("truncated".into(), true.into());
+            }
+            event
+        }
+        Err(e) => {
+            log::warn!("{}: sending an event as XML: {e}", template.rule_id);
+            let mut event = template.event(time::now_us(), Some(cut(xml)), Map::new());
+            event.attrs.insert("parse_error".into(), "xml".into());
+            if xml.len() > MAX_LINE_BYTES {
+                event.attrs.insert("truncated".into(), true.into());
+            }
+            event
+        }
+    }
+}
+
 /// Event time from WEF JSON, microseconds since the epoch.
 pub fn wef_time_us(wef: &Map<String, Value>) -> Option<u64> {
     let t = wef
@@ -206,7 +230,7 @@ pub fn wef_time_us(wef: &Map<String, Value>) -> Option<u64> {
         .get("TimeCreated")?
         .get("SystemTime")?
         .as_str()?;
-    crate::time::parse_timestamp_us(t)
+    time::parse_timestamp_us(t)
 }
 
 fn system(node: &Node) -> Map<String, Value> {
@@ -334,11 +358,14 @@ fn parse_tree(xml: &str) -> Result<Node, String> {
             Event::Text(t) => push_text(&mut stack, &t.xml_content(XmlVersion::Implicit1_0)),
             Event::CData(t) => push_text(&mut stack, &t.xml_content(XmlVersion::Implicit1_0)),
             Event::GeneralRef(r) => {
-                let resolved = match r.resolve_char_ref().map_err(err)? {
-                    Some(c) => c.to_string(),
-                    None => resolve_predefined_entity(&r)
-                        .ok_or("unknown entity in event XML")?
-                        .to_owned(),
+                // Nothing is expanded, so what XML does not allow is only text.
+                let resolved = match r.resolve_char_ref() {
+                    Ok(Some(c)) => c.to_string(),
+                    Ok(None) => match resolve_predefined_entity(&r) {
+                        Some(text) => text.to_owned(),
+                        None => format!("&{};", &*r),
+                    },
+                    Err(_) => char::REPLACEMENT_CHARACTER.to_string(),
                 };
                 push_text(&mut stack, &resolved);
             }
@@ -426,6 +453,41 @@ mod tests {
         assert_eq!(wef_time_us(&wef), Some(1_792_569_600_123_456));
     }
 
+    /// Whoever can put a strange value into an event must not be able to hide it that way.
+    #[test]
+    fn odd_events_are_sent_all_the_same() {
+        let template = EventTemplate::new("w", "windows.eventlog", None, &Default::default());
+        let event = |data: &str| {
+            to_event(
+                &template,
+                &format!(
+                    "<Event><System><EventID>4688</EventID></System><EventData><Data Name=\"a\">{data}</Data></EventData></Event>"
+                ),
+            )
+        };
+        // Not allowed in XML: a NUL, half a surrogate pair, an entity nobody declared, and
+        // control characters, which Windows writes as they are.
+        for (data, want) in [
+            ("a&#0;b", "a\u{fffd}b"),
+            ("a&#xD83D;b", "a\u{fffd}b"),
+            ("a&nbsp;b &amp; c", "a&nbsp;b & c"),
+            ("a\u{1}\u{1b}[31mb\u{ffff}", "a\u{1}\u{1b}[31mb\u{ffff}"),
+        ] {
+            let e = event(data);
+            assert_eq!(e.fields["EventData"]["a"], want, "{data:?}");
+            assert_eq!(e.fields["System"]["EventID"], 4688);
+            assert_eq!((e.body, e.attrs.len()), (None, 0));
+        }
+        // Beyond repair.
+        let e = event("<x");
+        assert!(e.body.expect("the XML").contains("<EventID>4688</EventID>"));
+        assert_eq!(e.attrs["parse_error"], "xml");
+        assert!(e.fields.is_empty() && !e.attrs.contains_key("truncated"));
+        let e = event(&"<x>".repeat(MAX_LINE_BYTES));
+        assert_eq!(e.body.map(|b| b.len()), Some(MAX_LINE_BYTES));
+        assert_eq!(e.attrs["truncated"], true);
+    }
+
     #[test]
     fn cut_values_are_reported() {
         let event = |data: &str| {
@@ -496,7 +558,6 @@ mod tests {
             "<Event></Wrong>",
             "<Other/>",
             "<Event><EventData/></Event>",
-            "<Event><System/>&unknown;</Event>",
             "<Event a='1' a='2'><System/></Event>",
             &deep,
             &wide,

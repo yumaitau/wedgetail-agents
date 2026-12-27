@@ -27,13 +27,15 @@ use windows::core::{HSTRING, PCWSTR};
 
 use crate::wineventlog::script_block::ScriptBlocks;
 use crate::wineventlog::{
-    MAX_EVENT_XML_BYTES, bookmark_matches_query, is_structured_query, parse_event, reads_only,
-    wef_time_us,
+    MAX_EVENT_XML_BYTES, bookmark_matches_query, is_structured_query, reads_only, to_event,
 };
-use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES, time};
+use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES};
 
 /// Events fetched per `EvtNext` call.
 const NEXT_BATCH: usize = 64;
+/// How often in a row an event that Windows cannot render stops the rule, in case the cause
+/// passes, before it is skipped. Never skipping it would hold up everything after it for good.
+const UNREADABLE_TRIES: u32 = 3;
 /// Longest wait for the newest event of a channel, in milliseconds.
 const NEWEST_TIMEOUT_MS: u32 = 5_000;
 
@@ -69,6 +71,8 @@ struct Subscription {
     last: Option<EvtHandle>,
     /// The bookmark moved since it was last rendered.
     moved: bool,
+    /// The last error came from an event that could not be rendered.
+    unreadable: bool,
     signal: SignalEvent,
 }
 
@@ -169,6 +173,7 @@ impl Subscription {
             bookmark,
             last: None,
             moved: false,
+            unreadable: false,
             signal,
         })
     }
@@ -184,13 +189,15 @@ impl Subscription {
     }
 
     /// Up to `max` events or about [`MAX_POLL_BYTES`] of event XML, waiting up to `wait` for
-    /// the first. `each` gets every rendered event in order (`None` when the event XML exceeds
-    /// [`MAX_EVENT_XML_BYTES`]) and returns whether the bookmark may move past it.
+    /// the first. `each` gets every event in order, as XML or why there is none (it exceeds
+    /// [`MAX_EVENT_XML_BYTES`] or, with `skip_unreadable`, cannot be rendered), and returns
+    /// whether the bookmark may move past it.
     fn next(
         &mut self,
         max: usize,
         wait: Duration,
-        mut each: impl FnMut(Option<String>) -> bool,
+        skip_unreadable: bool,
+        mut each: impl FnMut(Result<String, String>) -> bool,
     ) -> windows::core::Result<usize> {
         let mut out = 0;
         let mut bytes = 0;
@@ -219,11 +226,19 @@ impl Subscription {
                             // Any UTF-16 XML beyond `(MAX_EVENT_XML_BYTES + 1) * 2` bytes
                             // necessarily exceeds `MAX_EVENT_XML_BYTES` in UTF-8; skip it
                             // cleanly so a single huge event cannot stall the bookmark.
-                            let xml = render_bounded(
+                            let xml = match render_bounded(
                                 event.0,
                                 EvtRenderEventXml,
                                 (MAX_EVENT_XML_BYTES + 1) * 2,
-                            )?;
+                            ) {
+                                Ok(Some(xml)) => Ok(xml),
+                                Ok(None) => Err("its XML is larger than 1 MiB".to_owned()),
+                                Err(e) if skip_unreadable => Err(e.to_string()),
+                                Err(e) => {
+                                    self.unreadable = true;
+                                    return Err(e);
+                                }
+                            };
                             bytes += xml.as_ref().map_or(0, String::len);
                             let release = each(xml);
                             self.last = Some(event);
@@ -318,6 +333,8 @@ pub struct EventLog {
     bookmark_xml: Option<String>,
     subscription: Option<Subscription>,
     script_blocks: ScriptBlocks,
+    /// How often in a row reading stopped at an event Windows could not render.
+    unreadable_tries: u32,
 }
 
 impl EventLog {
@@ -329,6 +346,7 @@ impl EventLog {
             bookmark_xml: None,
             subscription: None,
             script_blocks: ScriptBlocks::default(),
+            unreadable_tries: 0,
         }
     }
 }
@@ -394,25 +412,24 @@ impl Collector for EventLog {
             .ok_or_else(|| CollectorError("not subscribed".into()))?;
         let (template, blocks) = (&self.template, &mut self.script_blocks);
         let mut events = Vec::new();
-        sub.next(max_events, wait, |xml| {
-            let parsed = match xml {
-                Some(xml) => parse_event(&xml),
-                None => Err("event XML is larger than 1 MiB".into()),
-            };
-            match parsed {
-                Ok((wef, truncated)) => {
-                    let ts = wef_time_us(&wef).unwrap_or_else(time::now_us);
-                    let mut event = template.event(ts, None, wef);
-                    if truncated {
-                        event.attrs.insert("truncated".into(), true.into());
-                    }
-                    events.extend(blocks.push(event, Instant::now()));
+        let skip_unreadable = self.unreadable_tries >= UNREADABLE_TRIES;
+        let read = sub.next(max_events, wait, skip_unreadable, |xml| {
+            match xml {
+                Ok(xml) => {
+                    events.extend(blocks.push(to_event(template, &xml), Instant::now()));
                 }
-                Err(e) => log::warn!("{}: skipped an event: {e}", template.rule_id),
+                Err(e) => log::error!("{}: skipped an event: {e}", template.rule_id),
             }
             blocks.is_idle()
-        })
-        .map_err(|e| win_err("read events", e))?;
+        });
+        match read {
+            Ok(0) => {}
+            Ok(_) => self.unreadable_tries = 0,
+            Err(e) => {
+                self.unreadable_tries += u32::from(sub.unreadable);
+                return Err(win_err("read events", e));
+            }
+        }
         // Script blocks that waited too long for missing parts are sent with what arrived.
         let flushed = blocks.flush_expired(Instant::now());
         if !flushed.is_empty() && blocks.is_idle() {
