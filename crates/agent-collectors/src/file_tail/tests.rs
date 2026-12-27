@@ -34,8 +34,10 @@ fn template() -> EventTemplate {
 
 fn tail_spec(spec: FileSpec, env: CollectorEnv) -> FileTail {
     let mut t = FileTail::new(template(), spec, env).expect("tail");
-    // Expand globs on every poll so tests need not wait.
+    // Expand globs on every poll, and let go of rotated files once drained, so tests need not
+    // wait.
     t.scan_interval = Duration::ZERO;
+    t.rotated_grace = Duration::ZERO;
     t
 }
 
@@ -961,4 +963,100 @@ fn rapid_double_rotation_keeps_newest_plain_path_checkpoint() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// logrotate renames a log, then signals the daemon: until it reopens, lines still go to the
+/// renamed file, which a plain path no longer matches.
+#[cfg(unix)]
+#[test]
+fn late_writes_to_a_renamed_plain_path_are_read() {
+    let dir = Dir::new("late-write");
+    let path = dir.0.join("auth.log");
+    let rotated = dir.0.join("auth.log.1");
+    append(&path, "");
+    // The default grace, not the zero one `tail_spec` sets.
+    let mut t = FileTail::new(
+        template(),
+        FileSpec::new(vec![path.clone()], StartAt::End),
+        CollectorEnv::default(),
+    )
+    .expect("tail");
+    t.start(None).expect("start");
+    append(&path, "one\n");
+    std::fs::rename(&path, &rotated).expect("rename");
+    append(&path, "");
+    assert_eq!(bodies(&mut t), ["one"]);
+    assert!(bodies(&mut t).is_empty());
+
+    // The daemon has not reopened its log yet, and writes a line in two parts.
+    append(&rotated, "two\nthr");
+    assert_eq!(bodies(&mut t), ["two"]);
+    append(&rotated, "ee\n");
+    append(&path, "four\n");
+    let mut got = bodies(&mut t);
+    got.sort();
+    assert_eq!(got, ["four", "three"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deleted_file_leaves_no_offset_for_a_reused_inode() {
+    let dir = Dir::new("inode-reuse");
+    let path = dir.0.join("app.log");
+    append(&path, "one\ntwo\n");
+    let id = path_id(&path).expect("id").expect("exists").0;
+    let mut t = tail(&path, StartAt::Beginning);
+    t.start(None).expect("start");
+    let cp = t
+        .poll(100, Duration::ZERO)
+        .expect("poll")
+        .checkpoint
+        .expect("checkpoint");
+    // As after a restart, so the identity is also in the saved positions.
+    t.start(Some(cp)).expect("restart");
+    std::fs::remove_file(&path).expect("remove");
+    let batch = t.poll(100, Duration::ZERO).expect("drain");
+    assert!(t.harvesters.is_empty());
+
+    // A new file given the same inode number is a different file: read it all, whether the
+    // agent is still running or has restarted since.
+    assert_eq!(t.initial_offset(&path, id, 1000), 0);
+    match batch.checkpoint.expect("checkpoint") {
+        Checkpoint::File { files } => assert_eq!(files[&path].offset, 0),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_rotated_file_is_let_go_after_the_grace_or_when_slots_run_out() {
+    let dir = Dir::new("grace-end");
+    let path = dir.0.join("a.log");
+    append(&path, "one\n");
+    let env = CollectorEnv::new(Vec::new(), 2);
+    let mut t = tail_spec(
+        FileSpec::new(vec![path.clone()], StartAt::Beginning),
+        env.clone(),
+    );
+    t.rotated_grace = Duration::from_millis(200);
+    t.start(None).expect("start");
+    assert_eq!(bodies(&mut t), ["one"]);
+    std::fs::rename(&path, dir.0.join("a.log.1")).expect("rename");
+    append(&dir.0.join("a.log.1"), "unfinished");
+    assert!(bodies(&mut t).is_empty());
+    assert_eq!(env.open_files.in_use(), 1);
+    // The partial last line is sent when the file is let go.
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(bodies(&mut t), ["unfinished"]);
+    assert_eq!(env.open_files.in_use(), 0);
+
+    // At the open-file cap a drained file does not hold its slot for the grace.
+    t.rotated_grace = Duration::from_secs(3600);
+    append(&path, "two\n");
+    assert_eq!(bodies(&mut t), ["two"]);
+    std::fs::rename(&path, dir.0.join("a.log.2")).expect("rename");
+    assert!(bodies(&mut t).is_empty());
+    assert_eq!(env.open_files.in_use(), 1);
+    let _other = env.open_files.acquire().expect("slot");
+    assert!(bodies(&mut t).is_empty());
+    assert_eq!(env.open_files.in_use(), 1);
 }

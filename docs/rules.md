@@ -218,8 +218,10 @@ max_line_bytes = 65536
 Globs are expanded again every 5 seconds, so new files are picked up. Rotated files are
 followed by identity (inode or Windows file index), not name: a file matched under two names
 is read once, a renamed file is drained before it is let go, and a glob that also matches
-rotated names (`app.log*`) does not read the same lines twice. Exclude compressed rotations
-(`*.gz`) anyway: they are not text.
+rotated names (`app.log*`) does not read the same lines twice. On Linux and macOS a rotated
+file stays open until it has had no new lines for 30 seconds, because a daemon keeps writing
+to it until logrotate tells it to reopen its log; at the `max_open_files` cap it is let go as
+soon as it is drained. Exclude compressed rotations (`*.gz`) anyway: they are not text.
 
 ### `format`
 

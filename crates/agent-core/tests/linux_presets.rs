@@ -170,7 +170,9 @@ fn file_events(rule: &Rule, fixture: &str, host_path: &str) -> Vec<RawEvent> {
         spec.start_at = StartAt::Beginning;
         // The binary fixtures are the x86_64 layout (aarch64 copies are unit-tested).
         spec.utmp_layout = Layout::X86_64;
-        Box::new(FileTail::new(template, spec, CollectorEnv::default()).expect("tail"))
+        // With a single slot, a removed file is let go once drained rather than after a while.
+        let env = CollectorEnv::new(Vec::new(), 1);
+        Box::new(FileTail::new(template, spec, env).expect("tail"))
     };
     collector.start(None).expect("start");
     let mut events = collector.poll(10_000, Duration::ZERO).expect("poll").events;

@@ -3,8 +3,9 @@
 //!
 //! Files are tracked by identity (device and inode on Unix, volume serial and file index on
 //! Windows), not by name: a file renamed by rotation keeps being read from its open handle
-//! until it is drained and no longer matched, while the new file at the old name is read from
-//! the start. A file is read by at most one reader even when several paths or globs match it.
+//! until it is no longer matched, drained and quiet for [`ROTATED_GRACE`] (its writer may not
+//! have reopened its log yet), while the new file at the old name is read from the start. A
+//! file is read by at most one reader even when several paths or globs match it.
 //!
 //! Every matched file is checked against the policy in [`agent_config::paths`] (canonical
 //! path inside the rule's root, outside the agent's own directories, a regular file) before
@@ -42,6 +43,15 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// poll.
 const GLOB_SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const READ_CHUNK: usize = 64 * 1024;
+/// How long a drained file that is no longer matched is kept open without new data. logrotate
+/// renames a log before it signals the daemon to reopen it, and lines written in between go to
+/// the renamed file. Not on Windows: a writer there closes its log before it can be renamed,
+/// and an open handle to a deleted file can block a new file from taking its name.
+const ROTATED_GRACE: Duration = if cfg!(windows) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(30)
+};
 /// Identities of rotated-away files remembered so a rename into a matched name resumes
 /// instead of re-reading.
 const MAX_RETIRED: usize = 4096;
@@ -79,6 +89,10 @@ impl OpenFiles {
 
     pub fn in_use(&self) -> usize {
         self.used.load(Ordering::Acquire)
+    }
+
+    fn at_cap(&self) -> bool {
+        self.in_use() >= self.max
     }
 }
 
@@ -240,6 +254,7 @@ pub struct FileTail {
     scan_interval: Duration,
     next_scan: Instant,
     flush_after: Duration,
+    rotated_grace: Duration,
     warned: HashMap<PathBuf, bool>,
     warned_overflow: bool,
     chunk: Vec<u8>,
@@ -280,6 +295,8 @@ struct Harvester {
     /// `format = "utmp"`: fixed-size records instead of lines.
     record_size: Option<usize>,
     last_line: Instant,
+    /// Since when a file no longer matched has had no new data.
+    quiet_since: Option<Instant>,
     _slot: FileSlot,
 }
 
@@ -314,6 +331,20 @@ fn path_id(path: &Path) -> io::Result<Option<(FileId, u64)>> {
 #[cfg(windows)]
 fn handle_id(file: &File) -> io::Result<FileId> {
     crate::os::windows::file_id::file_id(file)
+}
+
+/// Whether an open file has been deleted, so its inode number can be given to a new file once
+/// it is closed.
+#[cfg(unix)]
+fn is_deleted(file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().is_ok_and(|meta| meta.nlink() == 0)
+}
+
+/// NTFS file indexes carry a sequence number, so a new file does not get a deleted one's.
+#[cfg(windows)]
+fn is_deleted(_: &File) -> bool {
+    false
 }
 
 impl FileTail {
@@ -374,6 +405,7 @@ impl FileTail {
             scan_interval,
             next_scan: Instant::now(),
             flush_after: multiline::FLUSH_AFTER,
+            rotated_grace: ROTATED_GRACE,
             warned: HashMap::new(),
             warned_overflow: false,
             chunk: vec![0; READ_CHUNK],
@@ -689,6 +721,7 @@ impl Harvester {
             audit: None,
             record_size: None,
             last_line: Instant::now(),
+            quiet_since: None,
             _slot: slot,
         }
     }
@@ -819,18 +852,21 @@ impl Harvester {
         self.offset = self.read_pos;
     }
 
-    /// Read what is new, handling truncation; at EOF of a file no longer matched, finish
-    /// and close. Returns the events in order.
+    /// Read what is new, handling truncation; at EOF of a file no longer matched and quiet for
+    /// `grace`, finish and close. Returns the events in order.
+    #[allow(clippy::too_many_arguments)]
     fn poll(
         &mut self,
         chunk: &mut [u8],
         max: usize,
         max_line_bytes: usize,
+        grace: Duration,
         multiline: Option<&Multiline>,
         out: &mut Vec<Assembled>,
         audit_out: &mut Vec<auditd::Event>,
     ) -> io::Result<()> {
         let mut lines = Vec::new();
+        let read_from = self.read_pos;
         if self.file.metadata()?.len() < self.read_pos {
             // Truncated in place (copytruncate): finish what was pending, start again at 0.
             log::info!(
@@ -851,10 +887,18 @@ impl Harvester {
         }
         let read_result = self.read_lines(chunk, max, max_line_bytes, &mut lines);
         let eof = matches!(read_result, Ok(true));
-        if !self.seen && eof {
-            // Rotated away or deleted, and drained.
-            self.flush_partial(&mut lines, max_line_bytes);
-            self.closed = true;
+        if self.seen {
+            self.quiet_since = None;
+        } else {
+            if self.read_pos != read_from {
+                self.quiet_since = None;
+            }
+            let quiet_since = *self.quiet_since.get_or_insert_with(Instant::now);
+            if eof && quiet_since.elapsed() >= grace {
+                // Rotated away or deleted, drained, and its writer has moved on.
+                self.flush_partial(&mut lines, max_line_bytes);
+                self.closed = true;
+            }
         }
         self.assemble(lines.drain(..), multiline, out, audit_out);
         if self.closed {
@@ -940,6 +984,12 @@ impl Collector for FileTail {
                 let start = self.next_harvester % count;
                 let mut visited = 0;
                 let mut failed_warnings: Vec<(PathBuf, String)> = Vec::new();
+                // Rotated files give up their slots at once when other files need them.
+                let grace = if self.env.open_files.at_cap() {
+                    Duration::ZERO
+                } else {
+                    self.rotated_grace
+                };
                 while visited < count && events.len() < max_events {
                     let i = (start + visited) % count;
                     visited += 1;
@@ -948,6 +998,7 @@ impl Collector for FileTail {
                         &mut self.chunk,
                         max_events - events.len(),
                         self.max_line_bytes,
+                        grace,
                         self.multiline.as_ref(),
                         &mut assembled,
                         &mut audit,
@@ -992,11 +1043,18 @@ impl Collector for FileTail {
                 }
             }
             for h in self.harvesters.iter().filter(|h| h.closed) {
-                let offset = h.checkpoint_offset();
                 if !h.failed {
                     log::info!("{} was rotated or removed; done with it", h.path.display());
                 }
-                self.retired.insert(h.id, offset, MAX_RETIRED);
+                let offset = if is_deleted(&h.file) {
+                    // A later file with this identity is a new one: read it from the start.
+                    self.saved.retain(|_, pos| (pos.dev, pos.ino) != h.id);
+                    0
+                } else {
+                    let offset = h.checkpoint_offset();
+                    self.retired.insert(h.id, offset, MAX_RETIRED);
+                    offset
+                };
                 if self.is_plain_watch(&h.path)
                     && self
                         .plain_positions
