@@ -210,9 +210,12 @@ schema/rules.v1.json     JSON Schema for configuration files (generated, checked
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
 cosign verify-blob --bundle <file>.sigstore.json \
-  --certificate-identity-regexp '^https://github.com/yumaitau/wedgetail-agents/' \
+  --certificate-identity https://github.com/yumaitau/wedgetail-agents/.github/workflows/release.yml@refs/tags/v<version> \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com <file>
 ```
+
+The identity names the release workflow and the tag, so the check fails for a file of another
+version as well.
 
 Authenticode signing of the Windows binaries and Apple Developer ID signing and notarisation
 of the macOS package are wired into the release workflow and switch on once the certificates

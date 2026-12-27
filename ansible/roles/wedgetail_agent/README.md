@@ -126,7 +126,7 @@ the role.
 | `wedgetail_agent_download_dir` | `/var/cache/wedgetail-agent-install` | Where the package is kept on the host (root, 0700) |
 | `wedgetail_agent_cosign_verify` | `auto` | `auto` (when cosign is on the host), `always` or `never` |
 | `wedgetail_agent_cosign_bundle_src` | `""` | Bundle on the controller for `wedgetail_agent_package_src` (default `<file>.sigstore.json`) |
-| `wedgetail_agent_cosign_identity_regexp` | `^https://github.com/yumaitau/wedgetail-agents/` | Signing identity |
+| `wedgetail_agent_cosign_identity_regexp` | the release workflow at the tag of `wedgetail_agent_version`; at any version tag with `wedgetail_agent_package_src` | Signing identity |
 | `wedgetail_agent_cosign_oidc_issuer` | `https://token.actions.githubusercontent.com` | Signing certificate issuer |
 | `wedgetail_agent_manage_config` | `true` | Write `agent.toml` and `rules.d` |
 | `wedgetail_agent_config_template` | `agent.toml.j2` | Your own template for `agent.toml` |

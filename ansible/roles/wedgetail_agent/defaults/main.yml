@@ -22,7 +22,11 @@ wedgetail_agent_download_dir: /var/cache/wedgetail-agent-install
 # Sigstore: auto verifies when cosign is on the host, always requires it, never skips it.
 wedgetail_agent_cosign_verify: auto
 wedgetail_agent_cosign_bundle_src: ""
-wedgetail_agent_cosign_identity_regexp: "^https://github.com/yumaitau/wedgetail-agents/"
+# Signed by the release workflow for the tag of this version, so that an older release cannot be
+# passed off as a newer one. For a package from the controller, of any version.
+wedgetail_agent_cosign_identity_regexp: >-
+  ^https://github\.com/yumaitau/wedgetail-agents/\.github/workflows/release\.yml@refs/tags/v{{
+  (wedgetail_agent_version | regex_escape) ~ '$' if wedgetail_agent_package_src | length == 0 else '[0-9]' }}
 wedgetail_agent_cosign_oidc_issuer: https://token.actions.githubusercontent.com
 
 # agent.toml ([agent] table and rules) and rules.d.

@@ -70,8 +70,9 @@ argument_specs:
         description: Sigstore bundle on the controller for I(wedgetail_agent_package_src); defaults to C(<package>.sigstore.json) next to it.
       wedgetail_agent_cosign_identity_regexp:
         type: str
-        default: ^https://github.com/yumaitau/wedgetail-agents/
-        description: Certificate identity the signature must have (the release workflow).
+        description:
+          - Certificate identity the signature must have. By default the release workflow at the tag of
+            I(wedgetail_agent_version), or at any version tag with I(wedgetail_agent_package_src).
       wedgetail_agent_cosign_oidc_issuer:
         type: str
         default: https://token.actions.githubusercontent.com
