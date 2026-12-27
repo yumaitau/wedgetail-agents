@@ -16,6 +16,9 @@
 //! - When the buffer is over its cap, whole segments are dropped oldest first and the
 //!   unacknowledged records in them are counted in [`DiskBuffer::dropped_full`].
 //! - A torn record at the end of the newest segment (crash mid-write) is cut off on open.
+//! - A segment that is gone or cannot be read (a disk fault, antivirus software) costs the
+//!   events in it, not those in the others. Without a readable `meta.json` sending starts again
+//!   at the oldest record there is.
 //! - Sending goes on while the disk is full, when `meta.json` cannot be written, because it is
 //!   what frees the space this buffer takes. A crash in that state sends the batches since the
 //!   last save again.
@@ -104,6 +107,8 @@ pub struct DiskBuffer {
     segment_max: u64,
     meta: Meta,
     segments: VecDeque<Segment>,
+    /// The next segment gets at least this id, so not that of a file that cannot be used.
+    next_id: u64,
     writer: Option<BufWriter<File>>,
     dropped_full: u64,
     /// `meta` has changes the full disk had no room for.
@@ -120,28 +125,14 @@ impl DiskBuffer {
     /// Open or create the buffer in `dir`, capped at `max_bytes`.
     pub fn open(dir: &Path, max_bytes: u64) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let meta = match File::open(dir.join(META)) {
-            Ok(file) => {
-                if !file.metadata()?.is_file() {
-                    return Err(io::Error::other("buffer meta.json is not a regular file"));
-                }
-                let mut bytes = Vec::new();
-                file.take(MAX_META_BYTES + 1).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > MAX_META_BYTES {
-                    return Err(io::Error::other("buffer meta.json is too large"));
-                }
-                serde_json::from_slice(&bytes)
-                    .map_err(|e| io::Error::other(format!("buffer meta.json: {e}")))?
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Meta {
-                nonce: format!("{:016x}", fastrand::u64(..)),
-                cursor: Position {
-                    segment: 0,
-                    offset: 0,
-                },
-                inflight: None,
-            },
-            Err(e) => return Err(e),
+        let meta = match retry_read(|| open_meta(dir))? {
+            None => Meta::new(),
+            Some(file) => read_meta(file).unwrap_or_else(|e| {
+                log::error!(
+                    "disk buffer: {META} is damaged: {e}; sending everything in the buffer again"
+                );
+                Meta::new()
+            }),
         };
 
         let mut ids = Vec::new();
@@ -163,7 +154,18 @@ impl DiskBuffer {
         let mut segments = VecDeque::new();
         let last = ids.last().copied();
         for id in ids {
-            segments.push_back(scan_segment(dir, id, Some(id) == last)?);
+            match retry_read(|| scan_segment(dir, id, Some(id) == last)) {
+                Ok(segment) => segments.push_back(segment),
+                // Sent already: there is nothing in it to lose.
+                Err(_) if id < meta.cursor.segment => {
+                    let _ = fs::remove_file(segment_path(dir, id));
+                }
+                Err(e) => {
+                    log::error!(
+                        "disk buffer: cannot read segment {id:016x}: {e}; going on without its events"
+                    );
+                }
+            }
         }
 
         let mut buffer = Self {
@@ -172,6 +174,7 @@ impl DiskBuffer {
             segment_max: (max_bytes / 16).clamp(64 * 1024, 16 * 1024 * 1024),
             meta,
             segments,
+            next_id: last.map_or(0, |id| id.saturating_add(1)),
             writer: None,
             dropped_full: 0,
             meta_unsaved: false,
@@ -253,16 +256,13 @@ impl DiskBuffer {
             && tail.id >= self.meta.cursor.segment
         {
             // Reopened buffer: keep appending to the newest live segment.
-            let path = segment_path(&self.dir, tail.id);
-            let file = OpenOptions::new().append(true).open(&path)?;
-            if file.metadata()?.len() > tail.len {
-                // Left by a failed append that could not be cut off at the time.
-                OpenOptions::new()
-                    .write(true)
-                    .open(&path)?
-                    .set_len(tail.len)?;
+            match open_tail(&segment_path(&self.dir, tail.id), tail.len) {
+                Ok(file) => self.writer = Some(BufWriter::with_capacity(64 * 1024, file)),
+                Err(e) => log::warn!(
+                    "disk buffer: cannot add to segment {:016x}: {e}; starting another",
+                    tail.id
+                ),
             }
-            self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
         }
         let segments_before = self.segments.len();
         let tail_before = self.segments.back().map(|t| (t.len, t.starts.len()));
@@ -270,10 +270,11 @@ impl DiskBuffer {
             for line in lines {
                 let payload = line.as_ref();
                 let len = payload.len() as u32;
-                let tail_full = self.segments.back().is_none_or(|s| {
-                    s.id < self.meta.cursor.segment
-                        || (s.len > 0 && s.len + HEADER + u64::from(len) > self.segment_max)
-                });
+                let tail_full = self.writer.is_none()
+                    || self.segments.back().is_none_or(|s| {
+                        s.id < self.meta.cursor.segment
+                            || (s.len > 0 && s.len + HEADER + u64::from(len) > self.segment_max)
+                    });
                 if tail_full {
                     self.roll()?;
                 }
@@ -307,6 +308,7 @@ impl DiskBuffer {
         {
             // If this fails, the next segment has the same id and overwrites the file.
             let _ = fs::remove_file(segment_path(&self.dir, started.id));
+            self.next_id = started.id;
         }
         if let Some((len, records)) = tail
             && let Some(tail) = self.segments.back_mut()
@@ -332,9 +334,7 @@ impl DiskBuffer {
     /// Start a new segment for appends.
     fn roll(&mut self) -> io::Result<()> {
         self.sync_writer()?;
-        let id = self.segments.back().map_or(self.meta.cursor.segment, |s| {
-            s.id.saturating_add(1).max(self.meta.cursor.segment)
-        });
+        let id = self.next_id.max(self.meta.cursor.segment);
         let file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -342,6 +342,7 @@ impl DiskBuffer {
             .open(segment_path(&self.dir, id))?;
         sync_dir(&self.dir)?;
         self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
+        self.next_id = id.saturating_add(1);
         self.segments.push_back(Segment {
             id,
             len: 0,
@@ -416,6 +417,16 @@ impl DiskBuffer {
     /// Keep the cursor inside the existing segments and drop an in-flight batch whose records
     /// are gone or empty.
     fn normalise_cursor(&mut self) {
+        let (cursor, inflight) = (self.meta.cursor, self.meta.inflight.is_some());
+        self.fit_cursor();
+        if self.meta.cursor < cursor || (inflight && self.meta.inflight.is_none()) {
+            // Other records can now come where a batch began that the server may have. A batch
+            // of them must not get its id, or the server would drop it as a repeat.
+            self.meta.nonce = new_nonce();
+        }
+    }
+
+    fn fit_cursor(&mut self) {
         let Some(first_live) = self
             .segments
             .iter()
@@ -563,7 +574,12 @@ impl DiskBuffer {
             if from >= seg_limit {
                 continue;
             }
-            let mut file = File::open(segment_path(&self.dir, seg.id))?;
+            let mut file = match File::open(segment_path(&self.dir, seg.id)) {
+                Ok(file) => file,
+                // First send what comes before it.
+                Err(_) if inflight_end.is_none() && !lines.is_empty() => break,
+                Err(e) => return Err(e),
+            };
             file.seek(SeekFrom::Start(from))?;
             let mut reader = io::BufReader::new(file.take(seg_limit - from));
             let mut offset = from;
@@ -593,6 +609,7 @@ impl DiskBuffer {
                         });
                         break;
                     }
+                    Err(_) if inflight_end.is_none() && !lines.is_empty() => break 'segments,
                     Err(e) => return Err(e),
                 }
                 let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
@@ -628,6 +645,7 @@ impl DiskBuffer {
                         });
                         break;
                     }
+                    Err(_) if inflight_end.is_none() && !lines.is_empty() => break 'segments,
                     Err(e) => return Err(e),
                 }
                 let record_start = offset;
@@ -671,6 +689,51 @@ impl DiskBuffer {
             inflight_id,
             skipped_to,
         })
+    }
+
+    /// After [`peek`](Self::peek) failed: give up the first unsent segment that cannot be read,
+    /// so that the ones after it are sent. Returns how many unsent events were in it. An error,
+    /// and nothing is given up, if `meta.json` cannot be read either: then it is not the segment
+    /// but, for example, too many open files, and that may pass.
+    pub fn give_up_unreadable(&mut self) -> io::Result<u64> {
+        if let Some(file) = open_meta(&self.dir)? {
+            read_meta(file)?;
+        }
+        let Some((idx, error)) = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.id >= self.meta.cursor.segment)
+            .find_map(|(idx, s)| Some((idx, self.read_through(s).err()?)))
+        else {
+            return Ok(0);
+        };
+        if idx + 1 == self.segments.len() {
+            self.writer = None;
+        }
+        let Some(segment) = self.segments.remove(idx) else {
+            return Ok(0);
+        };
+        let lost = if segment.id == self.meta.cursor.segment {
+            segment.records_from(self.meta.cursor.offset)
+        } else {
+            segment.starts.len() as u64
+        };
+        log::error!(
+            "disk buffer: cannot read segment {:016x}: {error}; {lost} unsent events are lost",
+            segment.id
+        );
+        let _ = fs::remove_file(segment_path(&self.dir, segment.id));
+        self.normalise_cursor();
+        self.save_meta_if_room()?;
+        self.prune_acknowledged_segments();
+        Ok(lost)
+    }
+
+    /// Read `segment` to its end, to see whether that works.
+    fn read_through(&self, segment: &Segment) -> io::Result<u64> {
+        let file = File::open(segment_path(&self.dir, segment.id))?;
+        io::copy(&mut file.take(segment.len), &mut io::sink())
     }
 
     /// Advance the cursor past corrupt bytes skipped during [`peek`](Self::peek) when no valid
@@ -761,6 +824,62 @@ impl DiskBuffer {
         }
         Ok(())
     }
+}
+
+fn new_nonce() -> String {
+    format!("{:016x}", fastrand::u64(..))
+}
+
+impl Meta {
+    fn new() -> Self {
+        Self {
+            nonce: new_nonce(),
+            cursor: Position {
+                segment: 0,
+                offset: 0,
+            },
+            inflight: None,
+        }
+    }
+}
+
+/// `meta.json`, or `None` if there is none.
+fn open_meta(dir: &Path) -> io::Result<Option<File>> {
+    match File::open(dir.join(META)) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_meta(file: File) -> io::Result<Meta> {
+    let mut bytes = Vec::new();
+    file.take(MAX_META_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_META_BYTES {
+        return Err(io::Error::other("too large"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Try `read` a few times: another program, such as a virus scanner, may have the file open.
+fn retry_read<T>(mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..3 {
+        if let Ok(value) = read() {
+            return Ok(value);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    read()
+}
+
+/// Open the segment at `path` to add to it after `len` bytes.
+fn open_tail(path: &Path, len: u64) -> io::Result<File> {
+    let file = OpenOptions::new().append(true).open(path)?;
+    if file.metadata()?.len() > len {
+        // Left by a failed append that could not be cut off at the time.
+        OpenOptions::new().write(true).open(path)?.set_len(len)?;
+    }
+    Ok(file)
 }
 
 /// Read a segment's record starts. A torn or corrupt tail on the newest segment is cut off;
@@ -1068,11 +1187,127 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn corrupt_meta_is_an_error_not_silent_data_loss() {
+    fn a_damaged_meta_file_loses_no_events() {
         let dir = TempDir::new("meta");
-        fs::create_dir_all(&dir.0).expect("mkdir");
-        fs::write(dir.0.join(META), b"{not json").expect("write");
-        assert!(DiskBuffer::open(&dir.0, 16 << 20).is_err());
+        let mut buf = DiskBuffer::open(&dir.0, 16 << 20).expect("open");
+        buf.append(&lines(0..5)).expect("append");
+        let (id, _) = take_batch(&mut buf, 2);
+        drop(buf);
+        for damaged in [&b"{not json"[..], b"", &[0; 200], &[b' '; 70_000]] {
+            fs::write(dir.0.join(META), damaged).expect("write");
+            let mut buf = DiskBuffer::open(&dir.0, 16 << 20).expect("open");
+            let (new_id, got) = take_batch(&mut buf, 100);
+            assert_eq!(got, lines(0..5), "all that is still on disk is sent");
+            assert_ne!(new_id, id);
+        }
+    }
+
+    #[test]
+    fn no_segment_is_given_up_when_nothing_can_be_read() {
+        let dir = TempDir::new("nothing-readable");
+        let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+        buf.append(&lines(0..3)).expect("append");
+        for name in [META, "0000000000000000.seg"] {
+            fs::rename(dir.0.join(name), dir.0.join(format!("away-{name}"))).expect("rename");
+            fs::create_dir(dir.0.join(name)).expect("mkdir");
+        }
+        assert!(buf.give_up_unreadable().is_err());
+        assert_eq!(buf.pending_records(), 3);
+        for name in [META, "0000000000000000.seg"] {
+            fs::remove_dir(dir.0.join(name)).expect("rmdir");
+            fs::rename(dir.0.join(format!("away-{name}")), dir.0.join(name)).expect("rename");
+        }
+        assert_eq!(take_batch(&mut buf, 9).1, lines(0..3));
+    }
+
+    #[test]
+    fn a_batch_after_a_lost_segment_gets_an_id_of_its_own() {
+        for reopen in [false, true] {
+            let dir = TempDir::new("lost-id");
+            let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+            buf.append(&lines(0..3)).expect("append");
+            let (id, _) = take_batch(&mut buf, 3);
+            fs::remove_file(segment_path(&dir.0, 0)).expect("remove");
+            if reopen {
+                drop(buf);
+                buf = DiskBuffer::open(&dir.0, 1 << 20).expect("reopen");
+            } else {
+                let e = buf.peek(3, u64::MAX).expect_err("gone");
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+                assert_eq!(buf.give_up_unreadable().expect("give up"), 3);
+            }
+            buf.append(&lines(3..6)).expect("append");
+            let (new_id, got) = take_batch(&mut buf, 3);
+            assert_eq!(got, lines(3..6));
+            assert_ne!(
+                new_id, id,
+                "reopen {reopen}: the server would drop it as a repeat"
+            );
+        }
+    }
+
+    /// Four segments with one record each, the first of them sent. `spoil` gets the path of
+    /// the third (or the last) one. Returns the buffer and the records.
+    fn spoiled(
+        dir: &TempDir,
+        last: bool,
+        reopen: bool,
+        spoil: impl Fn(&Path),
+    ) -> (DiskBuffer, Vec<Vec<u8>>) {
+        let records: Vec<Vec<u8>> = (b'a'..=b'd').map(|c| vec![c; 40 * 1024]).collect();
+        let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+        buf.append(&records).expect("append");
+        assert_eq!(buf.segments.len(), 4);
+        let (id, _) = take_batch(&mut buf, 1);
+        buf.ack(&id).expect("ack");
+        let path = segment_path(&dir.0, if last { 3 } else { 2 });
+        if reopen {
+            drop(buf);
+            spoil(&path);
+            buf = DiskBuffer::open(&dir.0, 1 << 20).expect("reopen");
+        } else {
+            spoil(&path);
+        }
+        (buf, records)
+    }
+
+    /// Antivirus software may remove or block a segment, as the events in it can look like the
+    /// attack they describe. That must not stop the agent.
+    #[test]
+    fn a_segment_that_is_gone_or_cannot_be_read_does_not_block_the_others() {
+        let gone = |path: &Path| fs::remove_file(path).expect("remove");
+        // Fails to open or to read on every system, whoever runs the test.
+        let blocked = |path: &Path| {
+            fs::remove_file(path).expect("remove");
+            fs::create_dir(path).expect("mkdir");
+        };
+        for (n, spoil) in [&gone as &dyn Fn(&Path), &blocked].into_iter().enumerate() {
+            for last in [false, true] {
+                for reopen in [false, true] {
+                    let what = format!("spoil {n}, last {last}, reopen {reopen}");
+                    let dir = TempDir::new("spoiled");
+                    let (mut buf, mut records) = spoiled(&dir, last, reopen, spoil);
+                    records.remove(if last { 3 } else { 2 });
+                    let new = vec![b'e'; 40 * 1024];
+                    buf.append(&[&new]).expect(&what);
+                    records.push(new);
+                    let mut got = vec![records[0].clone()];
+                    while buf.pending_records() > 0 {
+                        match buf.peek(100, u64::MAX) {
+                            Ok(peeked) => {
+                                let end = *peeked.ends.last().expect(&what);
+                                let id = buf.begin(peeked.start, peeked.lines.len(), end);
+                                buf.ack(&id.expect(&what).expect(&what)).expect(&what);
+                                got.extend(peeked.lines);
+                            }
+                            Err(_) => assert!(buf.give_up_unreadable().expect(&what) <= 2),
+                        }
+                    }
+                    let first = |r: &[Vec<u8>]| r.iter().map(|l| l[0] as char).collect::<String>();
+                    assert_eq!(first(&got), first(&records), "{what}");
+                }
+            }
+        }
     }
 
     #[test]

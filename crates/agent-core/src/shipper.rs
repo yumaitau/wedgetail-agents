@@ -18,6 +18,11 @@ use crate::credential::{CredentialProvider, Secret};
 use crate::stop::Stop;
 use crate::telemetry::{AGENT_VERSION, Metrics, sanitise_text};
 
+/// How long to wait after an error of the disk buffer.
+const BUFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+/// Failed attempts to read the disk buffer before the file that cannot be read is given up.
+const UNREADABLE_TRIES: u32 = 6;
+
 const EVENTS_PATH: &str = "/v1/agent/events";
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 /// Empty `2xx` replies in a row to one batch before it counts as delivered.
@@ -193,6 +198,8 @@ pub struct Shipper {
     answers_empty: bool,
     warned_not_enrolled: bool,
     last_credential_error: Option<String>,
+    /// Times in a row the disk buffer could not be read.
+    unreadable: u32,
 }
 
 impl Shipper {
@@ -220,6 +227,7 @@ impl Shipper {
             answers_empty: false,
             warned_not_enrolled: false,
             last_credential_error: None,
+            unreadable: 0,
         })
     }
 
@@ -239,7 +247,7 @@ impl Shipper {
                 Err(e) => {
                     log::error!("disk buffer: {e}");
                     self.metrics.ship_error(&format!("disk buffer: {e}"));
-                    stop.wait(Duration::from_secs(10));
+                    stop.wait(BUFFER_RETRY_INTERVAL);
                 }
             }
         }
@@ -270,7 +278,23 @@ impl Shipper {
             return Ok(false);
         };
         let mut initial_credential = Some(secret);
-        let peeked = lock(buffer).peek(limits.max_records, limits.max_uncompressed_bytes as u64)?;
+        let peeked = lock(buffer).peek(limits.max_records, limits.max_uncompressed_bytes as u64);
+        let peeked = match peeked {
+            Ok(peeked) => peeked,
+            Err(e) => {
+                self.unreadable += 1;
+                // A file that is gone does not come back. Anything else may pass.
+                if e.kind() != io::ErrorKind::NotFound && self.unreadable < UNREADABLE_TRIES {
+                    return Err(e);
+                }
+                self.unreadable = 0;
+                let lost = lock(buffer).give_up_unreadable()?;
+                self.metrics
+                    .ship_error(&format!("disk buffer: {e}; {lost} unsent events are lost"));
+                return Ok(true);
+            }
+        };
+        self.unreadable = 0;
         if peeked.lines.is_empty() {
             if let Some(to) = peeked.skipped_to {
                 lock(buffer).skip_corrupt(peeked.start, to)?;
@@ -1123,6 +1147,34 @@ mod tests {
             records(0..25),
             "every record exactly once after the restart"
         );
+    }
+
+    #[test]
+    fn a_segment_that_cannot_be_read_is_given_up_and_the_rest_is_sent() {
+        let server = Server::start(vec![]);
+        for (gone, failures) in [(true, 0), (false, UNREADABLE_TRIES - 1)] {
+            let dir = TempDir::new("ship-unreadable");
+            let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+            let event =
+                |c: &str| format!("{{\"v\":1,\"s\":\"{}\"}}", c.repeat(40_000)).into_bytes();
+            buf.append(&[event("a"), event("b")]).expect("append");
+            let first = dir.0.join("0000000000000000.seg");
+            std::fs::remove_file(&first).expect("remove");
+            if !gone {
+                std::fs::create_dir(&first).expect("mkdir");
+            }
+            let buf = Mutex::new(buf);
+            let mut s = shipper(&server.url, 10);
+            for _ in 0..failures {
+                assert!(s.ship_once(&buf, &Stop::new()).is_err());
+                assert_eq!(lock(&buf).pending_records(), 2);
+            }
+            assert!(s.ship_once(&buf, &Stop::new()).expect("given up"));
+            assert!(s.ship_once(&buf, &Stop::new()).expect("sent"));
+            assert_eq!(lock(&buf).pending_records(), 0);
+            let sent = server.requests().last().expect("request").lines.concat();
+            assert!(sent.contains("bbb") && !sent.contains("aaa"));
+        }
     }
 
     #[test]
