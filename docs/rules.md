@@ -76,6 +76,11 @@ lost or sent twice. If it is invalid, the problems are written to the agent log
 `%ProgramData%\Wedgetail\state\agent.log`) and the agent keeps running the last good
 configuration. On macOS and Windows that file is moved to `agent.log.1` at 10 MiB. A foreground `wedgetail-agent run` on Linux and macOS reloads on `SIGHUP` too.
 
+Only one agent runs with a state directory. To run one by hand, for example with
+`WEDGETAIL_LOG=debug`, stop the service first; otherwise it ends with `another agent is running`.
+On Linux run it as the service's user, so that the files it writes can be read by the service:
+`sudo -u wedgetail-agent wedgetail-agent run`.
+
 ## Editor support (JSON Schema)
 
 [`schema/rules.v1.json`](../schema/rules.v1.json) is a JSON Schema for these files, generated

@@ -9,6 +9,7 @@
 //! ```
 
 use std::fmt;
+use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -168,9 +169,11 @@ impl Agent {
             shipper_options,
             rotation,
         } = self;
+        let state_dir = config.state_dir.clone();
+        // Held until this returns.
+        let _lock = lock_state_dir(&state_dir)?;
         let mut host = read_host();
         let started = Instant::now();
-        let state_dir = config.state_dir.clone();
         let io_err = |what: &str, e: std::io::Error| {
             AgentError(format!("{what} in {}: {e}", state_dir.display()))
         };
@@ -407,6 +410,40 @@ impl Agent {
         );
         log::info!("agent stopped");
         Ok(())
+    }
+}
+
+/// Make sure that no other agent uses `dir`: both would write to the same buffer files and lose
+/// events. The system lets go of the lock when the process ends, however it does.
+fn lock_state_dir(dir: &Path) -> Result<File, AgentError> {
+    let failed = |e: std::io::Error| AgentError(format!("cannot lock {}: {e}", dir.display()));
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    // The directory itself, where that can be opened: a file left by an agent that was run by
+    // hand as root could keep the service's account out.
+    #[cfg(unix)]
+    let file = File::open(dir).map_err(failed)?;
+    #[cfg(not(unix))]
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("agent.lock"))
+        .map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(AgentError(format!(
+            "another agent is running with the state directory {}; stop it first, or see what it \
+             does with: wedgetail-agent status",
+            dir.display()
+        ))),
+        // Such as on a network file system.
+        Err(TryLockError::Error(e)) => {
+            log::warn!(
+                "cannot lock {}: {e}; make sure that only one agent uses it",
+                dir.display()
+            );
+            Ok(file)
+        }
     }
 }
 
@@ -729,6 +766,38 @@ sample_rate = 0.000000001
         assert_eq!((line, dropped), (None, 1));
     }
 
+    #[test]
+    fn a_second_agent_does_not_start_with_the_same_state_directory() {
+        let dir = TempDir::new("two-agents");
+        let config = || {
+            AgentConfig::parse(&format!(
+                "[agent]\nendpoint = \"https://ingest.example.com\"\nstate_dir = {:?}\npresets = []\n",
+                dir.0
+            ))
+            .expect("config")
+        };
+        let agent = || Agent::new(config(), Arc::new(StaticCredential(None))).expect("agent");
+        for _ in 0..2 {
+            let stop = Stop::new();
+            let first = {
+                let (agent, stop) = (agent(), stop.clone());
+                thread::spawn(move || agent.run(stop))
+            };
+            let status = dir.0.join(telemetry::STATUS_FILE);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !status.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let error = agent().run(Stop::new()).expect_err("a second agent");
+            assert!(error.0.contains("another agent is running"), "{error}");
+            assert!(!first.is_finished());
+            stop.stop();
+            first.join().expect("join").expect("run");
+            std::fs::remove_file(status).expect("remove");
+            // Free again: the next round, as after a reload.
+        }
+    }
+
     const CRASH_DIR: &str = "WT_CRASH_TEST_DIR";
     const CRASH_RECORDS: &str = "WT_CRASH_TEST_RECORDS";
 
@@ -833,7 +902,7 @@ sample_rate = 0.000000001
                 .spawn()
                 .expect("spawn")
         };
-        let mut log = std::fs::File::create(dir.0.join("app.log")).expect("create");
+        let mut log = File::create(dir.0.join("app.log")).expect("create");
         let mut rng = fastrand::Rng::with_seed(11);
         let mut written = 0u32;
         let mut kills = 0;
