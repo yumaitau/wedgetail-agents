@@ -38,6 +38,8 @@ const POLL_WAIT: Duration = Duration::from_secs(1);
 const QUEUE_BATCHES: usize = 16;
 /// How often `status.json` is refreshed for `wedgetail-agent status`.
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
+/// Longest wait between attempts to write a batch the disk buffer would not take.
+const APPEND_RETRY_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct AgentError(pub String);
@@ -53,6 +55,13 @@ impl std::error::Error for AgentError {}
 struct Message {
     collector: usize,
     batch: Batch,
+}
+
+/// A processed batch the disk buffer does not hold yet.
+struct Unwritten {
+    collector: usize,
+    lines: Vec<Vec<u8>>,
+    checkpoint: Option<Checkpoint>,
 }
 
 /// A configured agent, ready to [`run`](Agent::run).
@@ -258,8 +267,14 @@ impl Agent {
         let mut next_heartbeat = Instant::now();
         let mut next_status = Instant::now();
         let mut collectors_done = false;
-        // Once a buffer append fails for a collector, stop advancing its persisted checkpoint so
-        // later (including checkpoint-only) batches cannot skip the unbuffered events on restart.
+        // A batch the disk buffer would not take (disk full, I/O error) is kept and tried again.
+        // Nothing more is received meanwhile, so the queue fills and the collectors wait, leaving
+        // new events in their sources.
+        let mut unwritten: Option<Unwritten> = None;
+        let mut append_backoff = Backoff::new(Duration::from_secs(1), APPEND_RETRY_MAX);
+        let mut next_append = Instant::now();
+        // A batch given up on at shutdown stops its collector's persisted checkpoint, so later
+        // (including checkpoint-only) batches cannot skip the unbuffered events on restart.
         let mut append_failed = vec![false; rule_ids.len()];
         loop {
             if !stop.is_stopped() {
@@ -285,49 +300,71 @@ impl Agent {
                     next_status = now + STATUS_INTERVAL;
                 }
             }
-            if stop.is_stopped() && collectors_done {
-                break;
-            }
-            if collectors_done {
-                stop.wait(Duration::from_secs(1));
+            let retrying = unwritten.is_some();
+            let pending = if let Some(pending) = unwritten.take() {
+                let wait = next_append.saturating_duration_since(Instant::now());
+                if !wait.is_zero() && !stop.wait(wait.min(Duration::from_secs(1))) {
+                    unwritten = Some(pending);
+                    continue;
+                }
+                pending
+            } else if collectors_done {
+                if stop.wait(Duration::from_secs(1)) {
+                    break;
+                }
                 continue;
-            }
-            match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(Message { collector, batch }) => {
-                    let lines =
-                        process(batch.events, processor.as_mut(), max_event_bytes, &metrics);
-                    let appended = buffer
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .append(&lines);
-                    match appended {
-                        Ok(()) => {
-                            if !append_failed[collector]
-                                && let Some(cp) = batch.checkpoint
-                                && let Err(e) = checkpoints.save(&rule_ids[collector], cp)
-                            {
-                                log::error!(
-                                    "cannot save checkpoint for {}: {e}",
-                                    rule_ids[collector]
-                                );
-                            }
-                        }
-                        // Without the checkpoint these events are read again after a restart.
-                        Err(e) => {
-                            if !append_failed[collector] {
-                                append_failed[collector] = true;
-                                log::error!(
-                                    "cannot write to the disk buffer: {e}; pausing checkpoint updates for {} until restart",
-                                    rule_ids[collector]
-                                );
-                            } else {
-                                log::error!("cannot write to the disk buffer: {e}");
-                            }
-                        }
+            } else {
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(Message { collector, batch }) => Unwritten {
+                        collector,
+                        lines: process(batch.events, processor.as_mut(), max_event_bytes, &metrics),
+                        checkpoint: batch.checkpoint,
+                    },
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        collectors_done = true;
+                        continue;
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => collectors_done = true,
+            };
+            let collector = pending.collector;
+            let rule_id = &rule_ids[collector];
+            let appended = buffer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .append(&pending.lines);
+            match appended {
+                Ok(()) => {
+                    if retrying {
+                        log::info!("the disk buffer can be written again; collection continues");
+                        metrics.collector_running(collector);
+                        append_backoff.reset();
+                    }
+                    if !append_failed[collector]
+                        && let Some(cp) = pending.checkpoint
+                        && let Err(e) = checkpoints.save(rule_id, cp)
+                    {
+                        log::error!("cannot save checkpoint for {rule_id}: {e}");
+                    }
+                }
+                Err(e) if stop.is_stopped() => {
+                    // Without the checkpoint these events are read again after a restart.
+                    append_failed[collector] = true;
+                    log::error!(
+                        "cannot write to the disk buffer: {e}; stopping without the last events of {rule_id}"
+                    );
+                }
+                Err(e) => {
+                    log::error!(
+                        "cannot write to the disk buffer: {e}; collection waits until it can be written"
+                    );
+                    metrics.collector_error(
+                        collector,
+                        &format!("cannot write to the disk buffer: {e}"),
+                    );
+                    next_append = Instant::now() + append_backoff.next_delay();
+                    unwritten = Some(pending);
+                }
             }
         }
 
@@ -473,6 +510,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Write;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use agent_collectors::EventTemplate;
     use serde_json::Value;
@@ -820,6 +858,118 @@ paths = [{:?}]
         assert!(
             !found.iter().any(|l| l.contains("before-start")),
             "pre-existing line before start_at=end must not be replayed: {found:?}"
+        );
+    }
+
+    /// A collector that emits one batch larger than a buffer segment once told to.
+    struct Bulk {
+        template: EventTemplate,
+        go: Arc<AtomicBool>,
+        sent: bool,
+    }
+
+    impl Collector for Bulk {
+        fn rule_id(&self) -> &str {
+            "bulk"
+        }
+
+        fn start(&mut self, _: Option<Checkpoint>) -> Result<(), agent_collectors::CollectorError> {
+            Ok(())
+        }
+
+        fn poll(
+            &mut self,
+            _: usize,
+            wait: Duration,
+        ) -> Result<Batch, agent_collectors::CollectorError> {
+            if self.sent || !self.go.load(Ordering::Acquire) {
+                thread::sleep(wait.min(Duration::from_millis(25)));
+                return Ok(Batch::default());
+            }
+            self.sent = true;
+            let body = |i| Some(format!("bulk-{i} {}", "x".repeat(200 * 1024)));
+            Ok(Batch {
+                events: (0..8)
+                    .map(|i| self.template.event(1, body(i), Default::default()))
+                    .collect(),
+                checkpoint: Some(Checkpoint::Journald {
+                    cursor: "s=bulk".into(),
+                }),
+            })
+        }
+    }
+
+    #[test]
+    fn events_survive_a_disk_buffer_that_cannot_be_written_for_a_while() {
+        let dir = TempDir::new("agent-buffer-blocked");
+        let server = Server::start(vec![]);
+        let config = AgentConfig::parse(&format!(
+            "endpoint = \"{}\"\nstate_dir = {:?}\n[buffer]\nmax_mb = 16\n",
+            server.url, dir.0
+        ))
+        .expect("config");
+        let go = Arc::new(AtomicBool::new(false));
+        let agent = Agent::new(config, Arc::new(StaticCredential(None)))
+            .expect("agent")
+            .with_collector(Box::new(Bulk {
+                template: EventTemplate::new("bulk", "file", None, &BTreeMap::new()),
+                go: Arc::clone(&go),
+                sent: false,
+            }));
+        let stop = Stop::new();
+        let runner = {
+            let stop = stop.clone();
+            thread::spawn(move || agent.run(stop))
+        };
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        };
+        let status = || -> Option<Value> {
+            serde_json::from_slice(&std::fs::read(dir.0.join("status.json")).ok()?).ok()
+        };
+
+        // The first heartbeat starts segment 0; a directory in the way of segment 1 makes the
+        // bulk batch fail part way through.
+        let segments = dir.0.join("buffer");
+        wait_for("segment 0", &|| {
+            segments.join("0000000000000000.seg").exists()
+        });
+        let blocker = segments.join("0000000000000001.seg");
+        std::fs::create_dir(&blocker).expect("dir blocker");
+        go.store(true, Ordering::Release);
+        wait_for("the failure in status.json", &|| {
+            status().is_some_and(|s| {
+                s["collectors"][0]["last_error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("disk buffer"))
+            })
+        });
+        let checkpoints = dir.0.join("checkpoints.json");
+        assert!(!checkpoints.exists(), "checkpoint saved without its events");
+
+        std::fs::remove_dir(&blocker).expect("rmdir blocker");
+        wait_for("the checkpoint", &|| checkpoints.exists());
+        stop.stop();
+        runner.join().expect("join").expect("run");
+
+        // Every event was kept, once.
+        let buf = DiskBuffer::open(&segments, 16 << 20).expect("open");
+        let lines = buf.peek(1000, u64::MAX).expect("peek").lines;
+        for i in 0..8 {
+            let needle = format!("\"bulk-{i} ");
+            let count = lines
+                .iter()
+                .filter(|l| String::from_utf8_lossy(l).contains(&needle))
+                .count();
+            assert_eq!(count, 1, "bulk-{i}");
+        }
+        assert_eq!(
+            status().expect("status")["collectors"][0]["state"],
+            "running"
         );
     }
 

@@ -7,7 +7,8 @@
 //!   and the in-flight batch, if any. Written to a temporary file, fsynced and renamed.
 //!
 //! Guarantees:
-//! - [`DiskBuffer::append`] returns only after the records are fsynced.
+//! - [`DiskBuffer::append`] returns only after the records are fsynced. If it fails, none of
+//!   them are kept, so the same records can be appended again.
 //! - A batch is recorded in `meta.json` before it is sent ([`DiskBuffer::begin`]), and the
 //!   cursor moves past it only when the server acknowledges it ([`DiskBuffer::ack`]). After a
 //!   crash the same records are sent again under the same batch id, so the server's
@@ -243,16 +244,19 @@ impl DiskBuffer {
             && tail.id >= self.meta.cursor.segment
         {
             // Reopened buffer: keep appending to the newest live segment.
-            let file = OpenOptions::new()
-                .append(true)
-                .open(segment_path(&self.dir, tail.id))?;
+            let path = segment_path(&self.dir, tail.id);
+            let file = OpenOptions::new().append(true).open(&path)?;
+            if file.metadata()?.len() > tail.len {
+                // Left by a failed append that could not be cut off at the time.
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)?
+                    .set_len(tail.len)?;
+            }
             self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
         }
-        let mut synced = self
-            .segments
-            .back()
-            .filter(|t| t.id >= self.meta.cursor.segment)
-            .map(|t| (t.id, t.len, t.starts.len()));
+        let segments_before = self.segments.len();
+        let tail_before = self.segments.back().map(|t| (t.len, t.starts.len()));
         let write_result: io::Result<()> = (|| {
             for line in lines {
                 let payload = line.as_ref();
@@ -263,7 +267,6 @@ impl DiskBuffer {
                 });
                 if tail_full {
                     self.roll()?;
-                    synced = self.segments.back().map(|t| (t.id, t.len, t.starts.len()));
                 }
                 let (writer, tail) = match (self.writer.as_mut(), self.segments.back_mut()) {
                     (Some(w), Some(t)) => (w, t),
@@ -278,24 +281,35 @@ impl DiskBuffer {
             self.sync_writer()
         })();
         if let Err(e) = write_result {
-            // Discard any buffered partial bytes and truncate the tail segment back to the last
-            // synced boundary so a transient write error cannot corrupt later appends.
-            self.writer = None;
-            if let Some((seg_id, len, starts_len)) = synced
-                && let Some(tail) = self.segments.back_mut()
-                && tail.id == seg_id
-            {
-                tail.len = len;
-                tail.starts.truncate(starts_len);
-                let _ = OpenOptions::new()
-                    .write(true)
-                    .open(segment_path(&self.dir, seg_id))
-                    .and_then(|f| f.set_len(len));
-            }
+            self.roll_back(segments_before, tail_before);
             return Err(e);
         }
         self.enforce_cap();
         Ok(())
+    }
+
+    /// Undo a failed append: remove the segments it started and cut the one it began in back to
+    /// `tail` (length and record count).
+    fn roll_back(&mut self, segments: usize, tail: Option<(u64, usize)>) {
+        // Dropping the writer flushes what it still holds, so that comes before the cut.
+        self.writer = None;
+        while self.segments.len() > segments
+            && let Some(started) = self.segments.pop_back()
+        {
+            // If this fails, the next segment has the same id and overwrites the file.
+            let _ = fs::remove_file(segment_path(&self.dir, started.id));
+        }
+        if let Some((len, records)) = tail
+            && let Some(tail) = self.segments.back_mut()
+        {
+            tail.len = len;
+            tail.starts.truncate(records);
+            // If this fails, the next append cuts the file before writing to it.
+            let _ = OpenOptions::new()
+                .write(true)
+                .open(segment_path(&self.dir, tail.id))
+                .and_then(|f| f.set_len(len));
+        }
     }
 
     fn sync_writer(&mut self) -> io::Result<()> {
@@ -314,7 +328,8 @@ impl DiskBuffer {
         });
         let file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .write(true)
+            .truncate(true)
             .open(segment_path(&self.dir, id))?;
         sync_dir(&self.dir)?;
         self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
@@ -1147,6 +1162,38 @@ pub(crate) mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(buf.pending_records(), 0);
         assert_eq!(buf.bytes(), 0);
+    }
+
+    #[test]
+    fn failed_append_across_segments_is_rolled_back_and_can_be_retried() {
+        let dir = TempDir::new("append-rollback");
+        // 1 MiB buffer: 64 KiB segments.
+        let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+        buf.append(&lines(0..2)).expect("append");
+        let before = buf.bytes();
+        // Fills segment 0, all of segment 1, and fails to start segment 2.
+        let batch: Vec<Vec<u8>> = (0..5u8).map(|i| vec![b'a' + i; 30 * 1024]).collect();
+        let blocker = segment_path(&dir.0, 2);
+        fs::create_dir(&blocker).expect("dir blocker");
+        for _ in 0..2 {
+            assert!(buf.append(&batch).is_err());
+            assert_eq!(buf.pending_records(), 2);
+            assert_eq!(buf.bytes(), before);
+            assert_eq!(
+                fs::metadata(segment_path(&dir.0, 0)).expect("meta").len(),
+                before
+            );
+            assert!(!segment_path(&dir.0, 1).exists());
+        }
+
+        fs::remove_dir(&blocker).expect("rmdir blocker");
+        buf.append(&batch).expect("retry");
+        let mut want = lines(0..2);
+        want.extend(batch);
+        assert_eq!(buf.peek(100, u64::MAX).expect("peek").lines, want);
+        drop(buf);
+        let buf = DiskBuffer::open(&dir.0, 1 << 20).expect("reopen");
+        assert_eq!(buf.peek(100, u64::MAX).expect("peek").lines, want);
     }
 
     #[test]
