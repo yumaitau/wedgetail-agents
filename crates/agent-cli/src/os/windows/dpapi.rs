@@ -12,9 +12,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
+use agent_core::buffer::replace_file;
 use agent_core::credential::{CredentialProvider, CredentialStore, Secret, parse_host_credential};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
@@ -33,6 +33,10 @@ use windows::core::{BOOL, PCWSTR, w};
 
 /// Largest blob read; a protected credential is a few hundred bytes.
 const MAX_BLOB_BYTES: u64 = 16 * 1024;
+/// Maximum retries when the credential file is transiently locked or replaced during rotation.
+const MAX_OPEN_RETRIES: u32 = 3;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// SYSTEM, Administrators and LocalService full control; the `P` stops inheritance.
 const FILE_SDDL: PCWSTR = w!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LS)");
@@ -45,31 +49,49 @@ pub struct DpapiCredential {
 impl CredentialProvider for DpapiCredential {
     fn credential(&self) -> Result<Option<Secret>, String> {
         let display = self.path.display();
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("{display}: {e}")),
-        };
-        let meta = file.metadata().map_err(|e| format!("{display}: {e}"))?;
-        if !meta.is_file() {
-            return Err(format!("{display} is not a regular file"));
+        for attempt in 1..=MAX_OPEN_RETRIES {
+            match fs::symlink_metadata(&self.path) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(format!("{display} is not a regular file"));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("{display}: {e}")),
+            }
+            let file = match File::open(&self.path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        && attempt < MAX_OPEN_RETRIES =>
+                {
+                    std::thread::sleep(Duration::from_millis(u64::from(attempt) * 10));
+                    continue;
+                }
+                Err(e) => return Err(format!("{display}: {e}")),
+            };
+            let meta = file.metadata().map_err(|e| format!("{display}: {e}"))?;
+            if !meta.is_file() {
+                return Err(format!("{display} is not a regular file"));
+            }
+            if meta.len() > MAX_BLOB_BYTES {
+                return Err(format!("{display} is not a credential file"));
+            }
+            let mut blob = Vec::new();
+            file.take(MAX_BLOB_BYTES + 1)
+                .read_to_end(&mut blob)
+                .map_err(|e| format!("{display}: {e}"))?;
+            if blob.len() as u64 > MAX_BLOB_BYTES {
+                return Err(format!("{display} is not a credential file"));
+            }
+            let plain = unprotect(&blob).map_err(|e| format!("{display}: {e}"))?;
+            let text = Secret::from_utf8(plain)
+                .ok_or_else(|| format!("{display} does not hold a host credential"))?;
+            return parse_host_credential(text.expose())
+                .map(Some)
+                .map_err(|e| format!("{display} {e}"));
         }
-        if meta.len() > MAX_BLOB_BYTES {
-            return Err(format!("{display} is not a credential file"));
-        }
-        let mut blob = Vec::new();
-        file.take(MAX_BLOB_BYTES + 1)
-            .read_to_end(&mut blob)
-            .map_err(|e| format!("{display}: {e}"))?;
-        if blob.len() as u64 > MAX_BLOB_BYTES {
-            return Err(format!("{display} is not a credential file"));
-        }
-        let plain = unprotect(&blob).map_err(|e| format!("{display}: {e}"))?;
-        let text = Secret::from_utf8(plain)
-            .ok_or_else(|| format!("{display} does not hold a host credential"))?;
-        parse_host_credential(text.expose())
-            .map(Some)
-            .map_err(|e| format!("{display} {e}"))
+        Err(format!("{display} changed while opening"))
     }
 }
 
@@ -91,7 +113,7 @@ impl CredentialStore for DpapiCredential {
                 .and_then(|()| file.sync_all())
                 .map_err(|e| format!("{}: {e}", tmp.display()))?;
             drop(file);
-            fs::rename(&tmp, &self.path).map_err(|e| format!("cannot replace {display}: {e}"))
+            replace_file(&tmp, &self.path).map_err(|e| format!("cannot replace {display}: {e}"))
         };
         if let Err(e) = write_and_replace() {
             let _ = fs::remove_file(&tmp);
@@ -299,6 +321,11 @@ mod tests {
 
         fs::write(&store.path, b"garbage").expect("write");
         assert!(store.credential().is_err());
+
+        // Non-regular files (such as directories or reparse points) are refused.
+        let dir_store = DpapiCredential { path: dir.clone() };
+        let err = dir_store.credential().expect_err("dir must be refused");
+        assert!(err.contains("not a regular file"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

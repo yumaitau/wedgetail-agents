@@ -759,6 +759,43 @@ fn scan_segment(dir: &Path, id: u64, newest: bool) -> io::Result<Segment> {
     })
 }
 
+/// Replace `dst` with `src`. On Windows, briefly retry transient `PermissionDenied` errors when
+/// a concurrent reader or antivirus scanner holds `dst` open, unless `dst` is a directory.
+pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        retry_replace(|| fs::rename(src, dst), || dst.is_dir(), std::thread::sleep)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn retry_replace(
+    mut rename: impl FnMut() -> io::Result<()>,
+    is_dir: impl Fn() -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> io::Result<()> {
+    const MAX_ATTEMPTS: u32 = 5;
+    let mut attempt = 1u32;
+    loop {
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    && attempt < MAX_ATTEMPTS
+                    && !is_dir() =>
+            {
+                sleep(std::time::Duration::from_millis(u64::from(attempt) * 10));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Write `name` in `dir` via a call-specific temporary file, fsync and rename.
 pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -768,7 +805,7 @@ pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, dir.join(name))?;
+        replace_file(&tmp, &dir.join(name))?;
         Ok(())
     };
     if let Err(e) = write_and_replace() {
@@ -1478,5 +1515,57 @@ pub(crate) mod tests {
                 .is_err()
         );
         assert!(reopened.begin(cur, 1, cur).is_err());
+    }
+
+    #[test]
+    fn retry_replace_retries_transient_permission_denied_only_for_non_directories() {
+        // Succeeds after transient PermissionDenied conflicts (e.g. Windows reader/AV lock).
+        let mut attempts = 0u32;
+        let mut sleeps = Vec::new();
+        retry_replace(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "busy"))
+                } else {
+                    Ok(())
+                }
+            },
+            || false,
+            |d| sleeps.push(d.as_millis()),
+        )
+        .expect("should recover on 3rd attempt");
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, [10, 20]);
+
+        // Never retries when destination is a directory.
+        let mut dir_attempts = 0u32;
+        let mut dir_sleeps = 0usize;
+        let err = retry_replace(
+            || {
+                dir_attempts += 1;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "is dir"))
+            },
+            || true,
+            |_| dir_sleeps += 1,
+        )
+        .expect_err("dir must fail immediately");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(dir_attempts, 1);
+        assert_eq!(dir_sleeps, 0);
+
+        // Non-PermissionDenied errors fail immediately without sleeping.
+        let mut other_attempts = 0u32;
+        let err = retry_replace(
+            || {
+                other_attempts += 1;
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            },
+            || false,
+            |_| panic!("must not sleep on NotFound"),
+        )
+        .expect_err("NotFound must fail immediately");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(other_attempts, 1);
     }
 }

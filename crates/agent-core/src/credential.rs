@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zeroize::Zeroize;
 
-use crate::buffer::sync_dir;
+use crate::buffer::{replace_file, sync_dir};
 
 /// Largest credential file or store entry read.
 pub const MAX_STORED_BYTES: u64 = 1024;
@@ -273,7 +273,7 @@ pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
                 std::os::unix::fs::chown(&tmp, Some(owner.uid()), Some(owner.gid()))?;
             }
         }
-        fs::rename(&tmp, dir.join(name))?;
+        replace_file(&tmp, &dir.join(name))?;
         Ok(())
     };
     if let Err(e) = write_and_replace() {
