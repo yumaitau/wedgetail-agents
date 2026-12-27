@@ -291,6 +291,41 @@ jobs:
             test "$(cat /var/lib/wedgetail-agent/kept)" = kept
             id wedgetail-agent
           '
+      - name: Upgrade the .rpm while 0.1.0 runs (RHEL 9 with systemd)
+        run: |
+          set -x
+          docker run -d --name rhel --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+            -v "$RUNNER_TEMP/rpm:/rpm:ro" registry.access.redhat.com/ubi9/ubi-init:latest
+          for _ in $(seq 30); do
+            state=$(docker exec rhel systemctl is-system-running || true)
+            case "$state" in running|degraded) break ;; esac
+            sleep 2
+          done
+          docker exec rhel bash -euxc '
+            dnf install -y /rpm/old.rpm
+            printf "endpoint = \"https://ingest.example.invalid\"\n[[rule]]\nid = \"upgrade\"\ntype = \"file\"\npaths = [\"/var/log/wt-upgrade.log\"]\nstart_at = \"beginning\"\n" > /etc/wedgetail-agent/agent.toml
+            echo one > /var/log/wt-upgrade.log
+            systemctl enable --now wedgetail-agent
+            sleep 8
+            systemctl is-active wedgetail-agent
+            before=$(systemctl show -p MainPID --value wedgetail-agent)
+            dnf install -y /rpm/new.rpm
+            echo two >> /var/log/wt-upgrade.log
+            sleep 10
+            systemctl is-active wedgetail-agent
+            systemctl is-enabled wedgetail-agent
+            now=$(systemctl show -p MainPID --value wedgetail-agent)
+            test "$now" != "$before"
+            test "$(sha256sum < /proc/$now/exe)" = "$(sha256sum < /rpm/wedgetail-agent)"
+            wedgetail-agent status
+          ' || { docker exec rhel journalctl -u wedgetail-agent --no-pager -n 60; exit 1; }
+          docker exec rhel sh -c 'cat /var/lib/wedgetail-agent/buffer/*.seg' > rhel.bin
+          # The new agent goes on from where 0.1.0 was.
+          test "$(python3 .github/scripts/buffered.py upgrade < rhel.bin | tr '\n' ' ')" = "one two "
+          # What dnf wrote about this very upgrade.
+          python3 .github/scripts/buffered.py linux-core.dnf < rhel.bin | tee dnf.log
+          grep -q 'wedgetail-agent-999.0.0' dnf.log
+          docker rm -f rhel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-${{ matrix.target }}
