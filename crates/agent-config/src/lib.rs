@@ -765,6 +765,12 @@ fn span_line(text: &str, span: Range<usize>) -> usize {
     line_at(text, span.start)
 }
 
+/// Strip a leading UTF-8 BOM (written by Windows PowerShell 5.1 / Notepad and preserved by the
+/// MSI installer) without shifting line numbers.
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// Parse one file. Syntax and type errors are reported with their line.
 fn parse_file(path: &Path, text: &str, problems: &mut Problems) -> Option<ConfigFile> {
     match toml::from_str::<ConfigFile>(text) {
@@ -846,7 +852,22 @@ impl AgentConfig {
             let text = read_bounded(&file)?;
             rule_texts.push((file, text));
         }
-        Self::from_sources(path, &text, &rule_texts, registry, os, Some(config_dir))
+        let protected_config_dir = if config_dir.is_absolute() {
+            config_dir
+        } else {
+            let joined = std::env::current_dir()
+                .map(|cwd| cwd.join(&config_dir))
+                .unwrap_or(config_dir);
+            paths::canonical_or_same(&joined)
+        };
+        Self::from_sources(
+            path,
+            &text,
+            &rule_texts,
+            registry,
+            os,
+            Some(protected_config_dir),
+        )
     }
 
     /// Merge already-read documents: `agent.toml` (`main`), `rules.d` files in order, and the
@@ -863,6 +884,7 @@ impl AgentConfig {
         let config = Self::from_main(main_path, main, &mut problems);
         let mut user_rules = Vec::new();
         for (path, text) in rule_files {
+            let text = strip_bom(text);
             if let Some(mut file) = parse_file(path, text, &mut problems) {
                 reject_settings(&file, path, text, &mut problems);
                 user_rules.extend(take_rules(&mut file, path, text));
@@ -975,6 +997,7 @@ impl AgentConfig {
     }
 
     fn from_main(path: &Path, text: &str, problems: &mut Problems) -> Option<Self> {
+        let text = strip_bom(text);
         let mut file = parse_file(path, text, problems)?;
         let rules = take_rules(&mut file, path, text);
         let agent = file.agent.map(Spanned::into_inner).unwrap_or_default();

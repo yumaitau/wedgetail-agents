@@ -1016,3 +1016,36 @@ fn warns_on_shadowed_event_ids_and_oversize_max_line_bytes() {
     let config = parse_ok(&file_rule("enabled = false\nmax_line_bytes = 524288"));
     assert!(config.warnings.is_empty(), "{:?}", config.warnings);
 }
+
+#[test]
+fn utf8_bom_is_accepted_in_agent_toml_and_rules_d() {
+    let main = "\u{feff}[agent]\nendpoint = \"https://ingest.example.com/\"\npresets = []\n";
+    let rule = (
+        PathBuf::from("rules.d/01-bom.toml"),
+        "\u{feff}schema_version = 1\n[[rule]]\nid = \"bom-rule\"\ntype = \"journald\"\n".to_owned(),
+    );
+    let config =
+        AgentConfig::from_sources(Path::new("agent.toml"), main, &[rule], &[], "linux", None)
+            .expect("BOM config should load");
+    assert_eq!(config.endpoint_base(), "https://ingest.example.com");
+    assert_eq!(config.rules.len(), 1);
+    assert_eq!(config.rules[0].id, "bom-rule");
+    assert_eq!(
+        config.rules[0].origin.as_ref().map(|o| o.line),
+        Some(2),
+        "BOM must not shift rule line numbers"
+    );
+
+    // Line numbers in validation errors remain accurate with a leading BOM.
+    let err = AgentConfig::from_sources(
+        Path::new("agent.toml"),
+        "\u{feff}[agent]\nendpoint = \"http://insecure.example.com\"\npresets = []\n",
+        &[],
+        &[],
+        "linux",
+        None,
+    )
+    .expect_err("http must fail")
+    .to_string();
+    assert!(err.starts_with("agent.toml:2:"), "{err}");
+}

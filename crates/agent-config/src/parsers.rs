@@ -104,7 +104,8 @@ fn builtin(pattern: &str) -> Regex {
 
 fn json(line: &str) -> Option<Map<String, Value>> {
     // serde_json limits nesting to 128 levels.
-    match serde_json::from_str(line.trim()) {
+    let line = line.strip_prefix('\u{feff}').unwrap_or(line).trim();
+    match serde_json::from_str(line) {
         Ok(Value::Object(map)) => Some(map),
         _ => None,
     }
@@ -405,7 +406,7 @@ fn cef_extensions(s: &str) -> Map<String, Value> {
 /// with an empty key or an unterminated quote.
 fn logfmt(line: &str) -> Option<Map<String, Value>> {
     let mut fields = Map::new();
-    let mut rest = line.trim_start();
+    let mut rest = line.strip_prefix('\u{feff}').unwrap_or(line).trim_start();
     while !rest.is_empty() {
         let key_end = rest.find(['=', ' ', '\t']).unwrap_or(rest.len());
         let key = &rest[..key_end];
@@ -578,6 +579,15 @@ mod tests {
         assert_eq!(
             parse(ParserKind::Logfmt, r#"a="foo" bar=1"#),
             Some(json!({"a": "foo", "bar": "1"}))
+        );
+        // UTF-8 BOM on the first line of a Windows log file does not break json or logfmt.
+        assert_eq!(
+            parse(ParserKind::Json, "\u{feff}{\"level\":\"info\"}"),
+            Some(json!({"level": "info"}))
+        );
+        assert_eq!(
+            parse(ParserKind::Logfmt, "\u{feff}level=info msg=\"hi\""),
+            Some(json!({"level": "info", "msg": "hi"}))
         );
         for kind in ParserKind::ALL.iter().filter(|k| **k != ParserKind::Regex) {
             for line in [

@@ -62,7 +62,8 @@ pub fn read_token(
     } else {
         Secret::new(prompt().map_err(|e| format!("cannot read the enrolment token: {e}"))?)
     };
-    let token = raw.expose().trim();
+    let exposed = raw.expose();
+    let token = exposed.strip_prefix('\u{feff}').unwrap_or(exposed).trim();
     if token.is_empty() {
         return Err(format!(
             "no enrolment token: pipe it on standard input or set {TOKEN_ENV}"
@@ -302,9 +303,13 @@ mod tests {
 
     #[test]
     fn token_from_stdin_env_or_prompt() {
-        // Piped standard input (not a terminal), with surrounding whitespace.
+        // Piped standard input (not a terminal), with surrounding whitespace and optional UTF-8 BOM.
         assert_eq!(
             read(false, None, &format!("  {TOKEN}\r\n"), false),
+            Ok(TOKEN.into())
+        );
+        assert_eq!(
+            read(false, None, &format!("\u{feff}{TOKEN}\r\n"), false),
             Ok(TOKEN.into())
         );
         // The environment variable wins over a piped stdin, unless --token-stdin.

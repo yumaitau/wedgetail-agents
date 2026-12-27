@@ -26,6 +26,18 @@
     mode: "0640"
   notify: Reload wedgetail-agent
 
+- name: Check rules.d names are plain file names
+  ansible.builtin.assert:
+    that: >-
+      wedgetail_agent_rules_d.keys()
+      | reject('match', '^[A-Za-z0-9][A-Za-z0-9._-]*$')
+      | list | length == 0
+    fail_msg: >-
+      Each key in wedgetail_agent_rules_d must be a plain file name matching
+      ^[A-Za-z0-9][A-Za-z0-9._-]*$ (no paths or slashes).
+    quiet: true
+  when: wedgetail_agent_rules_d | length > 0
+
 - name: Write the rules.d files
   ansible.builtin.template:
     src: rules_d.toml.j2
