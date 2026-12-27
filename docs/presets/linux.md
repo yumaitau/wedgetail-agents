@@ -310,7 +310,8 @@ attaches to the host's events, in addition to `hostname`, `os` and `os_version`
 | `kernel_version` | string, `/proc/sys/kernel/osrelease` | `6.8.0-45-generic` |
 | `ips` | array of strings: the source addresses of the default IPv4 and IPv6 routes, found without sending a packet | `["192.0.2.10", "2001:db8::10"]` |
 
-They are read at start and on every reload.
+They are read again for every heartbeat, so a new address, host name or kernel shows within a
+minute.
 
 ## Permissions
 

@@ -138,11 +138,17 @@ pub fn plist_string(text: &str, key: &str) -> Option<String> {
 }
 
 /// Format Windows `ProductName` and optional `CurrentBuildNumber`, capped at 128 characters.
+/// `ProductName` still says Windows 10 on Windows 11, which starts at build 22000.
 pub fn format_windows_version(name: &str, build: &str) -> String {
-    let name = name.trim();
     let build = build.trim();
+    let mut name = name.trim().to_owned();
+    if let Some(edition) = name.strip_prefix("Windows 10")
+        && build.parse::<u32>().is_ok_and(|b| b >= 22_000)
+    {
+        name = format!("Windows 11{edition}");
+    }
     let text = if build.is_empty() {
-        name.to_owned()
+        name
     } else {
         format!("{name} (build {build})")
     };
@@ -372,6 +378,17 @@ mod tests {
             format_windows_version("Windows Server 2025 Standard", "26100"),
             "Windows Server 2025 Standard (build 26100)"
         );
+        for (name, build, want) in [
+            ("Windows 10 Pro", "22631", "Windows 11 Pro (build 22631)"),
+            ("Windows 10 Pro", "19045", "Windows 10 Pro (build 19045)"),
+            (
+                "Windows Server 2022 Datacenter",
+                "20348",
+                "Windows Server 2022 Datacenter (build 20348)",
+            ),
+        ] {
+            assert_eq!(format_windows_version(name, build), want);
+        }
         assert_eq!(
             format_windows_version("Windows Server 2025", "  "),
             "Windows Server 2025"

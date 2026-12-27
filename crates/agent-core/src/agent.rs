@@ -73,7 +73,8 @@ pub struct Agent {
     collectors: Vec<Box<dyn Collector>>,
     processor: Box<dyn Processor>,
     credential: Arc<dyn CredentialProvider>,
-    host: HostInfo,
+    /// Reads the host facts; called for every heartbeat, as addresses and names change.
+    host: fn() -> HostInfo,
     presets: Vec<String>,
     shipper_options: ShipperOptions,
     rotation: Option<(Arc<dyn CredentialStore>, RotationOptions)>,
@@ -83,7 +84,6 @@ impl fmt::Debug for Agent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Agent")
             .field("collectors", &self.collectors.len())
-            .field("host", &self.host)
             .finish_non_exhaustive()
     }
 }
@@ -112,7 +112,7 @@ impl Agent {
             collectors,
             processor: Box::new(processor),
             credential,
-            host: HostInfo::detect(),
+            host: HostInfo::detect,
             presets,
             shipper_options,
             rotation: None,
@@ -163,11 +163,12 @@ impl Agent {
             collectors,
             mut processor,
             credential,
-            host,
+            host: read_host,
             presets,
             shipper_options,
             rotation,
         } = self;
+        let mut host = read_host();
         let started = Instant::now();
         let state_dir = config.state_dir.clone();
         let io_err = |what: &str, e: std::io::Error| {
@@ -287,6 +288,7 @@ impl Agent {
             if !stop.is_stopped() {
                 let now = Instant::now();
                 if now >= next_heartbeat {
+                    host = read_host();
                     let fields = snapshot(&buffer, &metrics, &host, started, &presets);
                     let line = telemetry::heartbeat_event(fields).to_wire_line();
                     if let Err(e) = buffer
@@ -725,6 +727,65 @@ sample_rate = 0.000000001
         assert!(line["attrs"].get("truncated").is_none());
         let (line, dropped) = send(event(None, fields), 1024);
         assert_eq!((line, dropped), (None, 1));
+    }
+
+    /// A service may start before the network is up, and a laptop changes networks.
+    #[test]
+    fn heartbeats_carry_the_current_addresses() {
+        fn moving_host() -> HostInfo {
+            static READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = READS.fetch_add(1, Ordering::Relaxed);
+            HostInfo {
+                hostname: "laptop-01".into(),
+                // No network at first.
+                ips: (n > 1)
+                    .then(|| format!("192.0.2.{n}"))
+                    .into_iter()
+                    .collect(),
+                ..HostInfo::default()
+            }
+        }
+        let dir = TempDir::new("agent-moving");
+        let server = Server::start(vec![]);
+        let mut config = AgentConfig::parse(&format!(
+            "[agent]\nendpoint = \"{}\"\nstate_dir = {:?}\npresets = []\n",
+            server.url,
+            dir.0.join("state"),
+        ))
+        .expect("config");
+        config.heartbeat.interval_s = 1;
+        let cred = Arc::new(StaticCredential(Some(Secret::new(
+            "wgh_abc123def456_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        ))));
+        let mut opts = ShipperOptions::new(&server.url);
+        opts.flush_interval = Duration::from_millis(100);
+        let mut agent = Agent::new(config, cred)
+            .expect("agent")
+            .with_shipper_options(opts);
+        agent.host = moving_host;
+        let stop = Stop::new();
+        let runner = {
+            let stop = stop.clone();
+            thread::spawn(move || agent.run(stop))
+        };
+        let heartbeats = || -> Vec<Value> {
+            let requests = server.requests();
+            let lines = requests.iter().flat_map(|r| r.lines.iter());
+            lines
+                .map(|l| serde_json::from_str::<Value>(l).expect("json")["fields"]["ips"].clone())
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while heartbeats().len() < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop.stop();
+        runner.join().expect("join").expect("run");
+        let got = heartbeats();
+        assert_eq!(
+            got[..3],
+            [Value::Null, json!(["192.0.2.2"]), json!(["192.0.2.3"])]
+        );
     }
 
     #[test]
