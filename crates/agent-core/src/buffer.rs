@@ -65,14 +65,18 @@ struct Meta {
 struct Segment {
     id: u64,
     len: u64,
-    /// Offsets where records start, so unacknowledged records can be counted after a cursor.
-    starts: Vec<u64>,
+    records: u64,
 }
 
-impl Segment {
-    fn records_from(&self, offset: u64) -> u64 {
-        (self.starts.len() - self.starts.partition_point(|&s| s < offset)) as u64
-    }
+/// What the cursor has behind it in its segment. Only this and the number of records per segment
+/// are kept in memory: a buffer may hold a hundred million records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Passed {
+    /// The cursor this is for.
+    at: Position,
+    records: u64,
+    /// The cursor is where a record ends, not inside one.
+    whole: bool,
 }
 
 /// Fast in-memory summary of unacknowledged data in the buffer (no disk I/O).
@@ -109,6 +113,7 @@ pub struct DiskBuffer {
     segment_max: u64,
     meta: Meta,
     segments: VecDeque<Segment>,
+    passed: Passed,
     /// The next segment gets at least this id, so not that of a file that cannot be used.
     next_id: u64,
     writer: Option<BufWriter<File>>,
@@ -170,7 +175,16 @@ impl DiskBuffer {
             }
         }
 
+        let start = Position {
+            segment: meta.cursor.segment,
+            offset: 0,
+        };
         let mut buffer = Self {
+            passed: Passed {
+                at: start,
+                records: 0,
+                whole: true,
+            },
             dir: dir.to_path_buf(),
             max_bytes,
             segment_max: (max_bytes / 16).clamp(64 * 1024, 16 * 1024 * 1024),
@@ -215,10 +229,14 @@ impl DiskBuffer {
             if from >= seg.len {
                 continue;
             }
-            let idx = seg.starts.partition_point(|&start| start < from);
-            let count = (seg.starts.len() - idx) as u64;
+            let (passed, whole) = if seg.id == self.meta.cursor.segment {
+                (self.passed.records, self.passed.whole)
+            } else {
+                (0, true)
+            };
+            let count = seg.records.saturating_sub(passed);
             records = records.saturating_add(count);
-            let bytes = if count > 0 && seg.starts[idx] == from {
+            let bytes = if count > 0 && whole {
                 // Each framed record is `HEADER + payload`; as NDJSON it is `payload + '\n'`.
                 (seg.len - from).saturating_sub(count.saturating_mul(HEADER - 1))
             } else {
@@ -267,7 +285,7 @@ impl DiskBuffer {
             }
         }
         let segments_before = self.segments.len();
-        let tail_before = self.segments.back().map(|t| (t.len, t.starts.len()));
+        let tail_before = self.segments.back().map(|t| (t.len, t.records));
         let write_result: io::Result<()> = (|| {
             for line in lines {
                 let payload = line.as_ref();
@@ -287,7 +305,7 @@ impl DiskBuffer {
                 writer.write_all(&len.to_le_bytes())?;
                 writer.write_all(&crc32fast::hash(payload).to_le_bytes())?;
                 writer.write_all(payload)?;
-                tail.starts.push(tail.len);
+                tail.records += 1;
                 tail.len += HEADER + u64::from(len);
             }
             self.sync_writer()
@@ -302,7 +320,7 @@ impl DiskBuffer {
 
     /// Undo a failed append: remove the segments it started and cut the one it began in back to
     /// `tail` (length and record count).
-    fn roll_back(&mut self, segments: usize, tail: Option<(u64, usize)>) {
+    fn roll_back(&mut self, segments: usize, tail: Option<(u64, u64)>) {
         // Dropping the writer flushes what it still holds, so that comes before the cut.
         self.writer = None;
         while self.segments.len() > segments
@@ -316,7 +334,7 @@ impl DiskBuffer {
             && let Some(tail) = self.segments.back_mut()
         {
             tail.len = len;
-            tail.starts.truncate(records);
+            tail.records = records;
             // If this fails, the next append cuts the file before writing to it.
             let _ = cut(&segment_path(&self.dir, tail.id), len);
         }
@@ -348,7 +366,7 @@ impl DiskBuffer {
         self.segments.push_back(Segment {
             id,
             len: 0,
-            starts: Vec::new(),
+            records: 0,
         });
         Ok(())
     }
@@ -373,8 +391,8 @@ impl DiskBuffer {
             };
             let unacked = match oldest.id.cmp(&self.meta.cursor.segment) {
                 std::cmp::Ordering::Less => 0,
-                std::cmp::Ordering::Equal => oldest.records_from(self.meta.cursor.offset),
-                std::cmp::Ordering::Greater => oldest.starts.len() as u64,
+                std::cmp::Ordering::Equal => oldest.records.saturating_sub(self.passed.records),
+                std::cmp::Ordering::Greater => oldest.records,
             };
             if unacked > 0 {
                 self.dropped_full += unacked;
@@ -426,6 +444,38 @@ impl DiskBuffer {
             // of them must not get its id, or the server would drop it as a repeat.
             self.meta.nonce = new_nonce();
         }
+        self.count_passed();
+    }
+
+    /// Bring `passed` up to the cursor, from where it was if that is before it in the same
+    /// segment. Records that cannot be read count as passed: `peek` deals with them.
+    fn count_passed(&mut self) {
+        let cursor = self.meta.cursor;
+        let mut passed = self.passed;
+        if passed.at == cursor {
+            return;
+        }
+        if passed.at.segment != cursor.segment || passed.at.offset > cursor.offset || !passed.whole
+        {
+            passed.records = 0;
+            passed.whole = true;
+            passed.at.offset = 0;
+        }
+        let segment = self.segments.iter().find(|s| s.id == cursor.segment);
+        if let Some(segment) = segment.filter(|_| cursor.offset > passed.at.offset) {
+            let counted = if cursor.offset >= segment.len {
+                None
+            } else {
+                let path = segment_path(&self.dir, cursor.segment);
+                count_records(&path, passed.at.offset, cursor.offset).ok()
+            };
+            (passed.records, passed.whole) = match counted {
+                Some((records, whole)) => (passed.records + records, whole),
+                None => (segment.records, true),
+            };
+        }
+        passed.at = cursor;
+        self.passed = passed;
     }
 
     fn fit_cursor(&mut self) {
@@ -717,9 +767,9 @@ impl DiskBuffer {
             return Ok(0);
         };
         let lost = if segment.id == self.meta.cursor.segment {
-            segment.records_from(self.meta.cursor.offset)
+            segment.records.saturating_sub(self.passed.records)
         } else {
-            segment.starts.len() as u64
+            segment.records
         };
         log::error!(
             "disk buffer: cannot read segment {:016x}: {error}; {lost} unsent events are lost",
@@ -819,6 +869,7 @@ impl DiskBuffer {
             self.meta = prev;
             return Err(e);
         }
+        self.count_passed();
         self.prune_acknowledged_segments();
         if self.meta_unsaved {
             // Now that a segment may have made room.
@@ -913,7 +964,7 @@ fn create_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Read a segment's record starts. A torn or corrupt tail on the newest segment is cut off;
+/// Count a segment's records. A torn or corrupt tail on the newest segment is cut off;
 /// on older segments it is ignored (they are never appended to again).
 fn scan_segment(dir: &Path, id: u64, newest: bool) -> io::Result<Segment> {
     let path = segment_path(dir, id);
@@ -926,7 +977,7 @@ fn scan_segment(dir: &Path, id: u64, newest: bool) -> io::Result<Segment> {
     }
     let file_len = meta.len();
     let mut reader = io::BufReader::new(file);
-    let mut starts = Vec::new();
+    let mut records = 0;
     let mut offset = 0u64;
     let mut header = [0u8; 8];
     while offset + HEADER <= file_len {
@@ -947,7 +998,7 @@ fn scan_segment(dir: &Path, id: u64, newest: bool) -> io::Result<Segment> {
         } else {
             reader.seek_relative(i64::from(len))?;
         }
-        starts.push(offset);
+        records += 1;
         offset += HEADER + u64::from(len);
     }
     if offset < file_len {
@@ -962,8 +1013,26 @@ fn scan_segment(dir: &Path, id: u64, newest: bool) -> io::Result<Segment> {
     Ok(Segment {
         id,
         len: offset,
-        starts,
+        records,
     })
+}
+
+/// How many records of the segment at `path` start in `from..to`, and whether one ends at `to`.
+/// A record starts at `from`.
+fn count_records(path: &Path, from: u64, to: u64) -> io::Result<(u64, bool)> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut reader = io::BufReader::with_capacity(64 * 1024, file);
+    let mut header = [0u8; 8];
+    let (mut records, mut offset) = (0, from);
+    while offset < to {
+        reader.read_exact(&mut header)?;
+        let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        reader.seek_relative(i64::from(len))?;
+        records += 1;
+        offset += HEADER + u64::from(len);
+    }
+    Ok((records, offset == to))
 }
 
 /// Replace `dst` with `src`. On Windows, briefly retry transient `PermissionDenied` errors when
@@ -1071,6 +1140,76 @@ pub(crate) mod tests {
             .expect("begin")
             .expect("cursor unchanged");
         (id, peeked.lines)
+    }
+
+    /// Where the records of a segment start.
+    fn starts(dir: &Path, id: u64) -> Vec<u64> {
+        let data = fs::read(segment_path(dir, id)).expect("segment");
+        let mut starts = Vec::new();
+        let mut at = 0;
+        while at + 8 <= data.len() {
+            starts.push(at as u64);
+            let len = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+            at += 8 + len as usize;
+        }
+        starts
+    }
+
+    #[test]
+    fn counts_stay_right_whatever_happens() {
+        let mut rng = fastrand::Rng::with_seed(3);
+        let dir = TempDir::new("counts");
+        // Small enough for the oldest segments to be dropped now and then.
+        let open = || DiskBuffer::open(&dir.0, 160 << 10).expect("open");
+        let mut buf = open();
+        let (mut acked, mut dropped) = (0, 0);
+        for step in 0..200 {
+            match rng.u32(..10) {
+                0..=3 => {
+                    let sizes = (0..rng.usize(1..30)).map(|_| rng.usize(1..2000));
+                    let batch: Vec<Vec<u8>> = sizes.map(|n| vec![b'x'; n]).collect();
+                    buf.append(&batch).expect("append");
+                }
+                4..=7 if buf.pending_records() > 0 => {
+                    let (id, _) = take_batch(&mut buf, rng.usize(1..40));
+                    if rng.u32(..5) > 0 {
+                        buf.ack(&id).expect("ack");
+                        acked += 1;
+                    }
+                }
+                8 => {
+                    dropped += buf.dropped_full();
+                    drop(buf);
+                    buf = open();
+                }
+                _ => {}
+            }
+            let cursor = buf.meta.cursor;
+            let (mut records, mut bytes) = (0, 0);
+            for segment in buf.segments.iter().filter(|s| s.id >= cursor.segment) {
+                let from = if segment.id == cursor.segment {
+                    cursor.offset
+                } else {
+                    0
+                };
+                let left = starts(&dir.0, segment.id)
+                    .iter()
+                    .filter(|&&s| s >= from)
+                    .count() as u64;
+                records += left;
+                bytes += segment.len - from - left * (HEADER - 1);
+            }
+            let summary = buf.pending_summary();
+            assert_eq!(
+                (summary.records, summary.raw_bytes),
+                (records, bytes),
+                "step {step}"
+            );
+        }
+        assert!(
+            acked > 20 && dropped > 0,
+            "acked {acked}, dropped {dropped}"
+        );
     }
 
     #[test]
@@ -1479,7 +1618,7 @@ pub(crate) mod tests {
         // Corrupt the trailing record (record 1) of the in-flight batch on disk.
         let seg = segment_path(&dir.0, 0);
         let mut data = fs::read(&seg).expect("read");
-        let second_start = buf.segments[0].starts[1] as usize;
+        let second_start = starts(&dir.0, 0)[1] as usize;
         data[second_start + HEADER as usize] ^= 0xff;
         fs::write(&seg, &data).expect("corrupt second");
 
@@ -1499,8 +1638,8 @@ pub(crate) mod tests {
         // `skip_corrupt` clears inflight and leaves record 4 intact.
         let (_id2, sent2) = take_batch(&mut buf, 2);
         assert_eq!(sent2, lines(2..4));
-        let third_start = buf.segments[0].starts[2] as usize;
-        let fourth_start = buf.segments[0].starts[3] as usize;
+        let third_start = starts(&dir.0, 0)[2] as usize;
+        let fourth_start = starts(&dir.0, 0)[3] as usize;
         data[third_start + HEADER as usize] ^= 0xff;
         data[fourth_start + HEADER as usize] ^= 0xff;
         fs::write(&seg, &data).expect("corrupt 2 and 3");
@@ -1836,6 +1975,7 @@ pub(crate) mod tests {
             segment: buf.segments.back().expect("tail").id,
             offset: buf.segments.back().expect("tail").len - 3,
         };
+        buf.count_passed();
         let corrupt_summary = buf.pending_summary();
         assert_eq!(corrupt_summary.records, 0);
         assert_eq!(corrupt_summary.raw_bytes, 3);
