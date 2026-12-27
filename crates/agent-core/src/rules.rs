@@ -344,6 +344,27 @@ redact = [{ pattern = 'token=[A-Za-z0-9]+' }]"#,
         assert_eq!(body, Value::Object(e.fields));
     }
 
+    /// The advice in docs/rules.md for JSON logs.
+    #[test]
+    fn a_pattern_that_stops_at_a_quote_keeps_json_parsable() {
+        let line = r#"{"msg":"login password=hunter2","level":"info"}"#;
+        let run = |pattern: &str| {
+            let mut p = RuleProcessor::new(&[file_rule(&format!(
+                "parser = \"json\"\nredact = [{{ pattern = '{pattern}' }}]"
+            ))])
+            .expect("processor");
+            keep(&mut p, event(Some(line), json!({})))
+        };
+        let e = run(r"password=\S+");
+        assert_eq!(e.attrs["parse_error"], "json");
+        assert!(!e.body.expect("body").contains("hunter2"));
+        let e = run(r#"password=[^\s"]+"#);
+        assert_eq!(
+            Value::Object(e.fields),
+            json!({"msg": "login [REDACTED]", "level": "info"})
+        );
+    }
+
     #[test]
     fn a_line_that_hides_a_secret_from_the_patterns_is_not_sent() {
         let redact =
