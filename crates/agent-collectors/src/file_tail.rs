@@ -387,6 +387,88 @@ struct Line {
     start: u64,
 }
 
+/// How the text in a file is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    /// UTF-8, or anything else that is passed on as it is.
+    Bytes,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl Encoding {
+    /// By the first two bytes of a file. Files in UTF-16 start with a byte order mark, which no
+    /// text in UTF-8 does. After a file was truncated its writer may go on without one: `before`
+    /// is what the file was in until then.
+    fn of(first: [u8; 2], before: Option<Self>) -> Self {
+        match (first, before) {
+            ([0xff, 0xfe], _) | ([_, 0], Some(Self::Utf16Le)) => Self::Utf16Le,
+            ([0xfe, 0xff], _) | ([0, _], Some(Self::Utf16Be)) => Self::Utf16Be,
+            _ => Self::Bytes,
+        }
+    }
+
+    fn line_feed(self) -> &'static [u8] {
+        match self {
+            Self::Bytes => b"\n",
+            Self::Utf16Le => b"\n\0",
+            Self::Utf16Be => b"\0\n",
+        }
+    }
+
+    fn carriage_return(self) -> &'static [u8] {
+        match self {
+            Self::Bytes => b"\r",
+            Self::Utf16Le => b"\r\0",
+            Self::Utf16Be => b"\0\r",
+        }
+    }
+
+    /// Bytes per code unit.
+    fn width(self) -> usize {
+        self.line_feed().len()
+    }
+
+    /// Where the first line feed in `bytes`, which start at a code unit, is.
+    fn find_line_feed(self, bytes: &[u8]) -> Option<usize> {
+        if self == Self::Bytes {
+            return bytes.iter().position(|&b| b == b'\n');
+        }
+        bytes
+            .chunks_exact(self.width())
+            .position(|unit| unit == self.line_feed())
+            .map(|i| i * self.width())
+    }
+
+    /// How many bytes of a line to keep so that it holds `max` bytes of UTF-8, to which a code
+    /// unit adds at least one, after a byte order mark.
+    fn room(self, max: usize) -> usize {
+        match self {
+            Self::Bytes => max,
+            _ => max.saturating_mul(2).saturating_add(2),
+        }
+    }
+
+    /// `line` in UTF-8, and whether it had to be cut to `max` bytes.
+    fn decode(self, line: Vec<u8>, max: usize) -> (Vec<u8>, bool) {
+        let unit = match self {
+            Self::Bytes => return (line, false),
+            Self::Utf16Le => u16::from_le_bytes,
+            Self::Utf16Be => u16::from_be_bytes,
+        };
+        let units = line.chunks_exact(2).map(|b| unit([b[0], b[1]]));
+        let mut text: String = char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        if text.starts_with('\u{feff}') {
+            text.remove(0);
+        }
+        let cut = text.len() > max;
+        text.truncate(text.floor_char_boundary(max));
+        (text.into_bytes(), cut)
+    }
+}
+
 /// Reads one file (one identity).
 #[derive(Debug)]
 struct Harvester {
@@ -413,6 +495,10 @@ struct Harvester {
     audit: Option<auditd::Assembler>,
     /// `format = "utmp"`: fixed-size records instead of lines.
     record_size: Option<usize>,
+    /// `None` until the start of the file has been seen.
+    encoding: Option<Encoding>,
+    /// See [`Encoding::of`].
+    encoding_before: Option<Encoding>,
     last_line: Instant,
     /// Since when a file no longer matched has had no new data.
     quiet_since: Option<Instant>,
@@ -1241,6 +1327,8 @@ impl Harvester {
             assembler,
             audit: None,
             record_size: None,
+            encoding: None,
+            encoding_before: None,
             last_line: Instant::now(),
             quiet_since: None,
             _slot: slot,
@@ -1273,6 +1361,36 @@ impl Harvester {
             .unwrap_or(self.offset)
     }
 
+    /// Find out how the file is written. `None` if it is too short to tell.
+    fn detect_encoding(&mut self) -> io::Result<Option<Encoding>> {
+        if self.encoding.is_some() {
+            return Ok(self.encoding);
+        }
+        if self.record_size.is_some() || self.audit.is_some() {
+            self.encoding = Some(Encoding::Bytes);
+            return Ok(self.encoding);
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut first = Vec::new();
+        Read::by_ref(&mut self.file)
+            .take(2)
+            .read_to_end(&mut first)?;
+        self.encoding = match first[..] {
+            [a, b] => Some(Encoding::of([a, b], self.encoding_before)),
+            // Half a byte order mark: the rest is on its way.
+            [0xfe | 0xff] if self.seen => None,
+            [_] => Some(Encoding::Bytes),
+            _ => None,
+        };
+        if self.encoding.is_some_and(|e| e.width() == 2) && self.read_pos % 2 == 1 {
+            // The file ended in the middle of a code unit when it was opened.
+            self.read_pos -= 1;
+            self.offset = self.offset.min(self.read_pos);
+        }
+        self.file.seek(SeekFrom::Start(self.read_pos))?;
+        Ok(self.encoding)
+    }
+
     /// Read complete lines until EOF, until `out` holds `max` lines, or until about
     /// `max_bytes` have been read. Returns true at EOF.
     fn read_lines(
@@ -1283,6 +1401,10 @@ impl Harvester {
         max_line_bytes: usize,
         out: &mut Vec<Line>,
     ) -> io::Result<bool> {
+        let Some(encoding) = self.detect_encoding()? else {
+            return Ok(true);
+        };
+        let (cr, width) = (encoding.carriage_return(), encoding.width());
         let stop_at = self.read_pos.saturating_add(max_bytes as u64);
         loop {
             if out.len() >= max || self.read_pos >= stop_at {
@@ -1294,6 +1416,15 @@ impl Harvester {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             };
+            // Leave half a code unit for the next time.
+            let half = n % width;
+            let n = n - half;
+            if half > 0 {
+                self.file.seek(SeekFrom::Start(self.read_pos + n as u64))?;
+                if n == 0 {
+                    return Ok(true);
+                }
+            }
             let mut start = 0;
             while start < n && out.len() < max {
                 let rest = &chunk[start..n];
@@ -1312,7 +1443,7 @@ impl Harvester {
                     }
                     continue;
                 }
-                match rest.iter().position(|&b| b == b'\n') {
+                match encoding.find_line_feed(rest) {
                     Some(i) => {
                         let line = &rest[..i];
                         if line.is_empty() {
@@ -1320,28 +1451,24 @@ impl Harvester {
                             self.pending_cr = false;
                         } else {
                             if self.pending_cr {
-                                self.push_partial(b"\r", max_line_bytes);
+                                self.push_partial(cr, max_line_bytes);
                                 self.pending_cr = false;
                             }
-                            let body = line.strip_suffix(b"\r").unwrap_or(line);
+                            let body = line.strip_suffix(cr).unwrap_or(line);
                             self.push_partial(body, max_line_bytes);
                         }
-                        let bytes = std::mem::take(&mut self.partial);
-                        out.push(Line {
-                            bytes,
-                            truncated: std::mem::take(&mut self.partial_truncated),
-                            start: self.offset,
-                        });
-                        start += i + 1;
-                        self.read_pos += (i + 1) as u64;
+                        let line = self.take_line(max_line_bytes);
+                        out.push(line);
+                        start += i + width;
+                        self.read_pos += (i + width) as u64;
                         self.offset = self.read_pos;
                     }
                     None => {
                         if self.pending_cr {
-                            self.push_partial(b"\r", max_line_bytes);
+                            self.push_partial(cr, max_line_bytes);
                             self.pending_cr = false;
                         }
-                        if let Some(head) = rest.strip_suffix(b"\r") {
+                        if let Some(head) = rest.strip_suffix(cr) {
                             self.push_partial(head, max_line_bytes);
                             self.pending_cr = true;
                         } else {
@@ -1360,8 +1487,26 @@ impl Harvester {
         }
     }
 
+    /// The line in `partial`, which is complete.
+    fn take_line(&mut self, max_line_bytes: usize) -> Line {
+        let raw = std::mem::take(&mut self.partial);
+        let (bytes, cut) = self
+            .encoding
+            .unwrap_or(Encoding::Bytes)
+            .decode(raw, max_line_bytes);
+        Line {
+            bytes,
+            truncated: std::mem::take(&mut self.partial_truncated) || cut,
+            start: self.offset,
+        }
+    }
+
     fn push_partial(&mut self, bytes: &[u8], max_line_bytes: usize) {
-        let room = max_line_bytes.saturating_sub(self.partial.len());
+        let room = self
+            .encoding
+            .unwrap_or(Encoding::Bytes)
+            .room(max_line_bytes)
+            .saturating_sub(self.partial.len());
         if bytes.len() > room {
             self.partial_truncated = true;
         }
@@ -1377,15 +1522,13 @@ impl Harvester {
             return;
         }
         if self.pending_cr {
-            self.push_partial(b"\r", max_line_bytes);
+            let cr = self.encoding.unwrap_or(Encoding::Bytes).carriage_return();
+            self.push_partial(cr, max_line_bytes);
             self.pending_cr = false;
         }
         if !self.partial.is_empty() || self.partial_truncated {
-            out.push(Line {
-                bytes: std::mem::take(&mut self.partial),
-                truncated: std::mem::take(&mut self.partial_truncated),
-                start: self.offset,
-            });
+            let line = self.take_line(max_line_bytes);
+            out.push(line);
         }
         self.offset = self.read_pos;
     }
@@ -1422,10 +1565,13 @@ impl Harvester {
             self.file.seek(SeekFrom::Start(0))?;
             self.offset = 0;
             self.read_pos = 0;
+            self.encoding_before = self.encoding.take().or(self.encoding_before);
         }
         let read_from = self.read_pos;
         let read_result = self.read_lines(chunk, max, max_bytes, max_line_bytes, &mut lines);
-        let read = usize::try_from(self.read_pos - read_from).unwrap_or(usize::MAX);
+        // It may have gone back by half a code unit.
+        let read = self.read_pos.saturating_sub(read_from);
+        let read = usize::try_from(read).unwrap_or(usize::MAX);
         let eof = matches!(read_result, Ok(true));
         if self.seen {
             self.quiet_since = None;

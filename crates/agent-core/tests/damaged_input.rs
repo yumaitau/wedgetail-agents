@@ -379,3 +379,30 @@ fn windows_events() {
         let _ = wineventlog::reads_only("Security", &text);
     });
 }
+
+/// Patterns must see text. In UTF-16 every other byte of `password` is zero.
+#[test]
+fn secrets_in_a_utf_16_file_are_redacted() {
+    use agent_collectors::file_tail::{FileSpec, FileTail};
+    use agent_collectors::{Collector, CollectorEnv};
+    use agent_config::StartAt;
+
+    let path = std::env::temp_dir().join(format!("wt-utf16-{}.log", std::process::id()));
+    let text = "\u{feff}2026-10-21 08:00:00.12 Logon password=hunter2 ok\r\n";
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&path, bytes).expect("write");
+    let spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
+    let mut tail = FileTail::new(template(), spec, CollectorEnv::default()).expect("tail");
+    tail.start(None).expect("start");
+    let batch = tail.poll(10, Duration::from_secs(5)).expect("poll");
+    std::fs::remove_file(&path).expect("remove");
+    let mut processor = RuleProcessor::new(&[rule("")]).expect("processor");
+    let [event] = <[RawEvent; 1]>::try_from(batch.events).expect("one event");
+    let Verdict::Keep(event) = processor.process(event) else {
+        panic!("not kept");
+    };
+    assert_eq!(
+        event.body.as_deref(),
+        Some("2026-10-21 08:00:00.12 Logon password=[REDACTED] ok")
+    );
+}

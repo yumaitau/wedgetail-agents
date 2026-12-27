@@ -192,6 +192,10 @@ TOML strings (`'\d+'`) so backslashes need no escaping.
 
 Tail text files, following rotation (rename and create, or copytruncate).
 
+Files are read as UTF-8, and bytes that are not UTF-8 are replaced with `�`. A file that starts
+with a UTF-16 byte order mark, as SQL Server and Windows PowerShell 5.1 write them, is converted, so
+that filters, `redact` and parsers see its text. UTF-16 without that mark is not recognised.
+
 ```toml
 [[rule]]
 id = "app"

@@ -1528,3 +1528,108 @@ fn a_file_renamed_while_it_is_looked_for_is_still_found() {
     got.sort();
     assert_eq!(got, ["three", "two"]);
 }
+
+fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+    text.encode_utf16()
+        .flat_map(|unit| {
+            if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            }
+        })
+        .collect()
+}
+
+fn append_bytes(path: &Path, bytes: &[u8]) {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open");
+    f.write_all(bytes).expect("write");
+}
+
+/// SQL Server and PowerShell 5.1 write such files. The bytes of some characters look like a line
+/// feed: U+0A0A, U+010A, U+0A00.
+#[test]
+fn utf_16_is_read_as_text_wherever_a_write_ends() {
+    let dir = Dir::new("utf16");
+    let text =
+        "\u{feff}password=hunter2\r\n\r\n\u{a0a}\u{10a}\u{a00}\nna\u{ef}ve \u{1f600}\r\r\nlast\n";
+    let want = [
+        "password=hunter2",
+        "\u{a0a}\u{10a}\u{a00}",
+        "na\u{ef}ve \u{1f600}\r",
+        "last",
+    ];
+    for big_endian in [false, true] {
+        let bytes = utf16(text, big_endian);
+        for split in 0..=bytes.len() {
+            let path = dir.0.join(format!("{big_endian}-{split}.log"));
+            append_bytes(&path, &bytes[..split]);
+            let mut t = tail(&path, StartAt::Beginning);
+            t.start(None).expect("start");
+            let first = t.poll(1000, Duration::ZERO).expect("poll");
+            let mut got: Vec<String> = first.events.into_iter().filter_map(|e| e.body).collect();
+            // Every other time the agent is restarted in between.
+            if split % 2 == 0 {
+                t = tail(&path, StartAt::Beginning);
+                t.start(first.checkpoint).expect("restart");
+            }
+            append_bytes(&path, &bytes[split..]);
+            got.extend(bodies(&mut t));
+            assert_eq!(got, want, "big endian {big_endian}, split at {split}");
+        }
+    }
+}
+
+#[test]
+fn utf_16_from_the_end_after_truncation_and_in_long_lines() {
+    let dir = Dir::new("utf16-more");
+    let path = dir.0.join("a.log");
+    append_bytes(&path, &utf16("\u{feff}old\n", false));
+    // The writer is half way through a character.
+    append_bytes(&path, b"n");
+    let mut spec = FileSpec::new(vec![path.clone()], StartAt::End);
+    spec.max_line_bytes = 8;
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(None).expect("start");
+    assert!(bodies(&mut t).is_empty());
+    append_bytes(&path, b"\0");
+    append_bytes(
+        &path,
+        &utf16("ew\n12345678\n123456789\n\u{20ac}\u{20ac}\u{20ac}\n", false),
+    );
+    let batch = t.poll(1000, Duration::ZERO).expect("poll");
+    let got: Vec<_> = batch
+        .events
+        .iter()
+        .map(|e| {
+            (
+                e.body.as_deref().unwrap_or_default(),
+                e.attrs.contains_key("truncated"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("new", false),
+            ("12345678", false),
+            ("12345678", true),
+            ("\u{20ac}\u{20ac}", true),
+        ]
+    );
+
+    // Emptied by copytruncate: the writer goes on without a byte order mark.
+    std::fs::write(&path, b"").expect("truncate");
+    assert!(bodies(&mut t).is_empty());
+    append_bytes(&path, &utf16("next\n", false));
+    assert_eq!(bodies(&mut t), ["next"]);
+    // Then something else writes it anew, in UTF-8.
+    std::fs::write(&path, b"").expect("truncate");
+    assert!(bodies(&mut t).is_empty());
+    append(&path, "plain\n");
+    assert_eq!(bodies(&mut t), ["plain"]);
+}
