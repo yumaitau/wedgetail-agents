@@ -26,13 +26,13 @@ const MAX_SEEN: usize = 50_000;
 const MAX_CHECKPOINT_SEEN: usize = 2_000;
 /// Grace period after `log show` exits before pruning catch-up hashes, so buffered overlap
 /// events flushed slightly later by `log stream` are still deduplicated.
-const CATCH_UP_STREAM_GRACE: Duration = Duration::from_secs(2);
+pub const CATCH_UP_STREAM_GRACE: Duration = Duration::from_secs(2);
 /// Upper bound on keeping catch-up dedupe mode active under continuous stream load.
-const CATCH_UP_STREAM_MAX_GRACE: Duration = Duration::from_secs(30);
+pub const CATCH_UP_STREAM_MAX_GRACE: Duration = Duration::from_secs(30);
 
 /// Whether the post-catch-up overlap window with `log stream` is done and old hashes may be
 /// pruned.
-pub(crate) fn should_finish_catch_up(stream_drained: bool, elapsed: Duration) -> bool {
+pub fn should_finish_catch_up(stream_drained: bool, elapsed: Duration) -> bool {
     (stream_drained && elapsed >= CATCH_UP_STREAM_GRACE) || elapsed >= CATCH_UP_STREAM_MAX_GRACE
 }
 
