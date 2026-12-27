@@ -42,14 +42,21 @@ pub fn read_token(
     stdin_is_terminal: bool,
     prompt: &mut dyn FnMut() -> io::Result<String>,
 ) -> Result<Secret, String> {
-    let env = env.filter(|v| !v.trim().is_empty()).map(Secret::new);
+    let env = env
+        .map(Secret::new)
+        .filter(|v| !v.expose().trim().is_empty());
     let raw = if force_stdin || (env.is_none() && !stdin_is_terminal) {
-        let mut text = String::new();
-        stdin
-            .take(MAX_TOKEN_INPUT)
-            .read_to_string(&mut text)
-            .map_err(|e| format!("cannot read the enrolment token from standard input: {e}"))?;
-        Secret::new(text)
+        let mut bytes = Vec::new();
+        if let Err(e) = stdin.take(MAX_TOKEN_INPUT).read_to_end(&mut bytes) {
+            Secret::zeroize_bytes(&mut bytes);
+            return Err(format!(
+                "cannot read the enrolment token from standard input: {e}"
+            ));
+        }
+        Secret::from_utf8(bytes).ok_or_else(|| {
+            "cannot read the enrolment token from standard input: stream did not contain valid UTF-8"
+                .to_owned()
+        })?
     } else if let Some(value) = env {
         value
     } else {
@@ -333,6 +340,12 @@ mod tests {
         // Over-long input is cut at 4 KiB rather than read without limit.
         let huge = "a".repeat(1 << 20);
         assert!(read(false, None, &huge, false).is_err());
+        // Invalid UTF-8 on stdin fails cleanly without echoing input.
+        let mut bad_utf8: &[u8] = b"wge_0123456789az_\xff\xfe";
+        let err = read_token(false, None, &mut bad_utf8, false, &mut || panic!("prompt"))
+            .expect_err("invalid utf-8");
+        assert!(err.contains("valid UTF-8"), "{err}");
+        assert!(!err.contains("wge_"), "must not echo secret prefix");
     }
 
     #[test]

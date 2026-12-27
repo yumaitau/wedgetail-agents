@@ -138,16 +138,18 @@ pub fn from_rule(rule: &Rule, env: &CollectorEnv) -> Result<Box<dyn Collector>, 
     }
 }
 
-/// Read at most `max` bytes of a regular text file.
+/// Read at most `max` bytes of a regular text file, replacing invalid UTF-8 sequences rather than
+/// failing the whole read (for example legacy Latin-1 GECOS fields in `/etc/passwd` or a multibyte
+/// character split by `max`).
 pub(crate) fn read_bounded(path: &std::path::Path, max: u64) -> std::io::Result<String> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    let mut text = String::new();
-    file.take(max).read_to_string(&mut text)?;
-    Ok(text)
+    let mut bytes = Vec::new();
+    file.take(max).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
@@ -172,5 +174,26 @@ mod tests {
             "type \"wineventlog\""
         };
         assert!(err.contains(expected), "{err}");
+    }
+
+    #[test]
+    fn read_bounded_decodes_non_utf8_and_multibyte_cap_lossily() {
+        let dir = std::env::temp_dir().join(format!("wt-read-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let latin1 = dir.join("latin1.txt");
+        std::fs::write(&latin1, b"caf\xe9\nuser:ok\n").expect("write latin1");
+        let text = read_bounded(&latin1, 64).expect("lossy read");
+        assert!(text.contains("caf\u{fffd}\nuser:ok\n"), "{text:?}");
+
+        let split = dir.join("split.txt");
+        // "ab" (2 bytes) + U+1F600 (4 bytes): capping at 4 bytes splits the character mid-sequence.
+        std::fs::write(&split, "ab\u{1f600}tail").expect("write split");
+        let cut = read_bounded(&split, 4).expect("capped read");
+        assert_eq!(cut, "ab\u{fffd}");
+
+        assert!(read_bounded(&dir, 64).is_err(), "directory must be refused");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

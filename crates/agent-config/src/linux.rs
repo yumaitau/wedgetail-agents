@@ -118,14 +118,18 @@ fn unquote(value: &str) -> &str {
     value
 }
 
-/// Read a small text file (at most 64 KiB); `None` if it cannot be read.
+/// Read a small regular text file (at most 64 KiB), decoding lossily; `None` if it cannot be
+/// read.
 pub fn read_small(path: &Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
-    let mut text = String::new();
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
     file.take(MAX_OS_RELEASE_BYTES)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .ok()?;
-    Some(text)
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Where one kind of log is read from on a host.
@@ -441,5 +445,20 @@ mod tests {
         // Not running (or not visible) but the log is readable.
         assert!(auditd_present(&files(&[]), &|p| p == AUDIT_LOG));
         assert!(!auditd_present(&files(&[]), &no));
+    }
+
+    #[test]
+    fn read_small_decodes_non_utf8_and_rejects_directories() {
+        let dir = std::env::temp_dir().join(format!("wt-read-small-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("os-release");
+        std::fs::write(&file, b"ID=ubuntu\nPRETTY_NAME=\"Caf\xe9 Linux\"\n").expect("write");
+        let text = read_small(&file).expect("read_small");
+        let os = OsRelease::parse(&text);
+        assert_eq!(os.id, "ubuntu");
+        assert_eq!(os.pretty_name, "Caf\u{fffd} Linux");
+        assert!(read_small(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

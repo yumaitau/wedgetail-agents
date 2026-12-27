@@ -330,4 +330,33 @@ mod tests {
         assert_eq!(s["truncated"], true);
         assert_eq!(s["users_total"], 1500);
     }
+
+    #[test]
+    fn resolves_users_when_passwd_has_non_utf8_bytes() {
+        let dir =
+            Dir(std::env::temp_dir().join(format!("wt-lastlog-latin1-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).expect("mkdir");
+        let path = dir.0.join("lastlog");
+        let mut data = record(0, "", "");
+        data.extend(record(1_792_569_600, "pts/0", "192.0.2.10"));
+        std::fs::write(&path, &data).expect("write");
+
+        let passwd = dir.0.join("passwd");
+        std::fs::write(
+            &passwd,
+            b"root:x:0:0:Ren\xe9:/root:/bin/sh\ndaemon:x:1:1::/:/bin/false\n",
+        )
+        .expect("write passwd");
+
+        let template = EventTemplate::new("ll", "linux.login", None, &Default::default());
+        let mut c = Lastlog::new(template, path, CollectorEnv::default())
+            .with_passwd(passwd)
+            .with_layout(utmp::Layout::X86_64);
+        c.check_interval = Duration::ZERO;
+        c.start(None).expect("start");
+        let batch = c.poll(10, Duration::ZERO).expect("poll");
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].fields["users"][0]["user"], "daemon");
+    }
 }

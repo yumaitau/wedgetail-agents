@@ -167,9 +167,9 @@ impl DiskBuffer {
             writer: None,
             dropped_full: 0,
         };
-        buffer.prune_acknowledged_segments();
         buffer.normalise_cursor();
         buffer.save_meta()?;
+        buffer.prune_acknowledged_segments();
         Ok(buffer)
     }
 
@@ -359,6 +359,8 @@ impl DiskBuffer {
             self.normalise_cursor();
             if let Err(e) = self.save_meta() {
                 log::warn!("disk buffer: cannot save metadata after dropping oldest segments: {e}");
+            } else {
+                self.prune_acknowledged_segments();
             }
         }
     }
@@ -388,7 +390,7 @@ impl DiskBuffer {
     }
 
     /// Keep the cursor inside the existing segments and drop an in-flight batch whose records
-    /// are gone.
+    /// are gone or empty.
     fn normalise_cursor(&mut self) {
         let Some(first_live) = self
             .segments
@@ -410,15 +412,63 @@ impl DiskBuffer {
             self.meta.cursor.offset = first_live.len;
             self.meta.inflight = None;
         }
+        self.advance_past_closed_segments();
         if let Some(inflight) = &self.meta.inflight {
-            let end_ok = self
-                .segments
-                .iter()
-                .any(|s| s.id == inflight.end.segment && inflight.end.offset <= s.len);
-            if !end_ok {
+            let valid = !inflight.id.is_empty()
+                && inflight.records > 0
+                && inflight.end > self.meta.cursor
+                && self
+                    .segments
+                    .iter()
+                    .any(|s| s.id == inflight.end.segment && inflight.end.offset <= s.len)
+                && self.has_bytes_until(inflight.end);
+            if !valid {
                 self.meta.inflight = None;
             }
         }
+    }
+
+    /// Move the cursor to the next existing segment whenever it sits at the end of a closed one.
+    fn advance_past_closed_segments(&mut self) {
+        while let Some(idx) = self
+            .segments
+            .iter()
+            .position(|s| s.id == self.meta.cursor.segment)
+        {
+            let seg = &self.segments[idx];
+            let is_tail = idx + 1 == self.segments.len();
+            if is_tail || self.meta.cursor.offset < seg.len {
+                break;
+            }
+            self.meta.cursor = Position {
+                segment: self.segments[idx + 1].id,
+                offset: 0,
+            };
+        }
+    }
+
+    /// Whether at least one byte lies in `[cursor, end)` across live segments.
+    fn has_bytes_until(&self, end: Position) -> bool {
+        let start = self.meta.cursor;
+        for seg in self.segments.iter().filter(|s| s.id >= start.segment) {
+            if seg.id > end.segment {
+                break;
+            }
+            let from = if seg.id == start.segment {
+                start.offset
+            } else {
+                0
+            };
+            let limit = if seg.id == end.segment {
+                seg.len.min(end.offset)
+            } else {
+                seg.len
+            };
+            if from < limit {
+                return true;
+            }
+        }
+        false
     }
 
     fn save_meta(&self) -> io::Result<()> {
@@ -589,6 +639,12 @@ impl DiskBuffer {
         if start != self.meta.cursor {
             return Ok(None);
         }
+        if records == 0 || end <= start {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot begin an empty batch",
+            ));
+        }
         if let Some(inflight) = &self.meta.inflight {
             if inflight.end == end {
                 return Ok(Some(inflight.id.clone()));
@@ -637,22 +693,7 @@ impl DiskBuffer {
         let prev = self.meta.clone();
         self.meta.inflight = None;
         self.meta.cursor = to;
-        // Move to the next existing segment when the cursor is at the end of a closed one.
-        while let Some(idx) = self
-            .segments
-            .iter()
-            .position(|s| s.id == self.meta.cursor.segment)
-        {
-            let seg = &self.segments[idx];
-            let is_tail = idx + 1 == self.segments.len();
-            if is_tail || self.meta.cursor.offset < seg.len {
-                break;
-            }
-            self.meta.cursor = Position {
-                segment: self.segments[idx + 1].id,
-                offset: 0,
-            };
-        }
+        self.advance_past_closed_segments();
         if let Err(e) = self.save_meta() {
             self.meta = prev;
             return Err(e);
@@ -1314,5 +1355,128 @@ pub(crate) mod tests {
         let corrupt_summary = buf.pending_summary();
         assert_eq!(corrupt_summary.records, 0);
         assert_eq!(corrupt_summary.raw_bytes, 3);
+    }
+
+    #[test]
+    fn open_clears_degenerate_inflight_batches_so_shipper_cannot_stall() {
+        let dir = TempDir::new("degenerate-inflight");
+        let big = vec![b'z'; 40 * 1024];
+        let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+        buf.append(&[&big, &big]).expect("append two segments");
+        assert_eq!(buf.segments.len(), 2);
+        let seg0_len = buf.segments[0].len;
+        let seg1_len = buf.segments[1].len;
+        drop(buf);
+
+        let write_meta = |cursor: Position, inflight: Inflight| {
+            let meta = Meta {
+                nonce: "0123456789abcdef".into(),
+                cursor,
+                inflight: Some(inflight),
+            };
+            fs::write(dir.0.join(META), serde_json::to_vec(&meta).expect("json"))
+                .expect("write meta");
+        };
+
+        // 1. records == 0 with valid end must be cleared.
+        write_meta(
+            Position {
+                segment: 0,
+                offset: 0,
+            },
+            Inflight {
+                id: "zero-records".into(),
+                end: Position {
+                    segment: 0,
+                    offset: seg0_len,
+                },
+                records: 0,
+            },
+        );
+        let reopened = DiskBuffer::open(&dir.0, 1 << 20).expect("reopen zero records");
+        assert!(!reopened.pending_summary().has_inflight);
+        assert_eq!(reopened.peek(10, u64::MAX).expect("peek").lines.len(), 2);
+        drop(reopened);
+
+        // 2. Empty id or end <= cursor must be cleared.
+        write_meta(
+            Position {
+                segment: 0,
+                offset: 0,
+            },
+            Inflight {
+                id: String::new(),
+                end: Position {
+                    segment: 0,
+                    offset: seg0_len,
+                },
+                records: 1,
+            },
+        );
+        let reopened = DiskBuffer::open(&dir.0, 1 << 20).expect("reopen empty id");
+        assert!(!reopened.pending_summary().has_inflight);
+        drop(reopened);
+
+        write_meta(
+            Position {
+                segment: 0,
+                offset: 0,
+            },
+            Inflight {
+                id: "reversed".into(),
+                end: Position {
+                    segment: 0,
+                    offset: 0,
+                },
+                records: 1,
+            },
+        );
+        let reopened = DiskBuffer::open(&dir.0, 1 << 20).expect("reopen end == cursor");
+        assert!(!reopened.pending_summary().has_inflight);
+        drop(reopened);
+
+        // 3. Cursor at end of closed seg 0 with inflight ending at seg 1 offset 0 spans zero bytes:
+        //    cursor must advance to seg 1, seg 0 must be pruned, and inflight must be cleared.
+        write_meta(
+            Position {
+                segment: 0,
+                offset: seg0_len,
+            },
+            Inflight {
+                id: "cross-empty".into(),
+                end: Position {
+                    segment: 1,
+                    offset: 0,
+                },
+                records: 1,
+            },
+        );
+        let mut reopened = DiskBuffer::open(&dir.0, 1 << 20).expect("reopen closed seg boundary");
+        assert!(!reopened.pending_summary().has_inflight);
+        assert_eq!(
+            reopened.meta.cursor,
+            Position {
+                segment: 1,
+                offset: 0
+            }
+        );
+        assert!(!segment_path(&dir.0, 0).exists(), "closed seg 0 pruned");
+        assert_eq!(reopened.peek(10, u64::MAX).expect("peek").lines, vec![big]);
+
+        // begin() also refuses empty batches directly.
+        let cur = reopened.meta.cursor;
+        assert!(
+            reopened
+                .begin(
+                    cur,
+                    0,
+                    Position {
+                        segment: 1,
+                        offset: seg1_len
+                    }
+                )
+                .is_err()
+        );
+        assert!(reopened.begin(cur, 1, cur).is_err());
     }
 }

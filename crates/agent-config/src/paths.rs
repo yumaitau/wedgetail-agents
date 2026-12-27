@@ -100,18 +100,15 @@ pub fn is_within(path: &Path, dir: &Path) -> bool {
 }
 
 fn normalise_windows_path(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    let stripped = if let Some(unc) = raw
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
-    {
+    let lower = path.to_string_lossy().to_lowercase();
+    let stripped = if let Some(unc) = lower.strip_prefix(r"\\?\unc\") {
         format!(r"\\{unc}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+    } else if let Some(rest) = lower.strip_prefix(r"\\?\") {
         rest.to_owned()
     } else {
-        raw.into_owned()
+        lower
     };
-    PathBuf::from(stripped.to_lowercase())
+    PathBuf::from(stripped)
 }
 
 /// Whether the path has `.` or `..` components.
@@ -227,6 +224,10 @@ mod tests {
         );
         assert_eq!(
             normalise_windows_path(Path::new(r"\\?\UNC\Server\Share\Logs")),
+            normalise_windows_path(Path::new(r"\\server\share\logs"))
+        );
+        assert_eq!(
+            normalise_windows_path(Path::new(r"\\?\Unc\Server\Share\Logs")),
             normalise_windows_path(Path::new(r"\\server\share\logs"))
         );
     }

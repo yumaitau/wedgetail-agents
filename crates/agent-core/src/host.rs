@@ -13,11 +13,13 @@ const MAX_HOST_FILE_BYTES: u64 = 64 * 1024;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_bounded(path: &Path) -> std::io::Result<String> {
-    let mut text = String::new();
-    File::open(path)?
-        .take(MAX_HOST_FILE_BYTES)
-        .read_to_string(&mut text)?;
-    Ok(text)
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_HOST_FILE_BYTES).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// OS, version, architecture and host name, plus details the server attaches to the host's
@@ -389,5 +391,19 @@ mod tests {
             assert!(ip.parse::<std::net::IpAddr>().is_ok(), "{ip}");
         }
         assert!(info.ips.len() <= 2);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn read_bounded_decodes_non_utf8_and_rejects_directories() {
+        let dir = std::env::temp_dir().join(format!("wt-host-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("os-release");
+        std::fs::write(&file, b"PRETTY_NAME=\"Caf\xe9 OS\"\n").expect("write");
+        let text = read_bounded(&file).expect("read_bounded");
+        assert_eq!(os_release_version(&text).as_deref(), Some("Caf\u{fffd} OS"));
+        assert!(read_bounded(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
