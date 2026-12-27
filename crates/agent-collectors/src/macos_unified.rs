@@ -7,6 +7,10 @@
 //! nothing matches, the checkpoint still moves forward every [`IDLE_CHECKPOINT`], so after a
 //! restart a rule that seldom matches reads the outage and not the days before it.
 //!
+//! `log stream` does not wait for a reader that falls behind, it drops events without a word. So
+//! it is read into memory during a catch-up, and when it may have gone unread for too long all
+//! the same, the collector starts again from its checkpoint, as after a restart.
+//!
 //! Parsing and de-duplication are portable and tested everywhere; the collector is macOS only.
 
 use std::collections::HashMap;
@@ -273,6 +277,8 @@ pub use collector::UnifiedLog;
 
 #[cfg(target_os = "macos")]
 mod collector {
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -282,7 +288,7 @@ mod collector {
         Dedupe, IDLE_CHECKPOINT, log_show_start, parse_line, should_finish_catch_up,
         show_level_flags,
     };
-    use crate::subprocess::{LineProcess, MAX_JSON_LINE_BYTES};
+    use crate::subprocess::{Line, LineProcess, MAX_JSON_LINE_BYTES};
     use crate::{
         Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES, time,
     };
@@ -291,6 +297,13 @@ mod collector {
     /// Short coalesce window during `log show` catch-up so brief archive gaps do not flush
     /// tiny batches and amplify checkpoint scans or buffer syncs.
     const CATCH_UP_COALESCE: Duration = Duration::from_millis(25);
+    /// How often the live stream is emptied while waiting for `log show`.
+    const HOLD_INTERVAL: Duration = Duration::from_millis(50);
+    /// Most live events kept in memory during a catch-up, in bytes.
+    const MAX_HELD_BYTES: usize = 8 * 1024 * 1024;
+    /// Longest pause between two polls, as when the disk buffer cannot be written, after which
+    /// the stream may have dropped events.
+    const MAX_UNREAD: Duration = Duration::from_secs(3);
 
     #[derive(Debug)]
     pub struct UnifiedLog {
@@ -303,6 +316,13 @@ mod collector {
         catch_up_ended: Option<Instant>,
         started_us: u64,
         next_idle_checkpoint: Instant,
+        /// Live events read during a catch-up, for when it is done.
+        held: VecDeque<Line>,
+        held_bytes: usize,
+        /// `held` was full: the stream has gone unread since.
+        fell_behind: bool,
+        last_poll: Instant,
+        log: PathBuf,
     }
 
     impl UnifiedLog {
@@ -317,11 +337,46 @@ mod collector {
                 catch_up_ended: None,
                 started_us: 0,
                 next_idle_checkpoint: Instant::now(),
+                held: VecDeque::new(),
+                held_bytes: 0,
+                fell_behind: false,
+                last_poll: Instant::now(),
+                log: PathBuf::from(LOG),
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn with_log(mut self, log: PathBuf) -> Self {
+            self.log = log;
+            self
+        }
+
+        /// As if the last poll had been this long ago.
+        #[cfg(test)]
+        pub(crate) fn unread_for(&mut self, pause: Duration) {
+            self.last_poll -= pause;
+        }
+
+        /// Take what the live stream has, without waiting.
+        fn hold_stream(&mut self) {
+            let Some(stream) = &mut self.stream else {
+                return;
+            };
+            while !self.fell_behind {
+                match stream.try_recv() {
+                    Ok(Some(line)) => {
+                        self.held_bytes += line.bytes.len();
+                        self.held.push_back(line);
+                        self.fell_behind = self.held_bytes >= MAX_HELD_BYTES;
+                    }
+                    // If it has exited, that is reported once the catch-up is done.
+                    Ok(None) | Err(_) => break,
+                }
             }
         }
 
         fn command(&self, args: &[&str]) -> Command {
-            let mut command = Command::new(LOG);
+            let mut command = Command::new(&self.log);
             command.args(args).args(["--style", "ndjson"]);
             if let Some(p) = &self.predicate {
                 command.arg("--predicate").arg(p);
@@ -339,6 +394,9 @@ mod collector {
             self.stream = None;
             self.catch_up = None;
             self.catch_up_ended = None;
+            self.held.clear();
+            self.held_bytes = 0;
+            self.fell_behind = false;
             self.dedupe = Dedupe::from_checkpoint(checkpoint.as_ref());
             self.started_us = time::now_us();
             // Without a checkpoint, save one as soon as the stream runs.
@@ -359,24 +417,44 @@ mod collector {
                 self.dedupe.catching_up = true;
             }
             self.stream = Some(stream);
+            self.last_poll = Instant::now();
             Ok(())
         }
 
         fn poll(&mut self, max_events: usize, wait: Duration) -> Result<Batch, CollectorError> {
+            let unread = self.last_poll.elapsed();
+            if unread > MAX_UNREAD {
+                return Err(CollectorError(format!(
+                    "log stream was not read for {} s; reading that time again",
+                    unread.as_secs()
+                )));
+            }
+            let result = self.read(max_events, wait);
+            self.last_poll = Instant::now();
+            result
+        }
+    }
+
+    impl UnifiedLog {
+        fn read(&mut self, max_events: usize, wait: Duration) -> Result<Batch, CollectorError> {
             let deadline = Instant::now() + wait;
             let mut events = Vec::new();
             let mut bytes = 0;
             let mut drained = false;
             while events.len() < max_events && bytes < MAX_POLL_BYTES {
+                if self.catch_up.is_some() {
+                    self.hold_stream();
+                }
                 let (line, from_catch_up) = if let Some(show) = &mut self.catch_up {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    let timeout = if events.is_empty() {
-                        remaining
+                    let timeout = remaining.min(if events.is_empty() {
+                        HOLD_INTERVAL
                     } else {
-                        remaining.min(CATCH_UP_COALESCE)
-                    };
+                        CATCH_UP_COALESCE
+                    });
                     match show.recv(timeout) {
                         Ok(Some(line)) => (line, true),
+                        Ok(None) if events.is_empty() && Instant::now() < deadline => continue,
                         Ok(None) => break,
                         // `log show` has finished: carry on with the stream.
                         Err(e) => {
@@ -388,6 +466,16 @@ mod collector {
                             continue;
                         }
                     }
+                } else if let Some(line) = self.held.pop_front() {
+                    self.held_bytes -= line.bytes.len();
+                    (line, false)
+                } else if self.fell_behind {
+                    if !events.is_empty() {
+                        break;
+                    }
+                    return Err(CollectorError(
+                        "too many events while catching up; reading the rest again".into(),
+                    ));
                 } else {
                     let stream = self
                         .stream
@@ -720,13 +808,14 @@ mod tests {
 #[cfg(all(test, target_os = "macos"))]
 mod os_tests {
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
     use agent_config::LogLevel;
 
     use super::UnifiedLog;
-    use crate::{Collector, EventTemplate};
+    use crate::{Checkpoint, Collector, EventTemplate};
 
     fn collect_until(c: &mut UnifiedLog, token: &str, want: usize, secs: u64) -> Vec<String> {
         let deadline = Instant::now() + Duration::from_secs(secs);
@@ -743,6 +832,109 @@ mod os_tests {
             );
         }
         got
+    }
+
+    /// `log stream` throws events away when its output is not read: blocked for 8 seconds, it
+    /// delivered 900 of 2,500 on macOS 26. So it must be read while `log show` catches up.
+    #[test]
+    fn the_live_stream_is_read_while_catching_up() {
+        const LIVE: usize = 2_000;
+        let (dir, mut c) = stand_in("live", LIVE, 200);
+        let (live, missed, failed) = read_all(&mut c, LIVE + 1);
+        assert_eq!(failed, None);
+        assert!(
+            dir.join("never-blocked").exists(),
+            "the stream was blocked while `log show` ran"
+        );
+        assert_eq!((live, missed), (LIVE, 1));
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Memory is bounded. What did not fit is read again from the checkpoint.
+    #[test]
+    fn a_flood_while_catching_up_starts_again_from_the_checkpoint() {
+        // 20 MB, more than is held.
+        let (dir, mut c) = stand_in("flood", 2_000, 10_000);
+        let (live, missed, failed) = read_all(&mut c, usize::MAX);
+        let failed = failed.expect("error");
+        assert!(failed.contains("reading the rest again"), "{failed}");
+        assert!((500..2_000).contains(&live), "{live}");
+        assert_eq!(missed, 1, "what `log show` found is sent first");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The writer stops taking events while the disk is full, and the stream drops its own.
+    #[test]
+    fn a_long_pause_starts_again_from_the_checkpoint() {
+        let (dir, mut c) = stand_in("pause", 1, 10);
+        let (live, ..) = read_all(&mut c, 2);
+        assert_eq!(live, 1);
+        c.unread_for(Duration::from_secs(2));
+        assert!(c.poll(10, Duration::ZERO).is_ok());
+        c.unread_for(Duration::from_secs(60));
+        let err = c.poll(10, Duration::ZERO).expect_err("paused").0;
+        assert!(err.contains("not read for 60 s"), "{err}");
+        let checkpoint = c.dedupe.checkpoint();
+        c.start(Some(checkpoint)).expect("start again");
+        assert!(c.poll(10, Duration::ZERO).is_ok());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Poll until `want` events, an error or 20 seconds: live events, caught-up ones, the error.
+    fn read_all(c: &mut UnifiedLog, want: usize) -> (usize, usize, Option<String>) {
+        let (mut live, mut missed) = (0, 0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while live + missed < want && Instant::now() < deadline {
+            let batch = match c.poll(100, Duration::from_millis(500)) {
+                Ok(batch) => batch,
+                Err(e) => return (live, missed, Some(e.0)),
+            };
+            for e in &batch.events {
+                match e.fields["eventMessage"].as_str() {
+                    Some(m) if m.starts_with("live ") => live += 1,
+                    Some(m) if m.starts_with("missed ") => missed += 1,
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        (live, missed, None)
+    }
+
+    /// A started collector with a stand-in for `log`: `stream` has `lines` events at once, and
+    /// `show` one, for which it takes until `stream` has got rid of all of its own, or 5 seconds.
+    fn stand_in(name: &str, lines: usize, size: usize) -> (PathBuf, UnifiedLog) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("wt-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let script = format!(
+            r#"#!/bin/sh
+line() {{ echo '{{"timestamp":"2026-10-21 08:00:00.000000+0000","eventType":"logEvent","machTimestamp":'$1',"eventMessage":"'$2' {pad}"}}'; }}
+if [ "$1" = stream ]; then
+    i=0; while [ $i -lt {lines} ]; do line $i live; i=$((i + 1)); done
+    touch '{dir}/delivered'; exec sleep 60
+fi
+i=0; while [ ! -e '{dir}/delivered' ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+[ -e '{dir}/delivered' ] && touch '{dir}/never-blocked'
+line 999999 missed
+"#,
+            pad = "x".repeat(size),
+            dir = dir.display()
+        );
+        let log = dir.join("log");
+        std::fs::write(&log, script).expect("script");
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let template = EventTemplate::new("t", "macos.unified", None, &BTreeMap::new());
+        let mut c = UnifiedLog::new(template, None, LogLevel::Default).with_log(log);
+        c.start(Some(Checkpoint::MacosUnified {
+            ts: crate::time::format_rfc3339_us(1_792_569_590_000_000),
+            seen: vec![],
+        }))
+        .expect("start");
+        (dir, c)
     }
 
     /// The first event of a rule that seldom matches may come while the agent is stopped.

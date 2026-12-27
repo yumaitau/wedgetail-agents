@@ -398,7 +398,10 @@ All token values are strings exactly as `praudit -r` prints them (numbers in dec
   while still pruning expired hashes first if a burst reaches the 50,000-entry safety cap.
   While nothing matches, the checkpoint still moves forward every 5 minutes, so a rule that
   seldom matches catches up on the outage as well. The catch-up covers at most the last 24
-  hours. Tested in
+  hours. `log stream` drops events when it is not read (900 of 2,500 arrived after 8 seconds),
+  so it is read into memory, up to 8 MiB, during a catch-up. If that is not enough, or the agent
+  could not take events for over 3 seconds because its disk was full, the rule shows an error
+  and reads the time again from its checkpoint. Tested in
   `crates/agent-collectors/src/macos_unified.rs`, including against the real `log` on macOS.
 - **`macos-audit.trail`.** The checkpoint is the trail file identity (device and inode) and
   the byte offset after the last whole record. After a restart the agent finds the file by
