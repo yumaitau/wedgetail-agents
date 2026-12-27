@@ -215,6 +215,9 @@ Every request (enrol, rotate, events) uses the same HTTP client:
 - Certificates are verified by the operating system's verifier (`rustls-platform-verifier`),
   always. There is no "insecure" flag.
 - Redirects are not followed; connect timeout 15 seconds, whole-request timeout 120 seconds.
+- Events leave the disk buffer only when the ingest API itself confirms them. A `200` from
+  something else (a proxy's block page, the wrong site) is retried like an outage, and `status`
+  shows `HTTP 200 without the ingest reply: check the endpoint`.
 
 ## status
 

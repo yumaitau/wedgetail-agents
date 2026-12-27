@@ -83,11 +83,21 @@ pub enum Outcome {
     },
 }
 
-/// Map an HTTP status to an outcome. `retry_after` is the raw header.
-pub fn classify(status: u16, retry_after: Option<&str>, body: &str) -> Outcome {
+/// Map an HTTP reply to an outcome. `retry_after` is the raw header; `json` is whether the
+/// `Content-Type` says JSON.
+pub fn classify(status: u16, retry_after: Option<&str>, json: bool, body: &str) -> Outcome {
     let after = retry_after.and_then(parse_retry_after);
     match status {
-        200..=299 => Outcome::Accepted(serde_json::from_str(body).unwrap_or_default()),
+        200..=299 => match serde_json::from_str(body) {
+            Ok(reply) => Outcome::Accepted(reply),
+            // Too long to read whole, or cut off: it still came from the ingest API.
+            Err(_) if json => Outcome::Accepted(Accepted::default()),
+            // A proxy's block page or another site. The events are not stored anywhere yet.
+            Err(_) => Outcome::Retry {
+                after: None,
+                reason: format!("HTTP {status} without the ingest reply: check the endpoint"),
+            },
+        },
         413 => Outcome::TooLarge,
         // Auth failures keep the data: the host may be re-enrolled or the credential rotated.
         401 | 403 => Outcome::Retry {
@@ -403,13 +413,18 @@ impl Shipper {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
+                let json = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
                 let text = resp
                     .body_mut()
                     .with_config()
                     .limit(MAX_RESPONSE_BYTES)
                     .read_to_string()
                     .unwrap_or_default();
-                classify(status, retry_after.as_deref(), &text)
+                classify(status, retry_after.as_deref(), json, &text)
             }
             // Transport errors (DNS, connect, TLS, timeout) are always retried. The error text
             // never includes request headers, so the credential cannot leak into logs.
@@ -559,9 +574,12 @@ pub(crate) mod test_server {
                         continue;
                     };
                     let mut resp = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
                         body.len()
                     );
+                    if !extra.iter().any(|(k, _)| k == "Content-Type") {
+                        resp.push_str("Content-Type: application/json\r\n");
+                    }
                     for (k, v) in extra {
                         resp.push_str(&format!("{k}: {v}\r\n"));
                     }
@@ -733,6 +751,49 @@ mod tests {
         );
     }
 
+    /// A proxy's block page or the wrong site can answer 200 too: only the ingest API's own
+    /// reply may remove events from the buffer.
+    #[test]
+    fn a_success_from_something_else_does_not_drop_the_batch() {
+        let html = |body: &str| {
+            Some((
+                200,
+                vec![("Content-Type".into(), "text/html".into())],
+                body.into(),
+            ))
+        };
+        let server = Server::start(vec![html("<html>Blocked by policy</html>"), html("")]);
+        let dir = TempDir::new("ship-html");
+        let buf = filled(&dir, 0..4);
+        let mut s = shipper(&server.url, 100);
+        assert!(s.ship_once(&buf, &Stop::new()).expect("ship"));
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 3, "retried until the ingest API answered");
+        assert_eq!(reqs[2].lines, records(0..4));
+        assert_eq!(
+            reqs[0].headers["x-wedgetail-batch-id"],
+            reqs[2].headers["x-wedgetail-batch-id"]
+        );
+        assert_eq!(lock(&buf).pending_records(), 0);
+    }
+
+    /// The ingest API took the batch, whatever the length of its list of bad records.
+    #[test]
+    fn a_reply_too_long_to_read_still_accepts_the_batch() {
+        let errors = vec![r#"{"index":1,"reason":"bad"}"#; 5_000].join(",");
+        let server = Server::start(vec![Some((
+            200,
+            vec![],
+            format!(r#"{{"accepted":0,"skipped":4,"errors":[{errors}]}}"#),
+        ))]);
+        let dir = TempDir::new("ship-long-reply");
+        let buf = filled(&dir, 0..4);
+        let mut s = shipper(&server.url, 100);
+        assert!(s.ship_once(&buf, &Stop::new()).expect("ship"));
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(lock(&buf).pending_records(), 0);
+    }
+
     #[test]
     fn splits_on_413() {
         let server = Server::start(vec![Some((
@@ -876,22 +937,44 @@ mod tests {
         assert!(check_scheme("ftp://ingest.example.com", true).is_err());
         assert!(check_scheme("https://ingest.example.com", false).is_ok());
         assert!(matches!(
-            classify(200, None, "not json"),
+            classify(200, None, false, r#"{"accepted":3}"#),
+            Outcome::Accepted(Accepted { accepted: 3, .. })
+        ));
+        assert!(matches!(
+            classify(200, None, true, "not json"),
             Outcome::Accepted(_)
         ));
+        for body in ["", "OK", "<html></html>"] {
+            assert!(matches!(
+                classify(200, None, false, body),
+                Outcome::Retry { .. }
+            ));
+        }
         assert!(
-            matches!(classify(429, Some("7"), ""), Outcome::Retry { after: Some(d), .. } if d == Duration::from_secs(7))
+            matches!(classify(429, Some("7"), true, ""), Outcome::Retry { after: Some(d), .. } if d == Duration::from_secs(7))
         );
         assert!(matches!(
-            classify(503, Some("soon"), ""),
+            classify(503, Some("soon"), true, ""),
             Outcome::Retry { after: None, .. }
         ));
-        assert!(matches!(classify(401, None, ""), Outcome::Retry { .. }));
-        assert!(matches!(classify(302, None, ""), Outcome::Retry { .. }));
-        assert!(matches!(classify(413, None, ""), Outcome::TooLarge));
-        assert!(matches!(classify(400, None, ""), Outcome::Rejected(_)));
-        assert!(matches!(classify(415, None, ""), Outcome::Rejected(_)));
-        match classify(400, None, "bad\nforged\x1b[31m") {
+        assert!(matches!(
+            classify(401, None, true, ""),
+            Outcome::Retry { .. }
+        ));
+        assert!(matches!(
+            classify(302, None, true, ""),
+            Outcome::Retry { .. }
+        ));
+        assert!(matches!(classify(413, None, true, ""), Outcome::TooLarge));
+        assert!(matches!(
+            classify(400, None, true, ""),
+            Outcome::Rejected(_)
+        ));
+        assert!(matches!(
+            classify(415, None, true, ""),
+            Outcome::Rejected(_)
+        ));
+        match classify(400, None, true, "bad\nforged\x1b[31m") {
             Outcome::Rejected(reason) => {
                 assert!(
                     !reason.contains('\n') && !reason.contains('\x1b'),
