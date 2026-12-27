@@ -274,7 +274,7 @@ jobs:
             echo kept > /var/lib/wedgetail-agent/kept
             dnf install -y /rpm/new.rpm
             test "$(rpm -q --qf "%{VERSION}" wedgetail-agent)" = 999.0.0
-            cmp /usr/bin/wedgetail-agent /rpm/wedgetail-agent
+            test "$(sha256sum < /usr/bin/wedgetail-agent)" = "$(sha256sum < /rpm/wedgetail-agent)"
             grep -q ingest.example.invalid /etc/wedgetail-agent/agent.toml
             test "$(stat -c "%a %U %G" /etc/wedgetail-agent/agent.toml)" = "640 root wedgetail-agent"
             test "$(cat /var/lib/wedgetail-agent/kept)" = kept
