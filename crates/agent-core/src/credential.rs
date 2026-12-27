@@ -244,7 +244,8 @@ pub fn owner_allowed(file_uid: u32, dir_uid: u32) -> bool {
 /// Write `name` in `dir` readable only by its owner: a new temporary file created with mode
 /// 0600 (never wider, not even briefly), fsynced, handed to the owner of `dir` (so a credential
 /// written by root during `enrol` is readable by the service account), then renamed over the
-/// old file. On Windows the file inherits the state directory's ACL.
+/// old file. The owner is changed through the open file: by its name, the service account could
+/// have root give it another file, by putting a link in its place. On Windows the file inherits the state directory's ACL.
 pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     // Clean up any legacy `{name}.tmp` left by an older crash.
     let legacy_tmp = dir.join(format!("{name}.tmp"));
@@ -263,16 +264,16 @@ pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = options.open(&tmp)?;
     let write_and_replace = || -> io::Result<()> {
         file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let owner = fs::metadata(dir)?;
-            if fs::metadata(&tmp)?.uid() != owner.uid() {
-                std::os::unix::fs::chown(&tmp, Some(owner.uid()), Some(owner.gid()))?;
+            if file.metadata()?.uid() != owner.uid() {
+                std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()))?;
             }
         }
+        file.sync_all()?;
+        drop(file);
         replace_file(&tmp, &dir.join(name))?;
         Ok(())
     };
@@ -317,6 +318,31 @@ mod tests {
         assert!(!is_host_credential(
             "wge_abc123def456_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         ));
+    }
+
+    /// What `sudo wedgetail-agent enrol` writes has to be readable by the service. Only root can
+    /// give files away: CI runs this one with sudo.
+    #[cfg(unix)]
+    #[test]
+    fn root_gives_what_it_writes_to_the_owner_of_the_directory() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        const SERVICE: u32 = 54_321;
+        let dir = TempDir::new("give");
+        fs::create_dir_all(&dir.0).expect("mkdir");
+        if std::os::unix::fs::chown(&dir.0, Some(SERVICE), Some(SERVICE)).is_err() {
+            eprintln!("not root; skipping");
+            return;
+        }
+        for content in ["first", "second"] {
+            write_private(&dir.0, "credential", content.as_bytes()).expect("write");
+            let path = dir.0.join("credential");
+            let meta = fs::metadata(&path).expect("metadata");
+            assert_eq!((meta.uid(), meta.gid()), (SERVICE, SERVICE));
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::read_to_string(&path).expect("read"), content);
+        }
+        assert_eq!(fs::read_dir(&dir.0).expect("list").count(), 1);
+        println!("written as root");
     }
 
     #[test]

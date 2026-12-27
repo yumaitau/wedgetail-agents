@@ -41,6 +41,14 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
+      # Only root can give a file to another user, as `sudo wedgetail-agent enrol` does.
+      - name: What root writes belongs to the service
+        if: runner.os == 'Linux'
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+        run: |
+          cargo test --locked -p agent-core --lib -- root_gives --nocapture | tee root.log
+          grep -q 'written as root' root.log
       # Prints what the Event Log service accepts on this build (preset queries, long id lists).
       - name: Windows Event Log evidence
         if: runner.os == 'Windows'

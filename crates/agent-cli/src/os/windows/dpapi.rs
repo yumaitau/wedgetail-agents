@@ -6,9 +6,10 @@
 //! decrypt the blob; DPAPI keeps it useless off this machine (a copied disk or backup), and the
 //! file ACL keeps other local accounts from reading it.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -103,8 +104,15 @@ impl CredentialStore for DpapiCredential {
         let mut tmp_os = self.path.as_os_str().to_os_string();
         tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
         let tmp = PathBuf::from(tmp_os);
-        // Create the file empty first; only remove `tmp` if this call created it.
-        let mut file = File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        // Create the file empty first; only remove `tmp` if this call created it. Nobody else can
+        // open, rename or delete it while it is open: LocalService may write in this directory, and
+        // could otherwise have the installer (SYSTEM) set the ACL of another file in its place.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
         let write_and_replace = || -> Result<(), String> {
             // Restrict its ACL before writing through the open handle: the blob never sits in a
             // file with the directory's inherited ACL.
