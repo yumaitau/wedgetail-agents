@@ -423,12 +423,22 @@ impl Rotator {
     /// Rotate if due. Returns how long to wait before the next check.
     pub fn check(&mut self, now: u64) -> Duration {
         if let Some(pending) = self.pending_info.take() {
-            if let Err(e) = pending.save(&self.state_dir) {
+            let superseded = matches!(
+                EnrolmentInfo::load(&self.state_dir),
+                Ok(Some(ref on_disk)) if is_superseded(&pending, on_disk)
+            );
+            if superseded {
+                log::info!(
+                    "rotation: {ENROLMENT_FILE} changed before pending metadata was saved; keeping the newer file"
+                );
+                self.backoff.reset();
+            } else if let Err(e) = pending.save(&self.state_dir) {
                 log::error!("rotation: {e}");
                 self.pending_info = Some(pending);
                 return self.retry_delay(None);
+            } else {
+                self.backoff.reset();
             }
-            self.backoff.reset();
         }
         let info = match EnrolmentInfo::load(&self.state_dir) {
             Ok(Some(info)) => info,
@@ -501,6 +511,18 @@ impl Rotator {
         // Never spin: at least half the base delay even with full jitter.
         delay.max(self.opts.retry_base / 2)
     }
+}
+
+/// True when `on_disk` reflects a re-enrolment or a rotation at least as recent as `pending`, so
+/// flushing `pending` would clobber newer metadata.
+fn is_superseded(pending: &EnrolmentInfo, on_disk: &EnrolmentInfo) -> bool {
+    on_disk.host_id != pending.host_id
+        || on_disk.endpoint != pending.endpoint
+        || on_disk.enrolled_at != pending.enrolled_at
+        || match (on_disk.issued_at_s(), pending.issued_at_s()) {
+            (Some(disk), Some(pend)) => disk >= pend,
+            _ => false,
+        }
 }
 
 #[cfg(test)]
@@ -1055,6 +1077,72 @@ mod tests {
         assert_eq!(wait, Duration::from_secs(60));
         assert!(server.requests().is_empty());
         assert_eq!(EnrolmentInfo::load(&dir.0).expect("load"), Some(updated));
+    }
+
+    #[test]
+    fn rotator_discards_stale_pending_info_after_re_enrolment() {
+        let server = Server::start(vec![json_reply(
+            200,
+            &format!(r#"{{"credential":"{CRED_B}"}}"#),
+        )]);
+        let dir = TempDir::new("rotator-superseded");
+        fs::create_dir_all(&dir.0).expect("mkdir");
+        let store = Arc::new(FileCredential {
+            path: dir.0.join("credential"),
+        });
+        store.store(&Secret::new(CRED_B.into())).expect("store B");
+        let issued = 1_790_000_000;
+        let due = issued + 31 * DAY_S;
+
+        let mut rotator = Rotator::new(
+            &server.url,
+            store,
+            &dir.0,
+            RotationOptions {
+                check_interval: Duration::from_secs(60),
+                retry_base: Duration::from_millis(100),
+                retry_cap: Duration::from_millis(400),
+            },
+        )
+        .expect("rotator");
+
+        // Case 1: operator re-enrolled with --force (new host_id) before pending_info flushed.
+        let stale_pending = EnrolmentInfo {
+            credential_issued_at: rfc3339(due),
+            ..EnrolmentInfo::new("h0st00000001", &server.url, 30, issued)
+        };
+        rotator.pending_info = Some(stale_pending);
+        let re_enrolled = EnrolmentInfo::new("h0st00000002", &server.url, 30, due + 5);
+        re_enrolled.save(&dir.0).expect("save re_enrolled");
+
+        let wait = rotator.check(due + 10);
+        assert_eq!(wait, Duration::from_secs(60));
+        assert!(rotator.pending_info.is_none());
+        assert!(server.requests().is_empty());
+        assert_eq!(
+            EnrolmentInfo::load(&dir.0).expect("load"),
+            Some(re_enrolled.clone())
+        );
+
+        // Case 2: same host_id, but an external rotation already wrote a newer issued timestamp.
+        rotator.pending_info = Some(EnrolmentInfo {
+            credential_issued_at: rfc3339(due + 5),
+            ..re_enrolled.clone()
+        });
+        let newer_rotation = EnrolmentInfo {
+            credential_issued_at: rfc3339(due + 100),
+            ..re_enrolled
+        };
+        newer_rotation.save(&dir.0).expect("save newer");
+
+        let wait = rotator.check(due + 110);
+        assert_eq!(wait, Duration::from_secs(60));
+        assert!(rotator.pending_info.is_none());
+        assert!(server.requests().is_empty());
+        assert_eq!(
+            EnrolmentInfo::load(&dir.0).expect("load"),
+            Some(newer_rotation)
+        );
     }
 
     /// A TLS server with a self-signed certificate for `localhost`, which no OS trusts.

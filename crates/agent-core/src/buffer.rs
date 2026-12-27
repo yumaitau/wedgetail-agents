@@ -130,6 +130,9 @@ impl DiskBuffer {
             let name = name.to_string_lossy();
             if let Some(hex) = name.strip_suffix(".seg")
                 && hex.len() == 16
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 && let Ok(id) = u64::from_str_radix(hex, 16)
             {
                 ids.push(id);
@@ -152,6 +155,7 @@ impl DiskBuffer {
             writer: None,
             dropped_full: 0,
         };
+        buffer.prune_acknowledged_segments();
         buffer.normalise_cursor();
         buffer.save_meta()?;
         Ok(buffer)
@@ -196,20 +200,26 @@ impl DiskBuffer {
         }
         if self.writer.is_none()
             && let Some(tail) = self.segments.back()
+            && tail.id >= self.meta.cursor.segment
         {
-            // Reopened buffer: keep appending to the newest segment.
+            // Reopened buffer: keep appending to the newest live segment.
             let file = OpenOptions::new()
                 .append(true)
                 .open(segment_path(&self.dir, tail.id))?;
             self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
         }
-        let mut synced = self.segments.back().map(|t| (t.id, t.len, t.starts.len()));
+        let mut synced = self
+            .segments
+            .back()
+            .filter(|t| t.id >= self.meta.cursor.segment)
+            .map(|t| (t.id, t.len, t.starts.len()));
         let write_result: io::Result<()> = (|| {
             for line in lines {
                 let payload = line.as_ref();
                 let len = payload.len() as u32;
                 let tail_full = self.segments.back().is_none_or(|s| {
-                    s.len > 0 && s.len + HEADER + u64::from(len) > self.segment_max
+                    s.id < self.meta.cursor.segment
+                        || (s.len > 0 && s.len + HEADER + u64::from(len) > self.segment_max)
                 });
                 if tail_full {
                     self.roll()?;
@@ -244,7 +254,8 @@ impl DiskBuffer {
             }
             return Err(e);
         }
-        self.enforce_cap()
+        self.enforce_cap();
+        Ok(())
     }
 
     fn sync_writer(&mut self) -> io::Result<()> {
@@ -258,10 +269,9 @@ impl DiskBuffer {
     /// Start a new segment for appends.
     fn roll(&mut self) -> io::Result<()> {
         self.sync_writer()?;
-        let id = self
-            .segments
-            .back()
-            .map_or(self.meta.cursor.segment, |s| s.id + 1);
+        let id = self.segments.back().map_or(self.meta.cursor.segment, |s| {
+            s.id.saturating_add(1).max(self.meta.cursor.segment)
+        });
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -276,9 +286,21 @@ impl DiskBuffer {
         Ok(())
     }
 
-    fn enforce_cap(&mut self) -> io::Result<()> {
+    fn enforce_cap(&mut self) {
         let mut changed = false;
         while self.bytes() > self.max_bytes && self.segments.len() > 1 {
+            let Some(oldest) = self.segments.front() else {
+                break;
+            };
+            let id = oldest.id;
+            match fs::remove_file(segment_path(&self.dir, id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    log::warn!("disk buffer: cannot remove oldest segment {id:016x}: {e}");
+                    break;
+                }
+            }
             let Some(oldest) = self.segments.pop_front() else {
                 break;
             };
@@ -287,41 +309,65 @@ impl DiskBuffer {
                 std::cmp::Ordering::Equal => oldest.records_from(self.meta.cursor.offset),
                 std::cmp::Ordering::Greater => oldest.starts.len() as u64,
             };
-            self.dropped_full += unacked;
-            fs::remove_file(segment_path(&self.dir, oldest.id))?;
-            log::warn!("disk buffer full: dropped {unacked} unsent events");
+            if unacked > 0 {
+                self.dropped_full += unacked;
+                log::warn!("disk buffer full: dropped {unacked} unsent events");
+            }
             changed = true;
         }
         if changed {
             self.normalise_cursor();
-            self.save_meta()?;
+            if let Err(e) = self.save_meta() {
+                log::warn!("disk buffer: cannot save metadata after dropping oldest segments: {e}");
+            }
         }
-        Ok(())
+    }
+
+    /// Remove closed segments strictly before the committed cursor. A transient deletion failure
+    /// leaves the segment tracked so a later ack, cap check or restart can retry without leaking
+    /// the file on disk.
+    fn prune_acknowledged_segments(&mut self) {
+        while let Some(oldest) = self.segments.front() {
+            if oldest.id >= self.meta.cursor.segment {
+                break;
+            }
+            let id = oldest.id;
+            match fs::remove_file(segment_path(&self.dir, id)) {
+                Ok(()) => {
+                    self.segments.pop_front();
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.segments.pop_front();
+                }
+                Err(e) => {
+                    log::warn!("disk buffer: cannot remove acknowledged segment {id:016x}: {e}");
+                    break;
+                }
+            }
+        }
     }
 
     /// Keep the cursor inside the existing segments and drop an in-flight batch whose records
     /// are gone.
     fn normalise_cursor(&mut self) {
-        let Some(first) = self.segments.front() else {
-            // Empty buffer: the next segment starts at the cursor's segment id or later.
+        let Some(first_live) = self
+            .segments
+            .iter()
+            .find(|s| s.id >= self.meta.cursor.segment)
+        else {
+            // No live segments at or past the cursor: the next roll starts at `cursor.segment`.
             self.meta.inflight = None;
             self.meta.cursor.offset = 0;
             return;
         };
-        if self.meta.cursor.segment < first.id {
+        if self.meta.cursor.segment < first_live.id {
             self.meta.cursor = Position {
-                segment: first.id,
+                segment: first_live.id,
                 offset: 0,
             };
             self.meta.inflight = None;
-        }
-        if let Some(seg) = self
-            .segments
-            .iter()
-            .find(|s| s.id == self.meta.cursor.segment)
-            && self.meta.cursor.offset > seg.len
-        {
-            self.meta.cursor.offset = seg.len;
+        } else if self.meta.cursor.offset > first_live.len {
+            self.meta.cursor.offset = first_live.len;
             self.meta.inflight = None;
         }
         if let Some(inflight) = &self.meta.inflight {
@@ -570,15 +616,7 @@ impl DiskBuffer {
             self.meta = prev;
             return Err(e);
         }
-        while self
-            .segments
-            .front()
-            .is_some_and(|s| s.id < self.meta.cursor.segment)
-        {
-            if let Some(seg) = self.segments.pop_front() {
-                fs::remove_file(segment_path(&self.dir, seg.id))?;
-            }
-        }
+        self.prune_acknowledged_segments();
         Ok(())
     }
 }
@@ -588,7 +626,13 @@ impl DiskBuffer {
 fn scan_segment(dir: &Path, id: u64, newest: bool) -> io::Result<Segment> {
     let path = segment_path(dir, id);
     let file = File::open(&path)?;
-    let file_len = file.metadata()?.len();
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!(
+            "disk buffer segment {id:016x} is not a regular file"
+        )));
+    }
+    let file_len = meta.len();
     let mut reader = io::BufReader::new(file);
     let mut starts = Vec::new();
     let mut offset = 0u64;
@@ -1040,5 +1084,130 @@ pub(crate) mod tests {
         buf.ack(&id).expect("ack ok");
         assert!(buf.meta.inflight.is_none());
         assert_eq!(buf.pending_records(), 0);
+    }
+
+    #[test]
+    fn open_prunes_already_acknowledged_segments_and_ignores_uppercase_names() {
+        let dir = TempDir::new("prune-open");
+        // 1 MiB cap -> 64 KiB segments so two 40 KiB records span segments 0 and 1.
+        let big = vec![b'a'; 40 * 1024];
+        {
+            let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+            buf.append(&[&big, &big]).expect("append two segments");
+            let (id, _) = take_batch(&mut buf, 1);
+            buf.ack(&id).expect("ack segment 0");
+            assert_eq!(buf.meta.cursor.segment, 1);
+        }
+        // Simulate a leftover acknowledged segment from a crash before unlink, plus a
+        // non-canonical uppercase segment filename that must be ignored.
+        let stale = segment_path(&dir.0, 0);
+        fs::write(&stale, b"stale").expect("write stale");
+        let upper = dir.0.join("000000000000000A.seg");
+        fs::write(&upper, b"not-canonical").expect("write upper");
+
+        let buf = DiskBuffer::open(&dir.0, 1 << 20).expect("reopen");
+        assert!(!stale.exists(), "acknowledged segment should be pruned");
+        assert!(upper.exists(), "non-canonical filename should be ignored");
+        assert_eq!(buf.segments.len(), 1);
+        assert_eq!(buf.segments[0].id, 1);
+        assert_eq!(buf.pending_records(), 1);
+        assert_eq!(buf.peek(10, u64::MAX).expect("peek").lines, vec![big]);
+    }
+
+    #[test]
+    fn open_with_cursor_ahead_of_stale_segment_resets_offset_and_appends_live() {
+        let dir = TempDir::new("cursor-ahead");
+        fs::create_dir_all(&dir.0).expect("mkdir");
+        // Stale segment 0 exists, while meta.json says cursor is already at segment 5.
+        let stale = segment_path(&dir.0, 0);
+        fs::write(&stale, b"").expect("write stale");
+        let meta = Meta {
+            nonce: "0123456789abcdef".into(),
+            cursor: Position {
+                segment: 5,
+                offset: 42,
+            },
+            inflight: None,
+        };
+        fs::write(dir.0.join(META), serde_json::to_vec(&meta).expect("json")).expect("write meta");
+
+        let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+        assert!(!stale.exists());
+        assert_eq!(
+            buf.meta.cursor,
+            Position {
+                segment: 5,
+                offset: 0
+            }
+        );
+        buf.append(&lines(0..2)).expect("append");
+        assert_eq!(buf.segments.len(), 1);
+        assert_eq!(buf.segments[0].id, 5);
+        assert_eq!(buf.peek(10, u64::MAX).expect("peek").lines, lines(0..2));
+    }
+
+    #[test]
+    fn ack_and_enforce_cap_tolerate_transient_segment_remove_failure() {
+        // Part 1: ack() still succeeds once meta.json commits, keeping an unremovable closed
+        // segment tracked until a subsequent ack/prune can delete it.
+        let dir = TempDir::new("ack-remove-fail");
+        let big = vec![b'b'; 40 * 1024];
+        let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+        buf.append(&[&big, &big, &big])
+            .expect("append three segments");
+        assert_eq!(buf.segments.len(), 3);
+
+        let (id0, _) = take_batch(&mut buf, 1);
+        let seg0 = segment_path(&dir.0, 0);
+        // Replace seg0 with a non-empty directory so fs::remove_file fails on all platforms.
+        fs::remove_file(&seg0).expect("rm seg0");
+        fs::create_dir(&seg0).expect("mkdir blocker");
+        fs::write(seg0.join("hold"), b"x").expect("hold");
+
+        buf.ack(&id0)
+            .expect("ack succeeds after meta.json is saved");
+        assert_eq!(buf.meta.cursor.segment, 1);
+        assert_eq!(
+            buf.segments.front().map(|s| s.id),
+            Some(0),
+            "failed deletion must stay tracked for retry"
+        );
+
+        // Once the file can be removed again, the next ack prunes both seg0 and seg1.
+        fs::remove_dir_all(&seg0).expect("clear blocker");
+        fs::write(&seg0, b"restored").expect("restore file");
+        let (id1, _) = take_batch(&mut buf, 1);
+        buf.ack(&id1).expect("ack seg1");
+        assert!(!seg0.exists());
+        assert!(!segment_path(&dir.0, 1).exists());
+        assert_eq!(buf.segments.len(), 1);
+        assert_eq!(buf.segments[0].id, 2);
+
+        // Part 2: enforce_cap() does not lose track of segments or miscount dropped_full when
+        // deleting the oldest segment fails transiently.
+        let cap_dir = TempDir::new("cap-remove-fail");
+        // 160 KiB cap -> 64 KiB segments; four 40 KiB records cross the cap on the 4th append.
+        let mut cap = DiskBuffer::open(&cap_dir.0, 160 * 1024).expect("open cap");
+        cap.append(&[&big, &big, &big]).expect("append 3");
+        assert_eq!(cap.segments.len(), 3);
+        assert_eq!(cap.dropped_full(), 0);
+
+        let cap_seg0 = segment_path(&cap_dir.0, 0);
+        fs::remove_file(&cap_seg0).expect("rm cap seg0");
+        fs::create_dir(&cap_seg0).expect("mkdir cap blocker");
+        fs::write(cap_seg0.join("hold"), b"x").expect("hold");
+
+        // The 4th record is durably appended even though deleting seg0 fails.
+        cap.append(&[&big]).expect("append 4 succeeds");
+        assert_eq!(cap.segments.front().map(|s| s.id), Some(0));
+        assert_eq!(cap.dropped_full(), 0, "unremoved segment was not dropped");
+
+        // Clearing the blocker lets the next append remove seg0 and count it accurately.
+        fs::remove_dir_all(&cap_seg0).expect("clear cap blocker");
+        fs::write(&cap_seg0, b"restored").expect("restore cap file");
+        cap.append(&[&big]).expect("append 5 prunes");
+        assert!(!cap_seg0.exists());
+        assert!(cap.dropped_full() >= 1);
+        assert!(cap.bytes() <= 160 * 1024);
     }
 }
