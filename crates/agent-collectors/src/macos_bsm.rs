@@ -9,6 +9,10 @@
 //! numeric ids and errors, so nothing depends on the time zone or the user database) and the
 //! XML is turned into `fields`. Event names and classes come from `/etc/security/audit_event`.
 //!
+//! Starting `praudit` can itself be audited. So that the collector neither feeds on its own
+//! records nor starts a process for every record of others, it runs `praudit` at most every
+//! half second unless there is a backlog, and leaves its own runs out.
+//!
 //! Framing, the event table and the XML conversion are portable and tested everywhere; the
 //! collector is macOS only.
 
@@ -32,6 +36,8 @@ const MAX_RECORD_STRING_BYTES: usize = 128 * 1024;
 const MAX_TOKENS: usize = 256;
 const MAX_ATTRS: usize = 64;
 const MAX_ARGS: usize = 1024;
+
+const PRAUDIT: &str = "/usr/sbin/praudit";
 
 const HEADER_TOKENS: [u8; 4] = [0x14, 0x15, 0x74, 0x79];
 const TRAILER_TOKEN: u8 = 0x13;
@@ -479,6 +485,17 @@ fn finish(record: &mut Option<Record>, table: &EventTable, filter: &EventFilter,
     });
 }
 
+/// Whether a record is one of `pids` starting `praudit`: the agent, or the process it became.
+pub fn starts_praudit(fields: &Map<String, Value>, pids: &[u32]) -> bool {
+    let pid = fields
+        .get("subject")
+        .and_then(|s| s.get("pid")?.as_str())
+        .and_then(parse_ascii_u32);
+    let path = fields.get("path").and_then(Value::as_array);
+    pid.is_some_and(|pid| pids.contains(&pid))
+        && path.is_some_and(|p| p.iter().any(|p| p.as_str() == Some(PRAUDIT)))
+}
+
 /// The trail auditd started after the one that started at `start` (the 14-digit prefix of a
 /// trail name, `20261021080000` in `20261021080000.20261021090000`), from a directory listing.
 /// Trails are named by start time, so this is the smallest later start.
@@ -521,12 +538,14 @@ mod collector {
 
     use serde_json::Value;
 
-    use super::{EventFilter, EventTable, frame_records, next_trail, parse_praudit, trail_start};
+    use super::{
+        EventFilter, EventTable, PRAUDIT, frame_records, next_trail, parse_praudit, starts_praudit,
+        trail_start,
+    };
     use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, FilePosition};
 
     pub const AUDIT_DIR: &str = "/var/audit";
     pub const AUDIT_EVENT: &str = "/etc/security/audit_event";
-    const PRAUDIT: &str = "/usr/sbin/praudit";
     /// Largest `/etc/security/audit_event` file read.
     const MAX_EVENT_FILE_BYTES: u64 = 4 * 1024 * 1024;
     /// Bytes of trail read per `praudit` run.
@@ -534,6 +553,8 @@ mod collector {
     /// Largest `praudit` output read for one chunk.
     const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
     const CHECK_INTERVAL: Duration = Duration::from_millis(500);
+    /// Least time between two runs of `praudit`, unless there is a backlog.
+    const RUN_INTERVAL: Duration = Duration::from_millis(500);
 
     #[derive(Debug)]
     struct Trail {
@@ -578,6 +599,10 @@ mod collector {
         trail: Option<Trail>,
         /// `current` moved on and the old trail has been read once more since.
         rotation_drained: bool,
+        run_interval: Duration,
+        next_run: Instant,
+        /// The process id of the last `praudit`.
+        praudit_pid: u32,
         buf: Vec<u8>,
     }
 
@@ -602,6 +627,9 @@ mod collector {
                 table: EventTable::default(),
                 trail: None,
                 rotation_drained: false,
+                run_interval: RUN_INTERVAL,
+                next_run: Instant::now(),
+                praudit_pid: 0,
                 buf: Vec::new(),
             }
         }
@@ -609,6 +637,12 @@ mod collector {
         #[cfg(test)]
         pub(super) fn with_praudit(mut self, praudit: PathBuf) -> Self {
             self.praudit = praudit;
+            self
+        }
+
+        #[cfg(test)]
+        pub(super) fn without_run_interval(mut self) -> Self {
+            self.run_interval = Duration::ZERO;
             self
         }
 
@@ -671,6 +705,8 @@ mod collector {
                     }
                 }
             }
+            // This chunk can only hold the record of the previous run.
+            let own_last = self.praudit_pid;
             let (table, filter) = (&self.table, &self.filter);
             let frames = frame_records(&self.buf[..filled], max_events.max(1), |event| {
                 table.keeps(event, filter)
@@ -685,8 +721,16 @@ mod collector {
             // Convert before advancing the trail offset so a transient `praudit` failure
             // retries the same records instead of permanently skipping them.
             let xml = if frames.records > 0 {
-                match run_praudit(&self.praudit, &frames.data) {
-                    Ok(xml) => Some(xml),
+                match run_praudit(&self.praudit, &frames.data, &mut self.praudit_pid) {
+                    Ok(xml) => {
+                        // More is waiting if the read or the batch was full.
+                        let backlog = filled == self.buf.len() || frames.records >= max_events;
+                        self.next_run = Instant::now();
+                        if !backlog {
+                            self.next_run += self.run_interval;
+                        }
+                        Some(xml)
+                    }
                     Err(e) => {
                         let _ = trail.file.seek(SeekFrom::Start(trail.offset));
                         return Err(e);
@@ -702,6 +746,7 @@ mod collector {
             let Some(xml) = xml else {
                 return Ok(frames.consumed > 0);
             };
+            let own = [std::process::id(), own_last];
             let parsed = parse_praudit(&xml, &self.table, &self.filter);
             if parsed.errors > 0 {
                 log::warn!(
@@ -712,6 +757,9 @@ mod collector {
             }
             let path = Value::String(trail.path.display().to_string());
             for record in parsed.records {
+                if starts_praudit(&record.fields, &own) {
+                    continue;
+                }
                 let mut event = self.template.event(record.ts_us, None, record.fields);
                 event.attrs.insert("path".into(), path.clone());
                 if record.truncated {
@@ -738,7 +786,7 @@ mod collector {
     }
 
     /// `praudit -x -r` over `data`, fed on stdin.
-    fn run_praudit(praudit: &Path, data: &[u8]) -> Result<String, CollectorError> {
+    fn run_praudit(praudit: &Path, data: &[u8], pid: &mut u32) -> Result<String, CollectorError> {
         let mut child = Command::new(praudit)
             .args(["-x", "-r"])
             .stdin(Stdio::piped())
@@ -746,6 +794,7 @@ mod collector {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| CollectorError(format!("cannot start {}: {e}", praudit.display())))?;
+        *pid = child.id();
         let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
@@ -828,6 +877,15 @@ mod collector {
             let deadline = Instant::now() + wait;
             let mut events = Vec::new();
             loop {
+                let now = Instant::now();
+                if now < self.next_run {
+                    thread::sleep(
+                        (self.next_run - now).min(deadline.saturating_duration_since(now)),
+                    );
+                    if Instant::now() < self.next_run {
+                        break;
+                    }
+                }
                 let progressed = self.read(max_events, &mut events)?;
                 if !events.is_empty() {
                     self.rotation_drained = false;

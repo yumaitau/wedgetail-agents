@@ -292,7 +292,9 @@ the agent was stopped are not skipped), up to the current one.
 Records are framed from the binary trail by the agent (header and trailer tokens), so a
 half-written record is never sent and garbage is skipped to the next valid record; each
 chunk of up to 512 KiB is converted with `/usr/sbin/praudit -x -r` (XML, numeric form, so
-times and ids do not depend on the time zone or the user database). Event names and
+times and ids do not depend on the time zone or the user database), at most twice a second
+unless there is a backlog. The agent's own runs of `praudit`, which a rule with the `pc` class
+would otherwise report without end, are left out. Event names and
 classes come from `/etc/security/audit_event`; events not in one of the four classes are
 dropped by the agent before `praudit` runs (the event number is in the binary header).
 

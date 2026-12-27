@@ -369,15 +369,37 @@ fn dropped_tokens_and_args_do_not_corrupt_kept_tokens_or_leak_env_values() {
     assert_eq!(kept[MAX_ARGS - 1], format!("a{}", MAX_ARGS - 1));
 }
 
+/// The agent starting `praudit` must not become an event whose conversion starts it again.
+#[test]
+fn own_runs_of_praudit_are_recognised() {
+    let start = |pid: &str, path: &str| {
+        let Value::Object(fields) = json!({
+            "event": "AUE_POSIX_SPAWN",
+            "path": [path, path],
+            "subject": {"uid": "0", "pid": pid}
+        }) else {
+            unreachable!()
+        };
+        fields
+    };
+    assert!(starts_praudit(&start("812", PRAUDIT), &[812, 0]));
+    assert!(starts_praudit(&start("813", PRAUDIT), &[812, 813]));
+    // Someone else's, or the agent starting something else, is kept.
+    assert!(!starts_praudit(&start("900", PRAUDIT), &[812, 813]));
+    assert!(!starts_praudit(&start("812", "/usr/bin/log"), &[812, 813]));
+    assert!(!starts_praudit(&Map::new(), &[812, 0]));
+}
+
 /// Runs the real `praudit` and, through the collector, a trail directory with rotation.
 #[cfg(target_os = "macos")]
 mod os_tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::io::Write;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::time::Duration;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::{Checkpoint, Collector, EventTemplate};
@@ -465,7 +487,10 @@ mod os_tests {
         link(&dir, "20261021080000.not_terminated");
 
         let template = EventTemplate::new("macos-audit.trail", "macos.bsm", None, &BTreeMap::new());
-        let new = || BsmTrail::with_paths(template.clone(), preset(), dir.clone(), events.clone());
+        let new = || {
+            BsmTrail::with_paths(template.clone(), preset(), dir.clone(), events.clone())
+                .without_run_interval()
+        };
         // No checkpoint: starts at the end, so the two existing records are not sent.
         let mut c = new();
         c.start(None).expect("start");
@@ -520,6 +545,84 @@ mod os_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The real `praudit`, noting each run in `runs`.
+    fn counting_praudit(dir: &Path) -> (PathBuf, impl Fn() -> usize + use<>) {
+        use std::os::unix::fs::PermissionsExt;
+        let (script, runs) = (dir.join("praudit"), dir.join("runs"));
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho >> '{}'\nexec /usr/sbin/praudit \"$@\"\n",
+                runs.display()
+            ),
+        )
+        .expect("script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let count = move || fs::read_to_string(&runs).map_or(0, |t| t.lines().count());
+        (script, count)
+    }
+
+    /// One process per audit record would cost more than the auditing itself.
+    #[test]
+    fn a_steady_trickle_of_records_is_converted_in_batches() {
+        let dir = std::env::temp_dir().join(format!("wt-bsm-trickle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let events = dir.join("audit_event");
+        fs::write(&events, AUDIT_EVENT).expect("events");
+        let trail = dir.join("20261021080000.not_terminated");
+        append(&trail, &records(0..1));
+        link(&dir, "20261021080000.not_terminated");
+        let (praudit, runs) = counting_praudit(&dir);
+        let template = EventTemplate::new("macos-audit.trail", "macos.bsm", None, &BTreeMap::new());
+        let mut c =
+            BsmTrail::with_paths(template, preset(), dir.clone(), events).with_praudit(praudit);
+        c.start(None).expect("start");
+
+        let writer = {
+            let (trail, record) = (trail.clone(), records(2..3));
+            thread::spawn(move || {
+                for _ in 0..60 {
+                    append(&trail, &record);
+                    thread::sleep(Duration::from_millis(25));
+                }
+            })
+        };
+        let mut got = 0;
+        let started = Instant::now();
+        while got < 60 && started.elapsed() < Duration::from_secs(20) {
+            got += c
+                .poll(100, Duration::from_millis(200))
+                .expect("poll")
+                .events
+                .len();
+        }
+        writer.join().expect("join");
+        assert_eq!(got, 60, "every record arrives");
+        // At most one every half second, however long this took on a busy machine.
+        let most = usize::try_from(started.elapsed().as_millis() / 500).expect("small") + 2;
+        assert!(runs() <= most, "{} runs, at most {most}", runs());
+        assert!(most < 60, "too slow to tell");
+
+        // A backlog is not held up: 300 records, 10 at a time.
+        let before = started.elapsed();
+        for _ in 0..30 {
+            append(&trail, &records(2..3).repeat(10));
+        }
+        let mut got = 0;
+        while got < 300 && started.elapsed() - before < Duration::from_secs(20) {
+            got += c
+                .poll(10, Duration::from_millis(200))
+                .expect("poll")
+                .events
+                .len();
+        }
+        let took = started.elapsed() - before;
+        assert_eq!(got, 300);
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn praudit_failure_does_not_skip_records() {
         let dir = std::env::temp_dir().join(format!("wt-bsm-retry-{}", std::process::id()));
@@ -533,14 +636,15 @@ mod os_tests {
 
         let template = EventTemplate::new("macos-audit.trail", "macos.bsm", None, &BTreeMap::new());
         let mut c = BsmTrail::with_paths(template.clone(), preset(), dir.clone(), events.clone())
-            .with_praudit(dir.join("missing-praudit"));
+            .with_praudit(dir.join("missing-praudit"))
+            .without_run_interval();
         c.start(None).expect("start");
         append(&first, &records(2..4));
         // praudit cannot be spawned: error returned and the trail offset must not advance.
         assert!(c.poll(100, Duration::from_millis(50)).is_err());
 
         // praudit exits without producing any XML: still an error and the offset stays put.
-        c = c.with_praudit(std::path::PathBuf::from("/usr/bin/false"));
+        c = c.with_praudit(PathBuf::from("/usr/bin/false"));
         let err = c
             .poll(100, Duration::from_millis(50))
             .expect_err("empty praudit output");
@@ -548,7 +652,7 @@ mod os_tests {
 
         // Switching back to the real praudit (retaining the same trail handle and offset)
         // reads the exact same records without skipping them.
-        c = c.with_praudit(std::path::PathBuf::from("/usr/sbin/praudit"));
+        c = c.with_praudit(PathBuf::from("/usr/sbin/praudit"));
         let (ids, _) = drain(&mut c);
         assert_eq!(ids, [45028, 32800]);
         let _ = fs::remove_dir_all(&dir);
