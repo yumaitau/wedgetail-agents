@@ -2,9 +2,9 @@
 
 Ansible role for the Wedgetail host agent on Linux: installs the `.deb` or `.rpm`, writes
 `agent.toml` and `rules.d`, enrols the host once and runs the systemd service. It can also
-remove the agent. Tested in CI on Ubuntu 24.04 (install from a release URL and from a file on
-the controller, enrolment against a mock endpoint, idempotency, purge) and linted with
-`ansible-lint` (production profile).
+remove the agent. Linted in CI with `ansible-lint` (production profile), with an end-to-end
+Ubuntu 24.04 test script in `.github/scripts/ansible-e2e.sh` (install from a release URL and
+from a file on the controller, enrolment against a mock endpoint, idempotency, purge).
 
 Supported: Debian and Ubuntu (apt), RHEL, Rocky, Alma and other RHEL-family hosts (dnf), on
 x86_64 and aarch64, with systemd. Ansible 2.15 or later on the controller. Only
@@ -154,10 +154,9 @@ to `/etc/systemd/system/wedgetail-agent.service.d/`.
 
 ## Tests
 
-`.github/scripts/ansible-e2e.sh` (the `ansible` CI job) runs `tests/test.yml` against the
-runner itself with the package built in the same workflow: a package with the wrong SHA-256
-is refused, then install from a local "release" URL, enrolment against the mock ingest
-endpoint (`.github/scripts/mock-ingest.py`), `wedgetail-agent status` and the service
-checked, two more runs with `changed=0` (release URL and controller file), then
-`state: absent` with purge, twice. The RHEL (dnf) path and cosign verification are not run
-in CI.
+CI runs `ansible-lint` (production profile) in the `ansible` job. `.github/scripts/ansible-e2e.sh`
+runs `tests/test.yml` against an Ubuntu 24.04 host with a locally built package: a package with the
+wrong SHA-256 is refused, then install from a local "release" URL, enrolment against the mock
+ingest endpoint (`.github/scripts/mock-ingest.py`), `wedgetail-agent status` and the service
+checked, two more runs with `changed=0` (release URL and controller file), then `state: absent`
+with purge, twice. The RHEL (dnf) path and cosign verification are not run automatically.

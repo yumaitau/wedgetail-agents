@@ -161,7 +161,7 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # The role end-to-end test runs nightly only: .github/workflows/e2e-nightly.yml
+  # Full end-to-end role checks are in .github/scripts/ansible-e2e.sh.
   ansible:
     name: ansible (role, ubuntu 24.04)
     runs-on: ubuntu-24.04
@@ -245,8 +245,8 @@ jobs:
           Start-Sleep -Seconds 3
           if ((Get-Service WedgetailAgent).Status -ne 'Running') { throw "service stopped after an invalid reload" }
           if (-not (Select-String -Path "$env:ProgramData\Wedgetail\state\agent.log" -Pattern 'keeping the running configuration' -Quiet)) { throw "invalid reload not logged" }
-      # The presets and MSI properties end-to-end tests run nightly only:
-      # .github/workflows/e2e-nightly.yml
+      # Full presets and MSI property checks are in .github/scripts/windows-e2e.ps1
+      # and .github/scripts/windows-msi-properties.ps1.
       - name: Agent log
         if: always()
         shell: pwsh

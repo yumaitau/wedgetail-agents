@@ -391,10 +391,11 @@ All token values are strings exactly as `praudit -r` prints them (numbers in dec
   a restart the agent starts `log stream` first, then reads the gap with
   `log show --start <checkpoint - 2 s>`, and drops every event whose hash it has already
   sent (the hash covers `machTimestamp`, thread, trace and process ids and the message, which
-  are identical in `log show` and `log stream`). Nothing is pruned while the catch-up read
-  runs, so events that both reads return are sent once. The catch-up covers at most 24 hours
-  of downtime. Tested in `crates/agent-collectors/src/macos_unified.rs`, including against the
-  real `log` on macOS.
+  are identical in `log show` and `log stream`). Catch-up de-duplication stays active through
+  a short post-`log show` grace window so delayed `log stream` flushes are not duplicated,
+  while still pruning expired hashes first if a burst reaches the 50,000-entry safety cap.
+  The catch-up covers at most 24 hours of downtime. Tested in
+  `crates/agent-collectors/src/macos_unified.rs`, including against the real `log` on macOS.
 - **`macos-audit.trail`.** The checkpoint is the trail file identity (device and inode) and
   the byte offset after the last whole record. After a restart the agent finds the file by
   identity even if auditd renamed it on rotation, reads the rest of it, then every later
