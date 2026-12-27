@@ -160,8 +160,9 @@ enum Token<'a> {
     Word(&'a str),
 }
 
-/// Split `key=value key2="quoted value" key3='nested msg'` into tokens. Quotes do not
-/// escape: auditd hex-encodes any value that would need it.
+/// Split `key=value key2="quoted value" msg='nested message'` into tokens. Quotes do not
+/// escape: auditd hex-encodes any value with a `"` in it. It does not for `'`, so a value
+/// inside `msg='...'` may hold one, and the message ends at the last.
 fn tokens(s: &str) -> impl Iterator<Item = Token<'_>> {
     let mut rest = s;
     std::iter::from_fn(move || {
@@ -182,7 +183,12 @@ fn tokens(s: &str) -> impl Iterator<Item = Token<'_>> {
         let (value, r) = match quote {
             Some(q) => {
                 let inner = &after[1..];
-                match inner.find(q) {
+                let end = if key == "msg" && q == '\'' {
+                    inner.rfind(q)
+                } else {
+                    inner.find(q)
+                };
+                match end {
                     Some(end) => (&inner[..end], &inner[end + 1..]),
                     // Unterminated: take the rest.
                     None => (inner, ""),
@@ -513,6 +519,24 @@ mod tests {
         // USER_CMD cmd is hex.
         let r = parse_record("type=USER_CMD msg=audit(1.0:3): pid=1 msg='cwd=\"/root\" cmd=6C73202D6C61 terminal=pts/0 res=success'").expect("r");
         assert_eq!(r.fields["cmd"], "ls -la");
+    }
+
+    /// auditd encodes a value with a double quote, space or control character in it, but not
+    /// one with a single quote, so whoever picks the user name could end the message early.
+    #[test]
+    fn a_single_quote_in_a_value_does_not_end_the_message() {
+        for (tail, enriched) in [("", false), ("\u{1d}UID=\"root\" AUID=\"unset\"", true)] {
+            let r = parse_record(&format!(
+                "type=USER_AUTH msg=audit(1792569600.500:4571): pid=2001 uid=0 msg='op=PAM:authentication acct=\"x'y'\" exe=\"/usr/sbin/sshd\" addr=203.0.113.50 terminal=ssh res=failed'{tail}"
+            ))
+            .expect("record");
+            assert!(r.user_space);
+            assert_eq!(r.fields["acct"], "x'y'");
+            assert_eq!(r.fields["exe"], "/usr/sbin/sshd");
+            assert_eq!(r.fields["addr"], "203.0.113.50");
+            assert_eq!(r.fields["res"], "failed");
+            assert_eq!(r.fields.contains_key("UID"), enriched);
+        }
     }
 
     #[test]
