@@ -1,7 +1,9 @@
 //! systemd journal, read through `journalctl -o json --follow`.
 //!
 //! The checkpoint is the journal cursor of the last event; a restart passes it to
-//! `--after-cursor`. Parsing is portable so it is tested on every OS; the collector itself is
+//! `--after-cursor`. Until a rule has had an event it is the time the rule started, written as
+//! a cursor holding only that, so the first event is not missed if it comes during a restart.
+//! Parsing is portable so it is tested on every OS; the collector itself is
 //! Linux only.
 
 use serde_json::{Map, Value};
@@ -143,13 +145,34 @@ pub fn is_cursor_error(message: &str) -> bool {
     message.to_ascii_lowercase().contains("cursor")
 }
 
+/// A cursor for a moment rather than an entry. journald's own cursors have several fields;
+/// it accepts one with only `t`, the time in hexadecimal microseconds.
+pub fn time_cursor(us: u64) -> String {
+    format!("t={us:x}")
+}
+
+/// The time in a [`time_cursor`]; `None` for the cursor of an entry.
+fn cursor_time(cursor: &str) -> Option<u64> {
+    u64::from_str_radix(cursor.strip_prefix("t=")?, 16).ok()
+}
+
 /// Pick the starting cursor for `journalctl`, dropping invalid checkpoints or a cursor that
 /// `journalctl` already rejected so the collector recovers to live entries instead of looping.
 pub fn select_start_cursor(
     checkpoint: Option<Checkpoint>,
     rejected_cursor: Option<&str>,
+    now_us: u64,
 ) -> (Option<String>, Option<&'static str>) {
     match checkpoint {
+        // journalctl would hold back every entry until the clock got there.
+        Some(Checkpoint::Journald { cursor })
+            if cursor_time(&cursor).is_some_and(|t| t > now_us) =>
+        {
+            (
+                None,
+                Some("the clock was set back; starting from live journal entries"),
+            )
+        }
         Some(Checkpoint::Journald { cursor }) if !is_valid_cursor(&cursor) => (
             None,
             Some("ignoring invalid journal cursor checkpoint; starting from live entries"),
@@ -180,7 +203,11 @@ pub fn journalctl_args(
         format!("--output-fields={}", FIELDS.join(",")),
     ];
     match cursor {
-        Some(c) => args.push(format!("--after-cursor={c}")),
+        // The entry at a time cursor has not been sent, unlike that of an entry's own cursor.
+        Some(c) if cursor_time(c).is_some() => {
+            args.extend([format!("--cursor={c}"), "--no-tail".to_owned()]);
+        }
+        Some(c) => args.extend([format!("--after-cursor={c}"), "--no-tail".to_owned()]),
         None => args.push("--lines=0".to_owned()),
     }
     // A single level keeps it and every more severe one.
@@ -203,9 +230,12 @@ mod collector {
 
     use super::{
         is_cursor_error, journalctl_args, parse_cut_line, parse_line, select_start_cursor,
+        time_cursor,
     };
     use crate::subprocess::LineProcess;
-    use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES};
+    use crate::{
+        Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES, time,
+    };
 
     pub(super) fn journalctl_bin() -> &'static str {
         agent_config::linux::journalctl_path(&|p| Path::new(p).exists())
@@ -247,21 +277,22 @@ mod collector {
         }
 
         fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
+            let now_us = time::now_us();
             let (cursor, warning) =
-                select_start_cursor(checkpoint, self.rejected_cursor.as_deref());
+                select_start_cursor(checkpoint, self.rejected_cursor.as_deref(), now_us);
             if let Some(msg) = warning {
                 log::warn!("{}: {msg}", self.template.rule_id);
             }
-            self.cursor = cursor;
-            self.resumed_with_cursor = self.cursor.clone();
             self.process = None;
             let mut command = Command::new(journalctl_bin());
             command.args(journalctl_args(
-                self.cursor.as_deref(),
+                cursor.as_deref(),
                 &self.matches,
                 self.priority_max,
             ));
             self.process = Some(LineProcess::spawn(command)?);
+            self.resumed_with_cursor = cursor.clone();
+            self.cursor = Some(cursor.unwrap_or_else(|| time_cursor(now_us)));
             Ok(())
         }
 
@@ -316,13 +347,10 @@ mod collector {
                 }
                 events.push(event);
             }
-            let checkpoint = if events.is_empty() {
-                None
-            } else {
-                self.cursor
-                    .clone()
-                    .map(|cursor| Checkpoint::Journald { cursor })
-            };
+            let checkpoint = self
+                .cursor
+                .clone()
+                .map(|cursor| Checkpoint::Journald { cursor });
             Ok(Batch { events, checkpoint })
         }
     }
@@ -331,6 +359,8 @@ mod collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOW: u64 = 1_792_569_600_000_000;
 
     #[test]
     fn parses_entry_and_keeps_contract_fields() {
@@ -448,7 +478,14 @@ mod tests {
             args.last().map(String::as_str),
             Some("_SYSTEMD_UNIT=ssh.service")
         );
+        // `--follow` alone shows only the last 10 entries.
+        assert!(args.contains(&"--no-tail".to_owned()));
+        // The first entry after a time has not been sent yet, so it is not skipped.
+        let args = journalctl_args(Some("t=65e5a3c8f2a40"), &[], None);
+        assert!(args.contains(&"--cursor=t=65e5a3c8f2a40".to_owned()));
+        assert!(!args.iter().any(|a| a.starts_with("--after-cursor")));
         let args = journalctl_args(None, &[], None);
+        assert!(!args.contains(&"--no-tail".to_owned()));
         assert!(args.contains(&"--lines=0".to_owned()));
         assert!(!args.iter().any(|a| a.starts_with("--priority")));
         assert!(args.contains(&"--output=json".to_owned()));
@@ -476,19 +513,33 @@ mod tests {
         let bad = Checkpoint::Journald {
             cursor: "bad\ncursor".into(),
         };
-        let (cur, warn) = select_start_cursor(Some(bad), None);
+        let (cur, warn) = select_start_cursor(Some(bad), None, NOW);
         assert_eq!(cur, None);
         assert!(warn.is_some());
+
+        // A time is used only while it is in the past.
+        let since = |us| Checkpoint::Journald {
+            cursor: time_cursor(us),
+        };
+        assert!(is_valid_cursor(&time_cursor(NOW)));
+        assert_eq!(
+            select_start_cursor(Some(since(NOW - 1)), None, NOW),
+            (Some(time_cursor(NOW - 1)), None)
+        );
+        let (cur, warn) = select_start_cursor(Some(since(NOW + 1)), None, NOW);
+        assert_eq!(cur, None);
+        assert!(warn.is_some());
+        assert_eq!(cursor_time("s=abc;i=1f;b=2;m=3;t=4;x=5"), None);
 
         // A syntactically valid cursor that journalctl previously rejected falls back to live.
         let rejected = Checkpoint::Journald {
             cursor: "s=bad;i=zzz".into(),
         };
         assert_eq!(
-            select_start_cursor(Some(rejected.clone()), None),
+            select_start_cursor(Some(rejected.clone()), None, NOW),
             (Some("s=bad;i=zzz".into()), None)
         );
-        let (cur, warn) = select_start_cursor(Some(rejected), Some("s=bad;i=zzz"));
+        let (cur, warn) = select_start_cursor(Some(rejected), Some("s=bad;i=zzz"), NOW);
         assert_eq!(cur, None);
         assert!(warn.is_some());
     }
@@ -558,11 +609,43 @@ mod os_tests {
         assert_eq!(got, ["one"]);
         drop(c);
 
-        send(&ident, "two");
+        // More than the 10 entries `journalctl --follow` shows by default.
+        let missed: Vec<String> = (0..15).map(|i| format!("while stopped {i}")).collect();
+        for m in &missed {
+            send(&ident, m);
+        }
         let mut c = Journald::new(template, matches, None);
         c.start(cp).expect("restart");
-        let (got, _) = collect(&mut c, 2, 5);
-        assert_eq!(got, ["two"]);
+        let (got, _) = collect(&mut c, missed.len() + 1, 5);
+        assert_eq!(got, missed);
+    }
+
+    /// The first event of a rule may come while the agent is stopped.
+    #[test]
+    fn a_rule_without_events_yet_resumes_from_when_it_started() {
+        if !journal_readable() {
+            eprintln!("journal not readable here; skipping");
+            return;
+        }
+        let ident = format!("wt-quiet-{}", std::process::id());
+        let template = EventTemplate::new("j", "journald", None, &BTreeMap::new());
+        let matches = vec![format!("SYSLOG_IDENTIFIER={ident}")];
+        send(&ident, "before the rule");
+        std::thread::sleep(Duration::from_secs(1));
+        let mut c = Journald::new(template.clone(), matches.clone(), None);
+        c.start(None).expect("start");
+        let batch = c.poll(100, Duration::from_millis(500)).expect("poll");
+        assert!(batch.events.is_empty());
+        let cp = batch.checkpoint;
+        assert!(cp.is_some());
+        drop(c);
+
+        send(&ident, "first");
+        send(&ident, "second");
+        let mut c = Journald::new(template, matches, None);
+        c.start(cp).expect("restart");
+        let (got, _) = collect(&mut c, 3, 5);
+        assert_eq!(got, ["first", "second"]);
     }
 
     #[test]

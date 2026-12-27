@@ -3,7 +3,9 @@
 //! `log stream` cannot start in the past, so the checkpoint is the newest event time sent plus
 //! hashes of the events in a short window before it. On restart the collector starts the
 //! stream first, then catches up with `log show --start <checkpoint - overlap>`, and drops
-//! events whose hash it has already seen. The catch-up is capped at [`MAX_CATCH_UP_US`].
+//! events whose hash it has already seen. The catch-up is capped at [`MAX_CATCH_UP_US`]. While
+//! nothing matches, the checkpoint still moves forward every [`IDLE_CHECKPOINT`], so after a
+//! restart a rule that seldom matches reads the outage and not the days before it.
 //!
 //! Parsing and de-duplication are portable and tested everywhere; the collector is macOS only.
 
@@ -18,8 +20,12 @@ use crate::{Checkpoint, MAX_LINE_BYTES, time};
 
 /// Window before the newest event in which hashes are kept for de-duplication.
 pub const OVERLAP_US: u64 = 2_000_000;
-/// Longest outage the catch-up read covers.
+/// Longest outage the catch-up read covers; of a longer one, the end.
 pub const MAX_CATCH_UP_US: u64 = 24 * 3600 * 1_000_000;
+/// How often the checkpoint moves forward while no event matches.
+pub const IDLE_CHECKPOINT: Duration = Duration::from_secs(300);
+/// How far behind the present an idle checkpoint stays, for events still on their way.
+const IDLE_LAG_US: u64 = 30_000_000;
 /// Cap on remembered hashes, so a burst during catch-up cannot grow memory without bound.
 const MAX_SEEN: usize = 50_000;
 /// Cap on hashes saved in a checkpoint.
@@ -168,11 +174,21 @@ impl Dedupe {
         d
     }
 
-    /// Where a catch-up read should start, or `None` if there is nothing to catch up (no
-    /// checkpoint, or it is older than [`MAX_CATCH_UP_US`]).
+    /// Where a catch-up read should start, at most [`MAX_CATCH_UP_US`] ago, or `None` without
+    /// a checkpoint.
     pub fn catch_up_from(&self, now_us: u64) -> Option<u64> {
-        (self.watermark_us > 0 && now_us.saturating_sub(self.watermark_us) <= MAX_CATCH_UP_US)
-            .then_some(self.resume_from_us)
+        (self.watermark_us > 0).then(|| {
+            self.resume_from_us
+                .max(now_us.saturating_sub(MAX_CATCH_UP_US))
+        })
+    }
+
+    /// Nothing is waiting to be read: everything up to shortly before `now_us` has been seen.
+    /// `started_us` is when the stream started; what came before is not this rule's.
+    pub fn advance_while_idle(&mut self, now_us: u64, started_us: u64) {
+        let seen_to = now_us.saturating_sub(IDLE_LAG_US).max(started_us);
+        self.watermark_us = self.watermark_us.max(seen_to);
+        self.prune();
     }
 
     /// Whether to send this entry.
@@ -262,7 +278,10 @@ mod collector {
 
     use agent_config::LogLevel;
 
-    use super::{Dedupe, log_show_start, parse_line, should_finish_catch_up, show_level_flags};
+    use super::{
+        Dedupe, IDLE_CHECKPOINT, log_show_start, parse_line, should_finish_catch_up,
+        show_level_flags,
+    };
     use crate::subprocess::{LineProcess, MAX_JSON_LINE_BYTES};
     use crate::{
         Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES, time,
@@ -282,6 +301,8 @@ mod collector {
         stream: Option<LineProcess>,
         catch_up: Option<LineProcess>,
         catch_up_ended: Option<Instant>,
+        started_us: u64,
+        next_idle_checkpoint: Instant,
     }
 
     impl UnifiedLog {
@@ -294,6 +315,8 @@ mod collector {
                 stream: None,
                 catch_up: None,
                 catch_up_ended: None,
+                started_us: 0,
+                next_idle_checkpoint: Instant::now(),
             }
         }
 
@@ -317,6 +340,12 @@ mod collector {
             self.catch_up = None;
             self.catch_up_ended = None;
             self.dedupe = Dedupe::from_checkpoint(checkpoint.as_ref());
+            self.started_us = time::now_us();
+            // Without a checkpoint, save one as soon as the stream runs.
+            self.next_idle_checkpoint = Instant::now();
+            if checkpoint.is_some() {
+                self.next_idle_checkpoint += IDLE_CHECKPOINT;
+            }
             // Stream first so nothing falls between the end of the catch-up and the stream.
             // Keep it local until catch-up also spawns so a failure kills `stream` immediately.
             let stream =
@@ -337,6 +366,7 @@ mod collector {
             let deadline = Instant::now() + wait;
             let mut events = Vec::new();
             let mut bytes = 0;
+            let mut drained = false;
             while events.len() < max_events && bytes < MAX_POLL_BYTES {
                 let (line, from_catch_up) = if let Some(show) = &mut self.catch_up {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -384,6 +414,7 @@ mod collector {
                                 self.dedupe.finish_catch_up();
                                 self.catch_up_ended = None;
                             }
+                            drained = true;
                             break;
                         }
                     }
@@ -412,7 +443,16 @@ mod collector {
                 self.dedupe.finish_catch_up();
                 self.catch_up_ended = None;
             }
-            let checkpoint = (!events.is_empty()).then(|| self.dedupe.checkpoint());
+            let idle = drained
+                && events.is_empty()
+                && !self.dedupe.catching_up
+                && Instant::now() >= self.next_idle_checkpoint;
+            if idle {
+                self.dedupe
+                    .advance_while_idle(time::now_us(), self.started_us);
+                self.next_idle_checkpoint = Instant::now() + IDLE_CHECKPOINT;
+            }
+            let checkpoint = (idle || !events.is_empty()).then(|| self.dedupe.checkpoint());
             Ok(Batch { events, checkpoint })
         }
     }
@@ -421,6 +461,43 @@ mod collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY_US: u64 = 24 * 3600 * 1_000_000;
+
+    /// The checkpoint of a rule that seldom matches is old however short the outage was.
+    #[test]
+    fn catch_up_is_capped_not_skipped_after_a_day_without_events() {
+        let now = 1_792_569_600_000_000;
+        let from = |ts_us: u64| {
+            let cp = Checkpoint::MacosUnified {
+                ts: time::format_rfc3339_us(ts_us),
+                seen: vec![],
+            };
+            Dedupe::from_checkpoint(Some(&cp)).catch_up_from(now)
+        };
+        assert_eq!(from(now - 60_000_000), Some(now - 60_000_000 - OVERLAP_US));
+        assert_eq!(from(now - 3 * DAY_US), Some(now - DAY_US));
+        assert_eq!(Dedupe::default().catch_up_from(now), None);
+    }
+
+    #[test]
+    fn idle_checkpoints_move_forward_but_not_past_events_still_arriving() {
+        let start = 1_792_569_600_000_000;
+        // A new rule: what was logged before it started is not its to send.
+        let mut d = Dedupe::default();
+        d.advance_while_idle(start + 1_000_000, start);
+        assert_eq!(d.watermark_us, start);
+        d.advance_while_idle(start + DAY_US, start);
+        assert_eq!(d.watermark_us, start + DAY_US - IDLE_LAG_US);
+        // Never backwards, as when the clock is set back or an event has just been sent.
+        d.advance_while_idle(start, start);
+        assert_eq!(d.watermark_us, start + DAY_US - IDLE_LAG_US);
+        let restarted = Dedupe::from_checkpoint(Some(&d.checkpoint()));
+        assert_eq!(
+            restarted.catch_up_from(start + DAY_US + 60_000_000),
+            Some(start + DAY_US - IDLE_LAG_US - OVERLAP_US)
+        );
+    }
 
     #[test]
     fn level_flags() {
@@ -506,7 +583,6 @@ mod tests {
             d.catch_up_from(base + 60_000_000),
             Some(base + 1_500_000 - OVERLAP_US)
         );
-        assert_eq!(d.catch_up_from(base + MAX_CATCH_UP_US + 2_000_000), None);
         d.catching_up = true;
         // `log show` repeats the overlap window, then has new events.
         assert!(!d.accept(&entry(base, 1), true));
@@ -667,6 +743,36 @@ mod os_tests {
             );
         }
         got
+    }
+
+    /// The first event of a rule that seldom matches may come while the agent is stopped.
+    #[test]
+    fn a_rule_without_events_yet_catches_up_after_restart() {
+        let token = format!("wt-quiet-{}-{}", std::process::id(), crate::time::now_us());
+        let template = EventTemplate::new("t", "macos.unified", None, &BTreeMap::new());
+        let predicate = format!("eventMessage CONTAINS \"{token}\"");
+        let new = || UnifiedLog::new(template.clone(), Some(predicate.clone()), LogLevel::Info);
+        let mut c = new();
+        c.start(None).expect("start");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let checkpoint = loop {
+            let batch = c.poll(100, Duration::from_millis(500)).expect("poll");
+            if batch.checkpoint.is_some() {
+                break batch.checkpoint;
+            }
+            assert!(Instant::now() < deadline, "no checkpoint while idle");
+        };
+        drop(c);
+        std::thread::sleep(Duration::from_secs(3));
+        Command::new("/usr/bin/logger")
+            .arg(format!("{token} while stopped"))
+            .status()
+            .expect("logger");
+        std::thread::sleep(Duration::from_secs(1));
+        let mut c = new();
+        c.start(checkpoint).expect("restart");
+        let got = collect_until(&mut c, &token, 1, 20);
+        assert_eq!(got, [format!("{token} while stopped")]);
     }
 
     #[test]

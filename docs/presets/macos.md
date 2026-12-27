@@ -394,7 +394,9 @@ All token values are strings exactly as `praudit -r` prints them (numbers in dec
   are identical in `log show` and `log stream`). Catch-up de-duplication stays active through
   a short post-`log show` grace window so delayed `log stream` flushes are not duplicated,
   while still pruning expired hashes first if a burst reaches the 50,000-entry safety cap.
-  The catch-up covers at most 24 hours of downtime. Tested in
+  While nothing matches, the checkpoint still moves forward every 5 minutes, so a rule that
+  seldom matches catches up on the outage as well. The catch-up covers at most the last 24
+  hours. Tested in
   `crates/agent-collectors/src/macos_unified.rs`, including against the real `log` on macOS.
 - **`macos-audit.trail`.** The checkpoint is the trail file identity (device and inode) and
   the byte offset after the last whole record. After a restart the agent finds the file by
