@@ -358,8 +358,9 @@ reassembled the same way.
 - On Windows (`windows-latest` unit tests): every preset rule's query is accepted by the Event
   Log service, a structured query with 60 ids still filters, and a subscription resumes after
   its bookmark.
-- On Windows Server 2022 and 2025 GitHub runners, with the MSI installed
-  (`.github/scripts/windows-e2e.ps1`): the service runs as LocalService in Event Log Readers
+- In CI, on Windows Server 2022 and 2025 with the MSI installed: a local account that is
+  created, added to a group, removed from it, renamed and deleted is collected from Security.
+- On the same runners, by hand (`.github/scripts/windows-e2e.ps1`): the service runs as LocalService in Event Log Readers
   with every default preset collector running, Security included; `status` reports audit
   policy gaps and the 4688 command line setting; events generated for each preset (failed
   logon, new local user and group membership, process creation with command line, service

@@ -256,6 +256,34 @@ jobs:
           Start-Sleep -Seconds 3
           if ((Get-Service WedgetailAgent).Status -ne 'Running') { throw "service stopped after an invalid reload" }
           if (-not (Select-String -Path "$env:ProgramData\Wedgetail\state\agent.log" -Pattern 'keeping the running configuration' -Quiet)) { throw "invalid reload not logged" }
+      - name: Changes to an account and its groups are collected
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The runner's audit policy writes these events. There is no such endpoint, so what the
+          # agent collects stays in its buffer.
+          $user = "wtci$(Get-Random -Maximum 99999)"
+          $password = ConvertTo-SecureString ('Aa1!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $sid = (New-LocalUser -Name $user -Password $password).SID.Value
+          Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
+          Remove-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
+          Rename-LocalUser -Name $user -NewName "r$user"
+          Remove-LocalUser -Name "r$user"
+          function Collected($dir) {
+            foreach ($segment in Get-ChildItem $dir -Filter *.seg) {
+              $file = [IO.File]::Open($segment.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+              try { [IO.StreamReader]::new($file).ReadToEnd() -split '(?=\{"v":1,)' } finally { $file.Dispose() }
+            }
+          }
+          $deadline = (Get-Date).AddSeconds(60)
+          do {
+            Start-Sleep -Seconds 2
+            $events = @(Collected "$env:ProgramData\Wedgetail\state\buffer" |
+              Where-Object { $_.Contains('"rule_id":"windows-security.accounts"') -and $_.Contains($sid) })
+            $missing = @(4720, 4732, 4733, 4781, 4726 | Where-Object { $id = $_; -not ($events | Where-Object { $_.Contains("`"EventID`":$id,") }) })
+          } while ($missing -and (Get-Date) -lt $deadline)
+          if ($missing) { throw "not collected: $missing (found $($events.Count) events of the account)" }
+          Write-Host "collected $($events.Count) events of the account: created, added, removed, renamed, deleted"
       - name: Upgrade without any property keeps the agent configured and running
         shell: pwsh
         run: |
