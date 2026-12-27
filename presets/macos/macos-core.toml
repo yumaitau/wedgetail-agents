@@ -3,12 +3,12 @@
 # Each macos_unified rule is one `log stream` process. The predicates are written so the log
 # system filters on its side: every alternative is anchored by `process ==` or
 # `subsystem ==` (never `IN {...}` or a bare `eventMessage` test, which make `log stream`
-# receive and test every message on the system), and every rule streams default-level
-# messages only (info-level streaming costs CPU in diagnosticd). Field reference, volumes and
+# receive and test every message on the system), and every rule but macos-core.sshd streams
+# default-level messages only (info-level streaming costs CPU in diagnosticd). Field reference, volumes and
 # the CPU measurements: docs/presets/macos.md.
 schema_version = 1
 
-# Logins, privilege use and remote access: sudo, su, sshd, login, Authorization Services
+# Logins, privilege use and remote access: sudo, su, login, Authorization Services
 # (authd), Open Directory password checks, SecurityAgent prompts and Screen Sharing sessions.
 # loginwindow is not here: on macOS 26 it logs application lifecycle chatter at default
 # level and no login or lock lines; console logins are in the audit trail (macos-audit).
@@ -20,7 +20,6 @@ predicate = '''
 eventType == "logEvent" AND NOT eventMessage BEGINSWITH "Too many groups requested" AND (
   (process == "sudo" AND eventMessage CONTAINS " ; ")
   OR process == "su" OR process == "login"
-  OR process == "sshd" OR process == "sshd-session" OR process == "sshd-auth"
   OR process == "SecurityAgent"
   OR subsystem == "com.apple.Authorization"
   OR (subsystem == "com.apple.opendirectoryd" AND (category == "auth" OR category == "policy"))
@@ -28,6 +27,20 @@ eventType == "logEvent" AND NOT eventMessage BEGINSWITH "Too many groups request
       OR eventMessage BEGINSWITH "accept new screen sharing connection"
       OR eventMessage BEGINSWITH "closing index"))
 )
+'''
+
+# SSH logins. sshd logs their results ("Accepted publickey for ...", "Failed password for ...",
+# "Invalid user ...") at info level, so this is a rule of its own: at info level the other processes
+# of macos-core.auth log a lot more. Messages of the system's libraries inside sshd and one that
+# every connection causes are left out.
+[[rule]]
+id = "macos-core.sshd"
+type = "macos_unified"
+level = "info"
+predicate = '''
+eventType == "logEvent" AND (process == "sshd" OR process == "sshd-session" OR process == "sshd-auth")
+  AND NOT subsystem BEGINSWITH "com.apple."
+  AND NOT eventMessage BEGINSWITH "Initial audit status check failed"
 '''
 
 # Gatekeeper decisions and prompts, XProtect detections and remediator results, and code

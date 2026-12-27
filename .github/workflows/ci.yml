@@ -685,6 +685,7 @@ jobs:
             exit 1
           }
           wait_for 'macos-core.auth +running'
+          wait_for 'macos-core.sshd +running'
           audit=false
           if sudo test -e /var/audit/current; then
             audit=true
@@ -693,6 +694,7 @@ jobs:
           fi
           sudo -k
           sudo /usr/bin/true
+          .github/scripts/macos-sshd-login.sh
           sleep 10
           # Read the buffered wire lines back and check for the two events.
           sudo sh -c 'cat "/Library/Application Support/Wedgetail/state/buffer/"*.seg' > buffer.bin
@@ -713,6 +715,10 @@ jobs:
           sudo = [e for e in events if e["rule_id"] == "macos-core.auth"
                   and "COMMAND=/usr/bin/true" in e["fields"].get("eventMessage", "")]
           print("sudo command line in the unified log:", logged, "buffered:", len(sudo))
+          ssh = [e["fields"].get("eventMessage", "") for e in events if e["rule_id"] == "macos-core.sshd"]
+          print("sshd messages:", collections.Counter(" ".join(m.split()[:2]) for m in ssh))
+          for start in "Accepted publickey", "Invalid user":
+              assert any(m.startswith(start) for m in ssh), f"no {start!r} buffered"
           bsm = [e for e in events if e["rule_id"] == "macos-audit.trail"]
           print("audit trail on:", sys.argv[1], "records:", collections.Counter(e["fields"]["event"] for e in bsm).most_common(15))
           print("records mentioning /usr/bin/true:", sum("/usr/bin/true" in json.dumps(e["fields"]) for e in bsm))

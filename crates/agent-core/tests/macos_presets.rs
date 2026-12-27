@@ -26,7 +26,7 @@ const FILE_TS_US: u64 = 1_792_569_600_000_000;
 /// The five scenarios the issue asks for, plus the other unified rules, and their rule.
 const UNIFIED: &[(&str, &str)] = &[
     ("failed-sudo", "macos-core.auth"),
-    ("ssh-login", "macos-core.auth"),
+    ("ssh-login", "macos-core.sshd"),
     ("screen-sharing", "macos-core.auth"),
     ("login-item", "macos-core.persistence"),
     ("gatekeeper-block", "macos-core.gatekeeper"),

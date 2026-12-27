@@ -98,7 +98,6 @@ unless a profile enables private data).
 eventType == "logEvent" AND NOT eventMessage BEGINSWITH "Too many groups requested" AND (
   (process == "sudo" AND eventMessage CONTAINS " ; ")
   OR process == "su" OR process == "login"
-  OR process == "sshd" OR process == "sshd-session" OR process == "sshd-auth"
   OR process == "SecurityAgent"
   OR subsystem == "com.apple.Authorization"
   OR (subsystem == "com.apple.opendirectoryd" AND (category == "auth" OR category == "policy"))
@@ -118,9 +117,6 @@ eventType == "logEvent" AND NOT eventMessage BEGINSWITH "Too many groups request
   (seen on macOS 14). Only `sudo` lines with the ` ; ` field separator are kept: every
   `sudo` run also logs `Reading config`, and `libsystem_info` logs
   `Too many groups requested (...)` for many processes, which is dropped for all of them.
-- `sshd`, and `sshd-session`/`sshd-auth` (OpenSSH 9.8 and later, macOS 15 and later, split
-  the server into these processes): `Accepted publickey for alice from 192.0.2.10 port 52113 ssh2: ...`,
-  `Failed password for invalid user admin from 203.0.113.50 port 40022 ssh2`.
 - Authorization Services (`authd`): `Succeeded authorizing right 'system.privilege.admin' by client '...'`,
   `Failed to authorize right ...`, session owner checks.
 - Open Directory password checks: `Authentication failed for <private> (<record UUID>): ODErrorCredentialsInvalid`,
@@ -134,6 +130,25 @@ eventType == "logEvent" AND NOT eventMessage BEGINSWITH "Too many groups request
   application lifecycle messages at default level and, in a day of observation, no login,
   logout or lock lines. Console logins are in the audit trail (`AUE_lw_login`,
   `macos-audit`) and will be in Endpoint Security (`NOTIFY_LW_SESSION_*`, phase 2).
+
+### `macos-core.sshd`
+
+`macos_unified`, `source_type` `macos.unified`, level `info`.
+
+```text
+eventType == "logEvent" AND (process == "sshd" OR process == "sshd-session" OR process == "sshd-auth")
+  AND NOT subsystem BEGINSWITH "com.apple."
+  AND NOT eventMessage BEGINSWITH "Initial audit status check failed"
+```
+
+SSH logins, from `sshd` and, since OpenSSH 9.8 (macOS 15) split the server, `sshd-session` and
+`sshd-auth`: `Accepted publickey for alice from 192.0.2.10 port 52113 ssh2: ...`,
+`Failed password for invalid user admin from 203.0.113.50 port 40022 ssh2`, `Invalid user ...`,
+`Connection closed by ...`, `Disconnected from ...`.
+
+OpenSSH logs these at info level, which is why they have a rule of their own. macOS keeps
+info-level messages in memory for a while and does not write them to disk, so those logged while the
+agent is stopped can be missed.
 
 ### `macos-core.gatekeeper`
 
@@ -446,8 +461,8 @@ process, which then tests each one:
 | `process == "tccd" AND subsystem == "com.apple.TCC"`, level info | 0.00% | 2.13% |
 
 So every `macos-core` predicate anchors each alternative with `process ==` or
-`subsystem ==` (never `IN`, never a lone `eventMessage` test), and every rule streams at
-level `default`. Info level is what Gatekeeper's and tccd's chattiest messages use, and
+`subsystem ==` (never `IN`, never a lone `eventMessage` test), and every rule but
+`macos-core.sshd` streams at level `default`. Info level is what Gatekeeper's and tccd's chattiest messages use, and
 streaming it cost 0.6 to 2% of a core in `diagnosticd` per rule.
 
 The first draft of the preset (one rule using `process IN {...}`, Gatekeeper and TCC at
@@ -483,7 +498,7 @@ preset measured about 0.5 to 1% in total.
 Starting the agent runs one `log show` per unified rule to catch up on the gap; after a 5 minute stop that cost about 6 s of CPU once (plus about 6 s in
 `diagnosticd`).
 
-Six `log stream` processes is a deliberate trade: merging them into one would not lower CPU
+One `log stream` process for each unified rule is a deliberate trade: merging them into one would not lower CPU
 (each is filtered by `diagnosticd`, and an idle `log stream` costs nothing measurable) but
 would lose per-rule `disable_rules` and per-rule rate limits. Each `log stream` process
 uses about 5 MB of memory.
@@ -565,7 +580,7 @@ the real `log`.
 | Scenario | Fixture | Source |
 | --- | --- | --- |
 | Failed sudo | `unified/failed-sudo.ndjson` | Open Directory lines captured on the test Mac (a real failed password check); the `sudo` line itself is synthesised in the same shape (sudo was not run for this work) |
-| SSH login | `unified/ssh-login.ndjson` | synthesised: Remote Login is off on the test Mac and the log had no `sshd` messages |
+| SSH login | `unified/ssh-login.ndjson` | synthesised, with the level and format of real lines from macOS 27.2 |
 | Screen sharing session | `unified/screen-sharing.ndjson` | captured on the test Mac (a real session) |
 | New login item | `unified/login-item.ndjson` | captured on the test Mac (BTM registering an app's login item and a launch agent) |
 | Gatekeeper block | `unified/gatekeeper-block.ndjson` | captured on the test Mac: an unsigned, quarantined binary was run and blocked |
@@ -591,10 +606,11 @@ macOS 14.8 (Apple silicon), 15.7 (Apple silicon and Intel) and 26.6 (Apple silic
 turns auditd on with flags `lo,aa,ad,ex`, runs the agent as the root launchd daemon with
 `"auto"` presets (so both `macos-core` and `macos-audit` load) and checks from the disk
 buffer that: `macos-core` rules buffer real events (on macOS 14 the `sudo` command line of
-the job's own `sudo /usr/bin/true`), and `macos-audit.trail` reads the live trail (for
+the job's own `sudo /usr/bin/true`), `macos-core.sshd` has a login to an `sshd` that the job
+starts for itself and a refused one, and `macos-audit.trail` reads the live trail (for
 example 60 `AUE_EXECVE` records on macOS 14) with no `AUE_MAC_SYSCALL`.
 
 Not done yet (needs hardware, accounts or certificates): an MDM-managed Mac, a signed and
-notarised build with the PPPC profile, a real SSH login, Screen Sharing session and failed
+notarised build with the PPPC profile, a Screen Sharing session and failed
 sudo while the agent runs, CPU on macOS 14/15 and Intel, and the end-to-end check that these
 events arrive in Athena.

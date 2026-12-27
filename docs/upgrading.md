@@ -91,6 +91,10 @@ sudo wedgetail-agent enrol --force < token.txt
   agent drop the batch. It keeps the events and tries again, and `status` shows the reason.
 - A damaged file in the disk buffer no longer keeps the agent from starting. The log says
   which, and events may be sent twice or, if they were in that file, be lost.
+- **SSH logins to Macs were not collected before.** `sshd` logs them at a level that
+  `macos-core.auth` did not ask for. They have a rule of their own now, `macos-core.sshd`, which also
+  has the other `sshd` messages that were in `macos-core.auth`: add it if you list that rule in
+  `disable_rules` or in searches.
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), and package changes from dnf 5.
 - Windows 11 is reported as Windows 11, and the addresses in the heartbeat follow the host.
