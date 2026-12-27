@@ -493,8 +493,6 @@ jobs:
           $code = Msi @('ENDPOINT=https://ingest.example.invalid/b', 'PROXY=proxy.example.invalid') 'invalid.log'
           if ($code -eq 0) { throw 'an invalid PROXY was accepted' }
           if ((Get-Content $toml -Raw) -ne $text) { throw 'a failed install changed agent.toml' }
-      # Full presets and MSI property checks are in .github/scripts/windows-e2e.ps1
-      # and .github/scripts/windows-msi-properties.ps1.
       - name: Agent log
         if: always()
         shell: pwsh
@@ -549,6 +547,17 @@ jobs:
           if ("$bodies" -ne 'one two') { throw 'not collected once each' }
           $p = Start-Process msiexec -ArgumentList '/x', 'upgrade\wedgetail-agent-x86_64.msi', '/qn' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
+          Remove-Item $data -Recurse -Force
+      - name: Every preset collects and sends, across a restart
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p = Start-Process msiexec -ArgumentList '/i', 'upgrade\wedgetail-agent-x86_64.msi', '/qn' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "install failed: $($p.ExitCode)" }
+          .github/scripts/windows-e2e.ps1
+      - name: Enrol with the installer, and upgrade an enrolled 0.1.0
+        shell: pwsh
+        run: .github/scripts/windows-msi-properties.ps1 upgrade\wedgetail-agent-x86_64.msi "$env:RUNNER_TEMP\wedgetail-agent-0.1.0-x86_64.msi"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-msi-${{ matrix.runner }}
