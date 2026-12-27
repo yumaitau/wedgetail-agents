@@ -66,6 +66,18 @@ impl Segment {
     }
 }
 
+/// Fast in-memory summary of unacknowledged data in the buffer (no disk I/O).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingSummary {
+    /// Unacknowledged records at or past the cursor.
+    pub records: u64,
+    /// Unacknowledged NDJSON bytes (payload plus newline per record), or remaining segment bytes
+    /// if the cursor sits mid-record.
+    pub raw_bytes: u64,
+    /// Whether an in-flight batch is currently recorded.
+    pub has_inflight: bool,
+}
+
 /// Records read from the cursor, ready to encode into a batch.
 #[derive(Debug)]
 pub struct Peeked {
@@ -168,14 +180,42 @@ impl DiskBuffer {
 
     /// Records not yet acknowledged by the server.
     pub fn pending_records(&self) -> u64 {
-        self.segments
+        self.pending_summary().records
+    }
+
+    /// Fast in-memory summary of unacknowledged records, NDJSON bytes and in-flight state.
+    pub fn pending_summary(&self) -> PendingSummary {
+        let mut records = 0u64;
+        let mut raw_bytes = 0u64;
+        for seg in self
+            .segments
             .iter()
-            .map(|s| match s.id.cmp(&self.meta.cursor.segment) {
-                std::cmp::Ordering::Less => 0,
-                std::cmp::Ordering::Equal => s.records_from(self.meta.cursor.offset),
-                std::cmp::Ordering::Greater => s.starts.len() as u64,
-            })
-            .sum()
+            .filter(|s| s.id >= self.meta.cursor.segment)
+        {
+            let from = if seg.id == self.meta.cursor.segment {
+                self.meta.cursor.offset
+            } else {
+                0
+            };
+            if from >= seg.len {
+                continue;
+            }
+            let idx = seg.starts.partition_point(|&start| start < from);
+            let count = (seg.starts.len() - idx) as u64;
+            records = records.saturating_add(count);
+            let bytes = if count > 0 && seg.starts[idx] == from {
+                // Each framed record is `HEADER + payload`; as NDJSON it is `payload + '\n'`.
+                (seg.len - from).saturating_sub(count.saturating_mul(HEADER - 1))
+            } else {
+                seg.len - from
+            };
+            raw_bytes = raw_bytes.saturating_add(bytes);
+        }
+        PendingSummary {
+            records,
+            raw_bytes,
+            has_inflight: self.meta.inflight.is_some(),
+        }
     }
 
     /// Unacknowledged records dropped because the buffer was full, since open.
@@ -553,9 +593,10 @@ impl DiskBuffer {
             if inflight.end == end {
                 return Ok(Some(inflight.id.clone()));
             }
-            // Limits changed since the restart; the old batch is replaced by a smaller one.
+            // Limits changed after a restart or the server returned 413; replace with the new
+            // smaller batch.
             log::warn!(
-                "in-flight batch {} replaced after a restart with different limits",
+                "replacing in-flight batch {} with a smaller batch",
                 inflight.id
             );
         }
@@ -1209,5 +1250,69 @@ pub(crate) mod tests {
         assert!(!cap_seg0.exists());
         assert!(cap.dropped_full() >= 1);
         assert!(cap.bytes() <= 160 * 1024);
+    }
+
+    #[test]
+    fn pending_summary_tracks_records_bytes_inflight_and_mid_record_cursor() {
+        let dir = TempDir::new("pending-summary");
+        let mut buf = DiskBuffer::open(&dir.0, 1 << 20).expect("open");
+        assert_eq!(
+            buf.pending_summary(),
+            PendingSummary {
+                records: 0,
+                raw_bytes: 0,
+                has_inflight: false,
+            }
+        );
+
+        let batch = vec![b"alpha".to_vec(), b"".to_vec(), b"gamma-123".to_vec()];
+        buf.append(&batch).expect("append");
+        let expected_bytes: u64 = batch.iter().map(|l| (l.len() + 1) as u64).sum();
+        assert_eq!(
+            buf.pending_summary(),
+            PendingSummary {
+                records: 3,
+                raw_bytes: expected_bytes,
+                has_inflight: false,
+            }
+        );
+
+        let peeked = buf.peek(2, u64::MAX).expect("peek");
+        let id = buf
+            .begin(peeked.start, 2, peeked.ends[1])
+            .expect("begin")
+            .expect("id");
+        assert!(buf.pending_summary().has_inflight);
+        buf.ack(&id).expect("ack");
+        assert_eq!(
+            buf.pending_summary(),
+            PendingSummary {
+                records: 1,
+                raw_bytes: (batch[2].len() + 1) as u64,
+                has_inflight: false,
+            }
+        );
+
+        // Multi-segment summary sums remaining records and NDJSON bytes across live segments.
+        let big = vec![b'x'; 40 * 1024];
+        buf.append(&[&big, &big]).expect("append big");
+        assert!(buf.segments.len() >= 2);
+        let summary = buf.pending_summary();
+        assert_eq!(summary.records, 3);
+        assert_eq!(
+            summary.raw_bytes,
+            (batch[2].len() + 1) as u64 + 2 * (big.len() + 1) as u64
+        );
+        assert!(!summary.has_inflight);
+
+        // A cursor sitting mid-record (corrupt meta.json) still reports non-zero bytes so the
+        // shipper will peek and skip the corrupt remainder.
+        buf.meta.cursor = Position {
+            segment: buf.segments.back().expect("tail").id,
+            offset: buf.segments.back().expect("tail").len - 3,
+        };
+        let corrupt_summary = buf.pending_summary();
+        assert_eq!(corrupt_summary.records, 0);
+        assert_eq!(corrupt_summary.raw_bytes, 3);
     }
 }

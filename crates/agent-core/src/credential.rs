@@ -200,11 +200,17 @@ impl CredentialProvider for FileCredential {
             if meta.len() > MAX_STORED_BYTES {
                 return Err(format!("{display} is not a credential file"));
             }
-            let mut text = String::new();
-            file.take(MAX_STORED_BYTES)
-                .read_to_string(&mut text)
-                .map_err(|e| format!("{display}: {e}"))?;
-            let text = Secret::new(text);
+            let mut bytes = Vec::new();
+            if let Err(e) = file.take(MAX_STORED_BYTES + 1).read_to_end(&mut bytes) {
+                Secret::zeroize_bytes(&mut bytes);
+                return Err(format!("{display}: {e}"));
+            }
+            if bytes.len() as u64 > MAX_STORED_BYTES {
+                Secret::zeroize_bytes(&mut bytes);
+                return Err(format!("{display} is not a credential file"));
+            }
+            let text = Secret::from_utf8(bytes)
+                .ok_or_else(|| format!("{display} does not hold a host credential"))?;
             return parse_host_credential(text.expose())
                 .map(Some)
                 .map_err(|e| format!("{display} {e}"));
@@ -363,6 +369,10 @@ mod tests {
         fs::write(&path, "nonsense").expect("write");
         let err = provider.credential().expect_err("not a credential");
         assert!(!err.contains("nonsense"));
+        fs::write(&path, [0xff, 0xfe, b'w', b'g', b'h', b'_']).expect("write invalid utf8");
+        let err = provider.credential().expect_err("invalid utf8");
+        assert!(err.contains("does not hold a host credential"), "{err}");
+        assert!(!err.contains("wgh_"), "{err}");
         fs::write(&path, vec![b'a'; 4096]).expect("write");
         assert!(provider.credential().is_err());
     }

@@ -190,13 +190,18 @@ impl Agent {
         };
         let rotation_thread = match rotator {
             Some(rotator) => {
-                let stop = stop.clone();
-                Some(
-                    thread::Builder::new()
-                        .name("rotation".into())
-                        .spawn(move || rotator.run(stop))
-                        .map_err(|e| AgentError(format!("cannot start rotation: {e}")))?,
-                )
+                let stop_for_rotation = stop.clone();
+                match thread::Builder::new()
+                    .name("rotation".into())
+                    .spawn(move || rotator.run(stop_for_rotation))
+                {
+                    Ok(handle) => Some(handle),
+                    Err(e) => {
+                        stop.stop();
+                        let _ = shipper_thread.join();
+                        return Err(AgentError(format!("cannot start rotation: {e}")));
+                    }
+                }
             }
             None => None,
         };
@@ -206,14 +211,40 @@ impl Agent {
         let mut collector_threads = Vec::new();
         for collector in collectors {
             let idx = metrics.register_collector(collector.rule_id());
-            rule_ids.push(collector.rule_id().to_owned());
-            let checkpoint = checkpoints.get(collector.rule_id());
-            let (tx, metrics, stop) = (tx.clone(), Arc::clone(&metrics), stop.clone());
-            let handle = thread::Builder::new()
-                .name(format!("collector-{}", collector.rule_id()))
-                .spawn(move || collect(collector, idx, checkpoint, &tx, &metrics, &stop))
-                .map_err(|e| AgentError(format!("cannot start a collector: {e}")))?;
-            collector_threads.push(handle);
+            let rule_id = collector.rule_id().to_owned();
+            let checkpoint = checkpoints.get(&rule_id);
+            let (tx_clone, metrics_clone, stop_clone) =
+                (tx.clone(), Arc::clone(&metrics), stop.clone());
+            match thread::Builder::new()
+                .name(format!("collector-{rule_id}"))
+                .spawn(move || {
+                    collect(
+                        collector,
+                        idx,
+                        checkpoint,
+                        &tx_clone,
+                        &metrics_clone,
+                        &stop_clone,
+                    )
+                }) {
+                Ok(handle) => {
+                    rule_ids.push(rule_id);
+                    collector_threads.push(handle);
+                }
+                Err(e) => {
+                    stop.stop();
+                    drop(tx);
+                    drop(rx);
+                    for handle in collector_threads {
+                        let _ = handle.join();
+                    }
+                    let _ = shipper_thread.join();
+                    if let Some(handle) = rotation_thread {
+                        let _ = handle.join();
+                    }
+                    return Err(AgentError(format!("cannot start a collector: {e}")));
+                }
+            }
         }
         drop(tx);
         log::info!(

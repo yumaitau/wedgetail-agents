@@ -20,6 +20,9 @@ use crate::telemetry::{AGENT_VERSION, Metrics, sanitise_text};
 
 const EVENTS_PATH: &str = "/v1/agent/events";
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Polling interval while waiting for enrolment or a readable credential.
+const CREDENTIAL_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct ShipperOptions {
@@ -181,7 +184,12 @@ impl Shipper {
             match self.ship_once(&buffer, &stop) {
                 Ok(true) => {}
                 Ok(false) => {
-                    stop.wait(Duration::from_secs(1));
+                    let wait = if self.credential_unavailable() {
+                        CREDENTIAL_POLL_INTERVAL
+                    } else {
+                        IDLE_POLL_INTERVAL
+                    };
+                    stop.wait(wait);
                 }
                 Err(e) => {
                     log::error!("disk buffer: {e}");
@@ -192,10 +200,31 @@ impl Shipper {
         }
     }
 
+    fn credential_unavailable(&self) -> bool {
+        self.warned_not_enrolled || self.last_credential_error.is_some()
+    }
+
     /// Send the next batch if one is due. Returns true if a batch was finished (sent or
     /// dropped), false if there was nothing to do or a stop was requested.
     pub fn ship_once(&mut self, buffer: &Mutex<DiskBuffer>, stop: &Stop) -> io::Result<bool> {
         let limits = self.opts.limits;
+        let pending = lock(buffer).pending_summary();
+        if pending.records == 0 && pending.raw_bytes == 0 && !pending.has_inflight {
+            self.pending_since = None;
+            return Ok(false);
+        }
+        let since = *self.pending_since.get_or_insert_with(Instant::now);
+        let full = pending.records >= limits.max_records as u64
+            || pending.raw_bytes.saturating_mul(2) >= limits.max_uncompressed_bytes as u64;
+        if !pending.has_inflight && !full && since.elapsed() < self.opts.flush_interval {
+            return Ok(false);
+        }
+        // Not enrolled (or the credential is unreadable): keep buffering without reading segment
+        // files from disk or fixing a batch yet so the first one sent is as full as allowed.
+        let Some(secret) = self.current_credential() else {
+            return Ok(false);
+        };
+        let mut initial_credential = Some(secret);
         let peeked = lock(buffer).peek(limits.max_records, limits.max_uncompressed_bytes as u64)?;
         if peeked.lines.is_empty() {
             if let Some(to) = peeked.skipped_to {
@@ -203,18 +232,6 @@ impl Shipper {
                 return Ok(true);
             }
             self.pending_since = None;
-            return Ok(false);
-        }
-        // Not enrolled (or the credential is unreadable): keep buffering, and do not fix a
-        // batch yet so the first one sent is as full as the limits allow.
-        if peeked.inflight_id.is_none() && self.current_credential().is_none() {
-            return Ok(false);
-        }
-        let since = *self.pending_since.get_or_insert_with(Instant::now);
-        let raw: usize = peeked.lines.iter().map(|l| l.len() + 1).sum();
-        let full = peeked.lines.len() >= limits.max_records
-            || raw.saturating_mul(2) >= limits.max_uncompressed_bytes;
-        if peeked.inflight_id.is_none() && !full && since.elapsed() < self.opts.flush_interval {
             return Ok(false);
         }
 
@@ -238,7 +255,7 @@ impl Shipper {
                 // Records were dropped for space since the peek; start over.
                 return Ok(true);
             };
-            match self.send_with_retry(&id, &encoded.body, stop) {
+            match self.send_with_retry(&id, &encoded.body, initial_credential.take(), stop) {
                 // Stopped: the batch stays in flight and is resent with the same id next time.
                 None | Some(Outcome::Retry { .. }) => return Ok(false),
                 Some(Outcome::TooLarge) if n > 1 => {
@@ -315,19 +332,30 @@ impl Shipper {
     }
 
     /// POST until the outcome is final (never `Retry`). `None` if stopped first.
-    fn send_with_retry(&mut self, id: &str, body: &[u8], stop: &Stop) -> Option<Outcome> {
+    fn send_with_retry(
+        &mut self,
+        id: &str,
+        body: &[u8],
+        mut initial_credential: Option<Secret>,
+        stop: &Stop,
+    ) -> Option<Outcome> {
         loop {
             if stop.is_stopped() {
                 return None;
             }
             let wait = self.rate.wait(Instant::now());
             if !wait.is_zero() {
+                // Drop any pre-fetched credential before sleeping so rotation is picked up on wake.
+                initial_credential = None;
                 if stop.wait(wait) {
                     return None;
                 }
                 continue;
             }
-            let Some(secret) = self.current_credential() else {
+            let Some(secret) = initial_credential
+                .take()
+                .or_else(|| self.current_credential())
+            else {
                 if stop.wait(Duration::from_secs(30)) {
                     return None;
                 }
@@ -950,5 +978,78 @@ mod tests {
         assert_eq!(server.requests().len(), 1);
         assert_eq!(server.requests()[0].lines, records(0..2));
         assert_eq!(lock(&buf).pending_records(), 0);
+    }
+
+    #[test]
+    fn flush_wait_and_unenrolled_skip_redundant_credential_and_segment_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingCred {
+            reads: AtomicUsize,
+            present: bool,
+        }
+
+        impl CredentialProvider for CountingCred {
+            fn credential(&self) -> Result<Option<Secret>, String> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Ok(self.present.then(|| Secret::new(CRED.into())))
+            }
+        }
+
+        // Part 1: waiting for flush_interval reads neither segment files nor credentials, and a
+        // successful send reads the credential once rather than twice.
+        let server = Server::start(vec![]);
+        let dir = TempDir::new("ship-flush-reads");
+        let buf = filled(&dir, 0..2);
+        let cred = Arc::new(CountingCred {
+            reads: AtomicUsize::new(0),
+            present: true,
+        });
+        let mut opts = ShipperOptions::new(&server.url);
+        opts.flush_interval = Duration::from_millis(250);
+        let mut s =
+            Shipper::new(opts, cred.clone(), Arc::new(Metrics::default())).expect("shipper");
+        assert!(!s.ship_once(&buf, &Stop::new()).expect("wait 1"));
+        assert!(!s.ship_once(&buf, &Stop::new()).expect("wait 2"));
+        assert_eq!(cred.reads.load(Ordering::Relaxed), 0);
+        thread::sleep(Duration::from_millis(300));
+        assert!(s.ship_once(&buf, &Stop::new()).expect("flush"));
+        assert_eq!(cred.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(server.requests().len(), 1);
+
+        // Part 2: when not enrolled, ship_once does not open segment files from disk.
+        let dir2 = TempDir::new("ship-noenrol-nodisk");
+        {
+            let _ = filled(&dir2, 0..2);
+        }
+        // Reopen so no writer holds the segment handle (required on Windows before replacing it).
+        let buf2 = Arc::new(Mutex::new(
+            DiskBuffer::open(&dir2.0, 16 << 20).expect("reopen"),
+        ));
+        let seg = dir2.0.join("0000000000000000.seg");
+        std::fs::remove_file(&seg).expect("rm seg");
+        std::fs::create_dir(&seg).expect("replace seg with dir so peek would fail");
+
+        let no_cred = Arc::new(CountingCred {
+            reads: AtomicUsize::new(0),
+            present: false,
+        });
+        let metrics = Arc::new(Metrics::default());
+        let mut opts = ShipperOptions::new(&server.url);
+        opts.flush_interval = Duration::ZERO;
+        let mut s = Shipper::new(opts, no_cred.clone(), Arc::clone(&metrics)).expect("shipper");
+        assert!(!s.ship_once(&buf2, &Stop::new()).expect("no disk read"));
+        assert_eq!(no_cred.reads.load(Ordering::Relaxed), 1);
+        assert!(s.credential_unavailable());
+        assert_eq!(
+            metrics
+                .last_ship
+                .lock()
+                .expect("lock")
+                .last_error
+                .as_deref(),
+            Some("not enrolled")
+        );
     }
 }
