@@ -32,6 +32,7 @@ Contents:
 - [Permissions](#permissions)
 - [Richer data: what to enable](#richer-data-what-to-enable)
 - [Fixtures and golden files](#fixtures-and-golden-files)
+- [Tested on real hosts](#tested-on-real-hosts)
 - [Not yet measured](#not-yet-measured)
 
 ## Distribution detection
@@ -394,8 +395,14 @@ samples, produced by the real collectors and rule pipeline in
 change with `UPDATE_GOLDEN=1 cargo test -p agent-core --test linux_presets` and review the
 diff.
 
+## Tested on real hosts
+
+CI installs the package on Ubuntu 24.04 (x86_64 and aarch64), loads `audit.rules` there and
+checks that every rule is active, and that a program that was run and a file that was created
+in `/etc/cron.d` arrive through `linux-auditd.audit`.
+
 ## Not yet measured
 
 Events per day on an idle and a busy host, CPU and memory with and without the execve audit
-rules, and runs on real Ubuntu, Debian, RHEL, Amazon Linux and Alpine machines are still to
-be done and will be added here.
+rules, and runs on real Debian, RHEL, Amazon Linux and Alpine machines are still to be done
+and will be added here.

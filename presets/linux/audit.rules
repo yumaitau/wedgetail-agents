@@ -29,6 +29,11 @@
 --backlog_wait_time 60000
 -f 1
 
+## Load the other rules when one cannot be, for example a watch in a directory this host does not
+## have (/etc/ssh without OpenSSH). auditctl stops at the first error otherwise, and the program
+## execution rules are the last ones. It still reports the error.
+-c
+
 ## --- Audit configuration and tools ---------------------------------------------------------
 -w /etc/audit/ -p wa -k auditconfig
 -w /etc/libaudit.conf -p wa -k auditconfig

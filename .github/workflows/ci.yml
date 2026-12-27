@@ -105,6 +105,59 @@ jobs:
           dpkg-deb --contents dist/*.deb
           rpm -qpl dist/*.rpm
           rpm -qp --scripts dist/*.rpm
+      - name: The audit rules load, and the agent reads what auditd records
+        run: |
+          set -x
+          rules=presets/linux/audit.rules
+          sudo apt-get install -y auditd
+          sudo install -m 0640 "$rules" /etc/audit/rules.d/50-wedgetail.rules
+          sudo augenrules --check && sudo augenrules --load
+          sudo auditctl -l
+          test "$(sudo auditctl -l | wc -l)" = "$(grep -cE '^-[wa] ' "$rules")"
+          # Without /etc/ssh its watches cannot be loaded, but what comes after them is.
+          sudo mv /etc/ssh /etc/ssh.away
+          if sudo augenrules --load; then echo "the missing directory was not reported"; exit 1; fi
+          test "$(sudo auditctl -l | grep -cE 'key=exec$')" = 2
+          sudo mv /etc/ssh.away /etc/ssh
+          sudo augenrules --load
+          # The preset is selected because auditd runs. There is no such endpoint, so what the
+          # agent collects stays in its buffer.
+          sudo dpkg -i dist/*.deb
+          printf 'endpoint = "https://ingest.example.invalid"\n' \
+            | sudo tee /etc/wedgetail-agent/agent.toml >/dev/null
+          sudo systemctl start wedgetail-agent
+          sleep 8
+          token="wt-audit-$RANDOM"
+          sudo /usr/bin/env echo "$token"
+          sudo touch "/etc/cron.d/$token"
+          sudo rm "/etc/cron.d/$token"
+          sleep 10
+          sudo wedgetail-agent status | grep -E 'linux-auditd\.audit +running'
+          sudo sh -c 'cat /var/lib/wedgetail-agent/buffer/*.seg' > buffer.bin
+          python3 - "$token" <<'PY'
+          import collections, json, sys
+          token, data = sys.argv[1], open("buffer.bin", "rb").read().decode("utf-8", "replace")
+          dec, events, i = json.JSONDecoder(), [], 0
+          while (i := data.find('{"v":1,', i)) >= 0:
+              try:
+                  ev, i = dec.raw_decode(data, i)
+                  events.append(ev)
+              except ValueError:
+                  i += 1
+          print(collections.Counter(e["rule_id"] for e in events))
+          keys = collections.Counter()
+          for e in events:
+              if e["rule_id"] == "linux-auditd.audit" and token in json.dumps(e["fields"]):
+                  records = {r["type"]: r for r in e["fields"]["records"]}
+                  keys[records.get("SYSCALL", {}).get("key")] += 1
+                  last = e
+          print("audit events with the token, by key:", keys)
+          print(json.dumps(last, indent=1))
+          assert keys["exec"] and keys["cron"], "not collected"
+          PY
+          sudo dpkg --purge wedgetail-agent
+          sudo auditctl -D
+          sudo apt-get purge -y auditd
       - name: Install, start, stop and purge the .deb (Ubuntu 24.04 runner)
         run: |
           set -x
