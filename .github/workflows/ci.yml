@@ -354,17 +354,21 @@ jobs:
             useradd ci
             usermod -p "*" ci
             echo "ci ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ci
-            logger -p authpriv.info "wt: rsyslog writes this"
-            for _ in $(seq 30); do
-              if grep -q "wt: rsyslog writes this" /var/log/secure; then break; fi
-              sleep 1
-            done
-            # What counts for the agent is that the file is there and closed to it.
-            grep "wt: rsyslog writes this" /var/log/secure || journalctl -u rsyslog --no-pager -n 20
+            # It cannot read the journal in this container, but makes the file. What counts for the
+            # agent is that it is there and closed to it.
+            for _ in $(seq 15); do test -e /var/log/secure && break; sleep 1; done
             test "$(stat -c "%a %U" /var/log/secure)" = "600 root"
             systemctl restart wedgetail-agent
             sleep 8
           '
+          # The runner's AppArmor profile for this helper also holds in the container, where it keeps
+          # sudo from looking up accounts.
+          sudo apparmor_parser -R /etc/apparmor.d/unix-chkpwd || true
+          docker exec -u ci rhel sudo -n true || {
+            sudo dmesg | grep -i apparmor | tail -n 5
+            docker exec rhel sh -c 'ls -l /etc/shadow /usr/sbin/unix_chkpwd; cat /etc/pam.d/sudo'
+            exit 1
+          }
           docker exec -u ci -w /tmp rhel /scripts/linux-logins.sh journald
           docker rm -f rhel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
