@@ -422,7 +422,8 @@ All token values are strings exactly as `praudit -r` prints them (numbers in dec
   start. A new rule is caught up from 2 seconds before it started.
   While nothing matches, the checkpoint still moves forward every 5 minutes, so a rule that
   seldom matches catches up on the outage as well. The catch-up covers at most the last 24
-  hours. `log stream` drops events when it is not read (900 of 2,500 arrived after 8 seconds),
+  hours. If `log show` fails, as it may while the host starts, it is run up to three times.
+  `log stream` drops events when it is not read (900 of 2,500 arrived after 8 seconds),
   so it is read into memory, up to 8 MiB, during a catch-up. If that is not enough, or the agent
   could not take events for over 3 seconds because its disk was full, the rule shows an error
   and reads the time again from its checkpoint. Tested in

@@ -161,6 +161,25 @@ pub struct FilePosition {
     pub ino: u64,
     /// Byte offset just after the last complete line handed to the pipeline.
     pub offset: u64,
+    /// A hash of the bytes just before `offset`, to tell whether the file was written anew.
+    /// Not there in checkpoints written by 0.1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<u64>,
+}
+
+impl FilePosition {
+    pub(crate) fn at((dev, ino): (u64, u64), offset: u64) -> Self {
+        Self {
+            dev,
+            ino,
+            offset,
+            mark: None,
+        }
+    }
+
+    pub(crate) fn id(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
 }
 
 /// A collector's resume position, saved by the runtime after events are buffered.
@@ -173,6 +192,11 @@ pub enum Checkpoint {
         /// had, where there is a new file at that path.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rotated: Vec<(PathBuf, FilePosition)>,
+        /// A hash of the paths of the rule, if every file they match is in `files`: one that is
+        /// not there when the agent starts again is then new. Not there in checkpoints written
+        /// by 0.1.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<u64>,
     },
     Journald {
         cursor: String,

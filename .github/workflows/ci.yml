@@ -295,6 +295,8 @@ jobs:
             rpm -e wedgetail-agent
             test ! -e /usr/bin/wedgetail-agent
           '
+      - name: No line is lost or sent twice when logrotate rotates logs
+        run: .github/scripts/logrotate.sh "target/${{ matrix.target }}/release/wedgetail-agent"
       # No systemd, no package: the static binary, run as root, with busybox's syslogd.
       - name: Logins, sudo and new users are collected (Alpine container)
         run: |
@@ -398,6 +400,22 @@ jobs:
             exit 1
           }
           docker exec -u ci -w /tmp rhel /scripts/linux-logins.sh journald
+          # As after a reboot: RHEL keeps its journal in memory unless told otherwise, so the entry
+          # that was read last is gone.
+          docker exec rhel bash -euxc '
+            systemctl stop wedgetail-agent
+            rm -rf /run/log/journal/* /var/log/journal/*
+            systemctl restart systemd-journald
+            useradd wt-after-reboot
+            sleep 1
+            journalctl -t useradd -o cat | tee /tmp/want
+            grep -q "name=wt-after-reboot" /tmp/want
+            systemctl start wedgetail-agent
+            sleep 10
+            while read -r message; do
+              grep -qaF "$message" /var/lib/wedgetail-agent/buffer/*.seg || { echo "lost: $message"; exit 1; }
+            done < /tmp/want
+          '
           PATH="$RUNNER_TEMP/ansible/bin:$PATH" .github/scripts/ansible-role-rhel.sh rhel "$RUNNER_TEMP/rpm/new.rpm"
           docker rm -f rhel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

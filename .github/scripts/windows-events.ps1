@@ -1,7 +1,7 @@
 # Do what the Windows presets are for on this machine, and look for each event in the buffer of the
 # installed agent. For CI only: it changes the audit policy and PowerShell logging, and makes and
 # removes a service, a scheduled task, a firewall rule and a WMI subscription. Never run it on a real
-# host. Nothing is sent: there is no such endpoint.
+# host: it clears its Security and System logs. Nothing is sent: there is no such endpoint.
 
 $ErrorActionPreference = 'Stop'
 $data = "$env:ProgramData\Wedgetail"
@@ -94,19 +94,40 @@ function Find($events, $want) {
         $_.Contains("`"rule_id`":`"$rule`"") -and $_.Contains($text) -and ($null -eq $id -or $_.Contains("`"EventID`":$id,"))
     }
 }
-$deadline = (Get-Date).AddSeconds(90)
-do {
-    Start-Sleep -Seconds 3
-    $events = @(Collected | Where-Object { $_.Contains($run) -or $_.Contains('big.ps1') })
-    $missing = @($expected | Where-Object { -not (Find $events $_) })
-} while ($missing -and (Get-Date) -lt $deadline)
-foreach ($want in $expected) { Write-Host "$(@(Find $events $want).Count) x $($want[0]) ($($want[1]), $($want[2]))" }
-if ($missing) {
-    Get-Content "$data\state\agent.log" -Tail 40
-    throw "not collected: $(($missing | ForEach-Object { $_[0] }) -join '; ')"
+# Wait for all that is expected, and return the events that were looked through.
+function WaitForAll($expected, $words) {
+    $deadline = (Get-Date).AddSeconds(90)
+    do {
+        Start-Sleep -Seconds 3
+        $events = @(Collected | Where-Object { $event = $_; $words | Where-Object { $event.Contains($_) } })
+        $missing = @($expected | Where-Object { -not (Find $events $_) })
+    } while ($missing -and (Get-Date) -lt $deadline)
+    foreach ($want in $expected) { Write-Host "$(@(Find $events $want).Count) x $($want[0]) ($($want[1]), $($want[2]))" }
+    if ($missing) {
+        Get-Content "$data\state\agent.log" -Tail 40
+        throw "not collected: $(($missing | ForEach-Object { $_[0] }) -join '; ')"
+    }
+    $events
 }
+$events = WaitForAll $expected $run, 'big.ps1'
 $script = @(Find $events $expected[9])
 if ($script.Count -ne 1 -or -not $script[0].Contains("$run-script-start") -or -not $script[0].Contains('"script_block_parts"')) {
     throw "the script did not arrive once, whole and put together from its parts ($($script.Count) events)"
 }
+
+# Stop the agent, clear the logs and do something: what comes after the clearing must not be lost.
+Stop-Service WedgetailAgent
+foreach ($log in 'Security', 'System') {
+    wevtutil cl $log
+    if ($LASTEXITCODE -ne 0) { throw "could not clear $log" }
+}
+sc.exe create "$run-after" binPath= 'C:\Windows\System32\cmd.exe /c exit 0' | Out-Null
+sc.exe delete "$run-after" | Out-Null
+Start-Service WedgetailAgent
+WaitForAll @(
+    @('the Security log cleared', 'windows-security.policy', 1102, 'LogFileCleared'),
+    @('the System log cleared', 'windows-system.core', 104, 'LogFileCleared'),
+    @('a new service after that, in Security', 'windows-security.services', 4697, "$run-after"),
+    @('a new service after that, in System', 'windows-system.core', 7045, "$run-after")
+) "$run-after", 'LogFileCleared' | Out-Null
 Remove-Item $work -Recurse -Force

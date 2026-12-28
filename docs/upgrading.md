@@ -84,6 +84,17 @@ sudo wedgetail-agent enrol --force < token.txt
 - An event over 256 KiB is cut to fit and marked `attrs.truncated`, not dropped.
 - When redaction finds a secret in a parsed line that the raw line only held escaped, the raw line
   is left out: `body` is null and `attrs.body_removed` is set.
+- A log file that was truncated, or replaced, while the agent was stopped is read from its start even
+  if it has grown past where the agent was up to.
+- With logrotate's `copytruncate`, lines written just before the truncation are read from the copy.
+  A glob that matches the copy (`app.log*`) no longer sends the whole of it again.
+- A log file that is created while the agent is stopped, such as a new day's, is read from its start.
+  With `start_at = "end"`, the default, what it held when the agent started was left out. This starts
+  with the second start of the new version.
+- On Linux hosts with systemd 252 or older, such as RHEL 8 and 9, a rule that reads the journal no
+  longer misses its first event after a reboot if the journal is kept in memory.
+- On Windows, a rule whose log was cleared or made anew while the agent was stopped reads all that
+  is in it.
 - UTF-16 log files arrive as readable text, so filters and parsers for them start to match.
 - Only one agent runs with a state directory. `wedgetail-agent run` by hand ends with `another agent
   is running` until the service is stopped.

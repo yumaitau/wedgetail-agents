@@ -88,6 +88,17 @@ pub fn bookmark_matches_query(bookmark_xml: &str, channel: &str, query: &str) ->
     })
 }
 
+/// The record number in a bookmark for one channel.
+pub fn bookmark_record_id(bookmark_xml: &str) -> Option<u64> {
+    let root = parse_tree(bookmark_xml).ok()?;
+    let mut bookmarks = root.children.iter().filter(|n| n.name == "Bookmark");
+    let (one, None) = (bookmarks.next()?, bookmarks.next()) else {
+        return None;
+    };
+    let (_, id) = one.attrs.iter().find(|(k, _)| k == "RecordId")?;
+    id.parse().ok()
+}
+
 /// Whether `query` reads `channel` and no other, so a position in `channel` is the position of
 /// the whole subscription. A rule's own `<QueryList>` may name several.
 pub fn reads_only(channel: &str, query: &str) -> bool {
@@ -648,6 +659,18 @@ mod tests {
         // The structured query is itself well-formed XML.
         let mut reader = quick_xml::Reader::from_str(&x);
         while !matches!(reader.read_event().expect("well-formed"), Event::Eof) {}
+    }
+
+    #[test]
+    fn record_ids_are_read_from_bookmarks_for_one_channel() {
+        let id = |marks: &str| bookmark_record_id(&format!("<BookmarkList>{marks}</BookmarkList>"));
+        let one = "<Bookmark Channel='System' RecordId='42' IsCurrent='true'/>";
+        assert_eq!(id(one), Some(42));
+        assert_eq!(id(&one.repeat(2)), None);
+        assert_eq!(id("<Bookmark Channel='System' RecordId='-1'/>"), None);
+        assert_eq!(id("<Bookmark Channel='System'/>"), None);
+        assert_eq!(id(""), None);
+        assert_eq!(bookmark_record_id("<not xml"), None);
     }
 
     #[test]

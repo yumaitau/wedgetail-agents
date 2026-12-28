@@ -811,11 +811,13 @@ mod collector {
                     dev: t.dev,
                     ino: t.ino,
                     offset: t.offset,
+                    mark: None,
                 },
             );
             Some(Checkpoint::File {
                 files,
                 rotated: Vec::new(),
+                paths: None,
             })
         }
     }
@@ -893,6 +895,7 @@ mod collector {
                         dev: t.dev,
                         ino: t.ino,
                         offset: t.offset,
+                        mark: None,
                     },
                 )
             });

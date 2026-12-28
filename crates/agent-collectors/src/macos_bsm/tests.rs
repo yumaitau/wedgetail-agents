@@ -561,6 +561,7 @@ mod os_tests {
         c.start(Some(Checkpoint::File {
             files,
             rotated: Vec::new(),
+            paths: None,
         }))
         .expect("restart");
         let (ids, checkpoint) = drain(&mut c);
