@@ -62,6 +62,11 @@ Authentication (`linux-core.sshd`, `linux-core.auth`):
    `/var/log/messages` (`.messages`).
 4. With none of them the file rule stays on and picks the file up when it appears.
 
+While the agent reads such a file, it watches that a syslog service still runs. If it is stopped for
+more than half a minute, the rules that read its files are shown as `error` in `status` and in the
+heartbeat until it is back: the file would look like that of a quiet host. The agent does not switch
+to the journal by itself. Disable the service and reload the agent for that.
+
 | Host (as shipped) | Authentication | Kernel | Cron |
 | --- | --- | --- | --- |
 | Ubuntu 22.04 / 24.04 server (rsyslog) | `/var/log/auth.log` | journal | journal |

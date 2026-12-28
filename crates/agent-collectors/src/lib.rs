@@ -30,6 +30,7 @@ pub mod macos_unified;
 mod open;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod subprocess;
+mod syslog;
 pub mod time;
 pub mod utmp;
 pub mod wineventlog;

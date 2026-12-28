@@ -38,6 +38,14 @@ const SYSTEMD_DIRS: &[&str] = &[
     "/lib/systemd/system",
 ];
 
+/// Where systemd keeps the control group of a service while it runs: with version 2, version 1
+/// and both.
+const SYSTEM_SLICES: &[&str] = &[
+    "/sys/fs/cgroup/system.slice",
+    "/sys/fs/cgroup/systemd/system.slice",
+    "/sys/fs/cgroup/unified/system.slice",
+];
+
 /// Longest os-release file read.
 const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
 
@@ -186,6 +194,23 @@ pub fn syslog_enabled(dirs: &[PathBuf]) -> bool {
     })
 }
 
+/// Whether a syslog service is running: systemd keeps a control group for it as long as it does.
+/// `None` if there are no control groups to look at in `slices`.
+pub fn syslog_active(slices: &[PathBuf]) -> Option<bool> {
+    let slice = slices.iter().find(|slice| slice.is_dir())?;
+    Some(SYSLOG_UNITS.iter().any(|unit| slice.join(unit).is_dir()))
+}
+
+/// The directories of this host for [`syslog_enabled`].
+pub fn systemd_dirs() -> Vec<PathBuf> {
+    SYSTEMD_DIRS.iter().map(Into::into).collect()
+}
+
+/// The directories of this host for [`syslog_active`].
+pub fn system_slices() -> Vec<PathBuf> {
+    SYSTEM_SLICES.iter().map(Into::into).collect()
+}
+
 /// Where authentication messages (sshd, sudo, su, PAM, logind, useradd, ...) are read.
 ///
 /// The family's own file wins when it exists and is still written (`syslog`: a syslog service
@@ -276,12 +301,7 @@ pub mod checks {
     }
 
     fn syslog() -> bool {
-        super::syslog_enabled(
-            &super::SYSTEMD_DIRS
-                .iter()
-                .map(Into::into)
-                .collect::<Vec<_>>(),
-        )
+        super::syslog_enabled(&super::systemd_dirs())
     }
 
     fn auth(source: Source) -> bool {

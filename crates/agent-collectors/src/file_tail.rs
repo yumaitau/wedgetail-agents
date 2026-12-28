@@ -38,6 +38,7 @@ use serde_json::{Map, Value};
 
 use crate::hash::Fnv;
 use crate::open::{open_canonical, open_checked};
+use crate::syslog::SyslogWatch;
 use crate::{
     Batch, Checkpoint, Collector, CollectorError, EventTemplate, FilePosition, MAX_POLL_BYTES,
     auditd, time, utmp,
@@ -364,6 +365,8 @@ pub struct FileTail {
     warned_overflow: bool,
     /// The first file or directory the latest scan could not read, and why.
     unreadable: Option<String>,
+    /// For the files of a syslog service.
+    syslog: Option<SyslogWatch>,
     chunk: Vec<u8>,
 }
 
@@ -717,6 +720,7 @@ impl FileTail {
             warned: HashMap::new(),
             warned_overflow: false,
             unreadable: None,
+            syslog: None,
             chunk: vec![0; READ_CHUNK],
         })
     }
@@ -2012,11 +2016,13 @@ impl Collector for FileTail {
         &self.template.rule_id
     }
 
-    /// Only while no file is followed: a rule often names files of which a host has just one.
+    /// What is wrong with a file counts only while none is followed: a rule often names files of
+    /// which a host has just one.
     fn problem(&self) -> Option<&str> {
         (self.harvesters.is_empty() && self.parked.values().all(|p| p.waiting_since.is_some()))
             .then_some(self.unreadable.as_deref())
             .flatten()
+            .or_else(|| self.syslog.as_ref()?.problem())
     }
 
     fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
@@ -2041,6 +2047,8 @@ impl Collector for FileTail {
         self.warned.clear();
         self.warned_overflow = false;
         self.unreadable = None;
+        let plain = self.watches.iter().filter(|w| w.glob.is_none());
+        self.syslog = SyslogWatch::for_paths(plain.map(|w| w.path.as_path()));
         self.rewritten.clear();
         self.copies.clear();
         self.first_scan = true;
@@ -2054,6 +2062,9 @@ impl Collector for FileTail {
 
     fn poll(&mut self, max_events: usize, wait: Duration) -> Result<Batch, CollectorError> {
         let deadline = Instant::now() + wait;
+        if let Some(syslog) = &mut self.syslog {
+            syslog.check(Instant::now());
+        }
         let mut events = Vec::new();
         let mut assembled = Vec::new();
         let mut audit = Vec::new();
