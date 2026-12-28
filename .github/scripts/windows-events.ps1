@@ -69,10 +69,10 @@ if ($ssh) {
     Remove-Item "$work\askpass.cmd", Env:SSH_ASKPASS, Env:SSH_ASKPASS_REQUIRE
     # docs/presets/windows.md says that these do not have the address.
     Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4624, 4625 } -MaxEvents 200 | ForEach-Object {
-        $data = @{}
-        ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $data[$_.Name] = $_.'#text' }
-        if ($data.TargetUserName -like "$run-*" -and $data.ProcessName -like '*ssh*') {
-            Write-Host "logon event $($_.Id) of the SSH login: type $($data.LogonType), address '$($data.IpAddress)', port '$($data.IpPort)'"
+        $logon = @{}
+        ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $logon[$_.Name] = $_.'#text' }
+        if ($logon.TargetUserName -like "$run-*" -and $logon.ProcessName -like '*ssh*') {
+            Write-Host "logon event $($_.Id) of the SSH login: type $($logon.LogonType), address '$($logon.IpAddress)', port '$($logon.IpPort)'"
         }
     }
 } else { Write-Host 'no SSH server here' }
