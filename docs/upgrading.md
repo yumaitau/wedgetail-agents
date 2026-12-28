@@ -168,6 +168,8 @@ sudo wedgetail-agent enrol --force < token.txt
   WMI persistence, tampering with either of them, and items put back from quarantine.
 - `wedgetail-agent status` says when `agent.toml` or a rule file is invalid, as the agent would not start
   again with it.
+- On Linux, a certificate authority that is added or replaced on the host is trusted without a restart of
+  the agent. The packages recommend `ca-certificates`.
 - In the agent's own log, further lines of a message are indented and control characters are written as
   escapes.
 - A full batch gets through on a slow link too. It was given up after two minutes before, and sent again

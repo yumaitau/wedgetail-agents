@@ -28,7 +28,7 @@ const BUFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const UNREADABLE_TRIES: u32 = 6;
 
 /// How long a request may take, unless a batch needs longer on a slow link.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bytes a second of the slowest link that a batch is waited for on. A full one takes under nine
 /// minutes at this rate.
 const SLOWEST_UPLOAD: u64 = 2048;
@@ -179,6 +179,10 @@ fn foreign(status: u16) -> String {
 /// The HTTP client for every agent request: rustls (TLS 1.2 and 1.3 only, the ring provider)
 /// with the OS certificate verifier, which is always on; no redirects; `https://` only. Plain
 /// HTTP exists only for the in-process test server, so release builds cannot use it.
+///
+/// Each request has to set its own timeout, even if it is the same. Otherwise ureq keeps the
+/// certificate authorities that Linux trusted at the first request, and one that is added or replaced
+/// later is not trusted before the agent starts again.
 ///
 /// Through a proxy the connection is a `CONNECT` tunnel: the proxy looks up the endpoint's name
 /// and relays the encrypted connection.
@@ -961,6 +965,117 @@ mod tests {
         assert!(s.ship_once(&buffer, &Stop::new()).expect("ship"));
         assert_eq!(server.requests().len(), tries + 1);
         assert_eq!(lock(&buffer).pending_records(), 0);
+    }
+
+    const TLS_DIR: &str = "WEDGETAIL_TEST_TLS_DIR";
+
+    /// The rest runs in a process of its own, as `SSL_CERT_FILE` is for all of a process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_certificate_authority_added_later_is_trusted() {
+        let dir = TempDir::new("ship-tls");
+        std::fs::create_dir_all(&dir.0).expect("mkdir");
+        std::fs::write(
+            dir.0.join("ext"),
+            "basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1\n",
+        )
+        .expect("write");
+        let new_key = "-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes";
+        for args in [
+            format!("req -x509 {new_key} -keyout other.key -out roots.pem -days 2 -subj /CN=other"),
+            format!("req -x509 {new_key} -keyout ca.key -out ca.pem -days 2 -subj /CN=ca"),
+            format!("req -new {new_key} -keyout key.pem -out leaf.csr -subj /CN=leaf"),
+            "x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out leaf.pem".into(),
+        ] {
+            let out = std::process::Command::new("openssl")
+                .args(args.split(' '))
+                .current_dir(&dir.0)
+                .output()
+                .expect("openssl");
+            assert!(out.status.success(), "{args}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args(["shipper::tests::tls_test_process", "--exact", "--nocapture"])
+            .env(TLS_DIR, &dir.0)
+            .env("SSL_CERT_FILE", dir.0.join("roots.pem"))
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .expect("run");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("all trusted"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn tls_test_process() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let Some(dir) = std::env::var_os(TLS_DIR).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let certificate = CertificateDer::from_pem_file(dir.join("leaf.pem")).expect("leaf");
+        let key = PrivateKeyDer::from_pem_file(dir.join("key.pem")).expect("key");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .expect("certificate");
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("https://{}", listener.local_addr().expect("address"));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let tls = rustls::ServerConnection::new(Arc::clone(&config)).expect("tls");
+                let mut reader =
+                    BufReader::new(rustls::StreamOwned::new(tls, stream.expect("accept")));
+                let (mut line, mut length) = (String::new(), 0);
+                // Ends at once if the client does not trust the certificate.
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(n) = lower.strip_prefix("content-length:") {
+                        length = n.trim().parse().expect("length");
+                    }
+                    line.clear();
+                }
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let body = format!(r#"{{"credential":"{CRED}","accepted":1}}"#);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let stream = reader.get_mut();
+                let _ = stream.write_all(reply.as_bytes());
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+            }
+        });
+
+        let mut s = shipper(&url, 1);
+        let client = crate::enrolment::Client::new(&url).expect("client");
+        let secret = Secret::new(CRED.into());
+        for _ in 0..2 {
+            let outcome = s.post("id", b"body", CRED);
+            assert!(matches!(outcome, Outcome::Retry { .. }), "{outcome:?}");
+            let refused = client.rotate(&secret);
+            assert!(
+                matches!(refused, Err(crate::enrolment::ApiError::Tls(_))),
+                "{refused:?}"
+            );
+        }
+        std::fs::copy(dir.join("ca.pem"), dir.join("roots.pem")).expect("trust");
+        let outcome = s.post("id", b"body", CRED);
+        assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+        client.rotate(&secret).expect("rotate");
+        let mut out = io::stdout();
+        writeln!(out, "all trusted").expect("print");
     }
 
     /// Nothing that does not answer is waited for without end, and little is not waited for long.

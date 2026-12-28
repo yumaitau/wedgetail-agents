@@ -221,7 +221,9 @@ Every request (enrol, rotate, events) uses the same HTTP client:
 - rustls with the ring provider, so TLS 1.2 and 1.3 only (older versions are not
   implemented). No OpenSSL.
 - Certificates are verified by the operating system's verifier (`rustls-platform-verifier`),
-  always. There is no "insecure" flag.
+  always. There is no "insecure" flag. On Linux that is the list of the package `ca-certificates`, which
+  the .deb and .rpm recommend. A certificate authority that is added there is trusted from the next
+  connection on.
 - Redirects are not followed; connect timeout 15 seconds, whole-request timeout 120 seconds. A
   batch that took longer is given more time, up to what it needs at 16 kbit/s (under nine minutes for a
   full one). A stop or reload waits at most 10 seconds for a request in progress; its batch is sent again

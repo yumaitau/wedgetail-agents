@@ -113,6 +113,8 @@ jobs:
       - name: Inspect packages
         run: |
           dpkg-deb --info dist/*.deb
+          dpkg-deb --field dist/*.deb Recommends | grep -x ca-certificates
+          rpm -qp --recommends dist/*.rpm | grep '^ca-certificates'
           dpkg-deb --contents dist/*.deb
           rpm -qpl dist/*.rpm
           rpm -qp --scripts dist/*.rpm
