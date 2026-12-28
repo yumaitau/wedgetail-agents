@@ -42,11 +42,17 @@ for kind in $kinds; do
     rename) how="create" ;;
     rename-glob) how="create; compress; delaycompress" ;;
   esac
-  printf '%s {\n  rotate 20\n' "$dir/log/$kind/app.log"
-  echo "  $how" | tr ';' '\n'
-  echo "}"
-done > "$dir/logrotate.conf"
-chmod 600 "$dir/etc/agent.toml" "$dir/logrotate.conf"
+  {
+    printf '%s {\n  rotate 20\n' "$dir/log/$kind/app.log"
+    echo "  $how" | tr ';' '\n'
+    echo "}"
+  } > "$dir/logrotate-$kind.conf"
+done
+cat "$dir"/logrotate-*.conf > "$dir/logrotate.conf"
+# A file that is compressed before the agent sees it is lost to it, so these are not rotated twice.
+rm "$dir"/logrotate-*-glob.conf
+cat "$dir"/logrotate-*.conf > "$dir/logrotate-again.conf"
+chmod 600 "$dir/etc/agent.toml" "$dir"/logrotate*.conf
 
 start() {
   "$agent" --config "$dir/etc/agent.toml" run >> "$dir/agent.log" 2>&1 &
@@ -65,7 +71,7 @@ burst() {
     for kind in $kinds; do echo "line $n of $kind" >> "$dir/log/$kind/app.log"; done
   done
 }
-rotate() { logrotate --force --state "$dir/logrotate.state" "$dir/logrotate.conf"; }
+rotate() { logrotate --force --state "$dir/logrotate.state" "$dir/$1.conf"; }
 
 start
 for round in 1 2 3 4 5 6; do
@@ -74,7 +80,13 @@ for round in 1 2 3 4 5 6; do
   if [ $((round % 2)) = 0 ]; then stop; fi
   # Not read yet when the file is rotated.
   burst
-  rotate
+  rotate logrotate
+  if [ $((round % 2)) = 0 ]; then
+    # A file that comes and goes while the agent is stopped. The dated names have seconds.
+    sleep 1.1
+    burst
+    rotate logrotate-again
+  fi
   # More than was in it before, sometimes.
   for _ in $(seq $((round % 3 + 1))); do burst; done
   if [ $((round % 2)) = 0 ]; then start; fi
