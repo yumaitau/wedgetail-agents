@@ -1,8 +1,11 @@
 //! systemd journal, read through `journalctl -o json --follow`.
 //!
-//! The checkpoint is the journal cursor of the last event; a restart passes it to
-//! `--after-cursor`. Until a rule has had an event it is the time the rule started, written as
-//! a cursor holding only that, so the first event is not missed if it comes during a restart.
+//! The checkpoint is the journal cursor of the last event. A restart passes it to `--cursor`,
+//! which starts with that entry, and leaves the entry out here. `--after-cursor` would do that
+//! itself, but up to at least systemd 252 it leaves out the next one if that entry is gone, as it
+//! is after a reboot when the journal is only kept in memory. Until a rule has had an event the
+//! checkpoint is the time the rule started, written as a cursor holding only that, so the first
+//! event is not missed if it comes during a restart.
 //! Parsing is portable so it is tested on every OS; the collector itself is
 //! Linux only.
 
@@ -140,7 +143,7 @@ pub fn is_valid_cursor(cursor: &str) -> bool {
     !cursor.is_empty() && cursor.len() <= 1024 && cursor.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
-/// Whether a `journalctl` exit error indicates that `--after-cursor` rejected the saved cursor.
+/// Whether a `journalctl` exit error indicates that it rejected the saved cursor.
 pub fn is_cursor_error(message: &str) -> bool {
     message.to_ascii_lowercase().contains("cursor")
 }
@@ -149,6 +152,18 @@ pub fn is_cursor_error(message: &str) -> bool {
 /// it accepts one with only `t`, the time in hexadecimal microseconds.
 pub fn time_cursor(us: u64) -> String {
     format!("t={us:x}")
+}
+
+/// Whether both are cursors of the same entry: the same number in the same sequence.
+pub fn is_same_entry(a: &str, b: &str) -> bool {
+    let field = |cursor: &str, name: &str| {
+        let mut fields = cursor.split(';').filter_map(|f| f.split_once('='));
+        fields.find(|(n, _)| *n == name).map(|(_, v)| v.to_owned())
+    };
+    a == b
+        || ["s", "i"]
+            .iter()
+            .all(|name| field(a, name).is_some_and(|v| field(b, name) == Some(v)))
 }
 
 /// The time in a [`time_cursor`]; `None` for the cursor of an entry.
@@ -203,11 +218,7 @@ pub fn journalctl_args(
         format!("--output-fields={}", FIELDS.join(",")),
     ];
     match cursor {
-        // The entry at a time cursor has not been sent, unlike that of an entry's own cursor.
-        Some(c) if cursor_time(c).is_some() => {
-            args.extend([format!("--cursor={c}"), "--no-tail".to_owned()]);
-        }
-        Some(c) => args.extend([format!("--after-cursor={c}"), "--no-tail".to_owned()]),
+        Some(c) => args.extend([format!("--cursor={c}"), "--no-tail".to_owned()]),
         None => args.push("--lines=0".to_owned()),
     }
     // A single level keeps it and every more severe one.
@@ -229,8 +240,8 @@ mod collector {
     use std::time::{Duration, Instant};
 
     use super::{
-        is_cursor_error, journalctl_args, parse_cut_line, parse_line, select_start_cursor,
-        time_cursor,
+        is_cursor_error, is_same_entry, journalctl_args, parse_cut_line, parse_line,
+        select_start_cursor, time_cursor,
     };
     use crate::subprocess::LineProcess;
     use crate::{
@@ -338,7 +349,11 @@ mod collector {
                     continue;
                 };
                 bytes += line.bytes.len();
-                self.resumed_with_cursor = None;
+                // Only the first entry can be the one that was read last.
+                let resumed_with = self.resumed_with_cursor.take();
+                if resumed_with.is_some_and(|c| is_same_entry(&c, &entry.cursor)) {
+                    continue;
+                }
                 self.rejected_cursor = None;
                 self.cursor = Some(entry.cursor);
                 let mut event = self.template.event(entry.ts_us, None, entry.fields);
@@ -472,7 +487,7 @@ mod tests {
             Some(4),
         );
         assert!(args.contains(&"--priority=4".to_owned()));
-        assert!(args.contains(&"--after-cursor=s=1;i=2".to_owned()));
+        assert!(args.contains(&"--cursor=s=1;i=2".to_owned()));
         assert!(!args.contains(&"--lines=0".to_owned()));
         assert_eq!(
             args.last().map(String::as_str),
@@ -480,10 +495,8 @@ mod tests {
         );
         // `--follow` alone shows only the last 10 entries.
         assert!(args.contains(&"--no-tail".to_owned()));
-        // The first entry after a time has not been sent yet, so it is not skipped.
         let args = journalctl_args(Some("t=65e5a3c8f2a40"), &[], None);
         assert!(args.contains(&"--cursor=t=65e5a3c8f2a40".to_owned()));
-        assert!(!args.iter().any(|a| a.starts_with("--after-cursor")));
         let args = journalctl_args(None, &[], None);
         assert!(!args.contains(&"--no-tail".to_owned()));
         assert!(args.contains(&"--lines=0".to_owned()));
@@ -491,6 +504,23 @@ mod tests {
         assert!(args.contains(&"--output=json".to_owned()));
         // Without it journalctl prints null for any field of 4,096 bytes or more.
         assert!(args.contains(&"--all".to_owned()));
+    }
+
+    #[test]
+    fn the_entry_of_a_cursor_is_recognised() {
+        let last = "s=abc;i=1f;b=2;m=3;t=4;x=5";
+        assert!(is_same_entry(last, last));
+        assert!(is_same_entry(last, "s=abc;i=1f;b=2;m=3;t=9;x=5"));
+        for other in [
+            "s=abc;i=20;b=2;m=4;t=5;x=6",
+            "s=def;i=1f;b=2;m=3;t=4;x=5",
+            "t=4",
+        ] {
+            assert!(!is_same_entry(last, other), "{other}");
+            assert!(!is_same_entry(other, last), "{other}");
+        }
+        // Neither has the fields: not the same just for that.
+        assert!(!is_same_entry("t=4", "t=5"));
     }
 
     #[test]
@@ -643,6 +673,37 @@ mod os_tests {
         send(&ident, "first");
         send(&ident, "second");
         let mut c = Journald::new(template, matches, None);
+        c.start(cp).expect("restart");
+        let (got, _) = collect(&mut c, 3, 5);
+        assert_eq!(got, ["first", "second"]);
+    }
+
+    /// The entry read last may be gone, as after a reboot with a journal kept in memory. Here it is
+    /// one that the rule does not match, which `journalctl` cannot find either.
+    #[test]
+    fn nothing_is_skipped_if_the_last_entry_is_gone() {
+        if !journal_readable() {
+            eprintln!("journal not readable here; skipping");
+            return;
+        }
+        let ident = format!("wt-gone-{}", std::process::id());
+        let template = EventTemplate::new("j", "journald", None, &BTreeMap::new());
+        let rule = |ident: &str| {
+            let matches = vec![format!("SYSLOG_IDENTIFIER={ident}")];
+            Journald::new(template.clone(), matches, None)
+        };
+        let other = format!("{ident}-other");
+        let mut c = rule(&other);
+        c.start(None).expect("start");
+        std::thread::sleep(Duration::from_secs(1));
+        send(&other, "gone");
+        let (got, cp) = collect(&mut c, 1, 20);
+        assert_eq!(got, ["gone"]);
+        drop(c);
+
+        send(&ident, "first");
+        send(&ident, "second");
+        let mut c = rule(&ident);
         c.start(cp).expect("restart");
         let (got, _) = collect(&mut c, 3, 5);
         assert_eq!(got, ["first", "second"]);
