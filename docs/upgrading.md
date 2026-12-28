@@ -131,6 +131,8 @@ sudo wedgetail-agent enrol --force < token.txt
   that host reports no XProtect malware detections. `site-windows-logon` lacks 4647 and the Kerberos
   events. Copy them again from [macOS](presets/macos.md#tuning) and
   [Windows](presets/windows.md#changing-a-preset).
+- New rule `linux-core.services`: systemd's messages when a firewall, auditd, syslog or another
+  security service is started, stopped or killed.
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), package changes from dnf 5, and from Sysmon and Defender what was left out so far, such as
   WMI persistence, tampering with either of them, and what Defender's attack surface rules blocked.

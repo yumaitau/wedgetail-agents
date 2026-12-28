@@ -227,6 +227,10 @@ pub static RULE_CHECKS: &[RuleCheck] = &[
         check: linux::checks::journal,
     },
     RuleCheck {
+        rule_id: "linux-core.services",
+        check: linux::checks::journal,
+    },
+    RuleCheck {
         rule_id: "linux-core.dpkg",
         check: linux::checks::dpkg,
     },

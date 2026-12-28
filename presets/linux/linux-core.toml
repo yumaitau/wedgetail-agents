@@ -141,6 +141,26 @@ type = "journald"
 # Packet LOG lines come from the kernel (linux-core.kernel); this is the daemons themselves.
 units = ["firewalld.service", "ufw.service"]
 
+# --- Security services started and stopped ---------------------------------------------------
+
+[[rule]]
+id = "linux-core.services"
+type = "journald"
+# What systemd (PID 1) says about them: stopping one is a way to go unseen, and it is not the service
+# itself that says so. UNIT is the unit a message is about.
+matches = [
+    "_PID=1",
+    "UNIT=firewalld.service", "UNIT=ufw.service", "UNIT=nftables.service", "UNIT=iptables.service",
+    "UNIT=ip6tables.service", "UNIT=netfilter-persistent.service", "UNIT=auditd.service",
+    "UNIT=rsyslog.service", "UNIT=syslog-ng.service", "UNIT=systemd-journald.service",
+    "UNIT=apparmor.service", "UNIT=fail2ban.service", "UNIT=crowdsec.service",
+    "UNIT=clamav-daemon.service", "UNIT=clamav-freshclam.service", "UNIT=falcon-sensor.service",
+    "UNIT=mdatp.service", "UNIT=wazuh-agent.service", "UNIT=elastic-agent.service",
+    "UNIT=osqueryd.service", "UNIT=sysmon.service", "UNIT=ds_agent.service",
+    "UNIT=wedgetail-agent.service",
+]
+include_match = ['"MESSAGE":"(?:(?:Started|Finished|Stopped|Failed to start) |[^" ]+: (?:Main process exited|Failed with result)\b)']
+
 # --- Package managers -----------------------------------------------------------------------
 
 [[rule]]
