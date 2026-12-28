@@ -161,6 +161,15 @@ $events = WaitForAll $expected $run, 'big.ps1', 'Print Spooler'
 $status = Get-Content "$data\state\status.json" -Raw | ConvertFrom-Json
 $stopped = $status.collectors | Where-Object { $_.rule_id -eq 'windows-system.service-stopped' }
 if ($stopped.state -ne 'running') { throw "the rule for stopped services is $($stopped.state): $($stopped.last_error)" }
+# What the agent uses. It starts no other processes.
+$agent = Get-Process wedgetail-agent
+$before = $agent.TotalProcessorTime
+Start-Sleep -Seconds 30
+$agent.Refresh()
+Write-Host ('CPU over 30 s without much to do: {0:N0} ms' -f ($agent.TotalProcessorTime - $before).TotalMilliseconds)
+Write-Host ('since its start: {0:N1} s of CPU in {1:N0} s, {2:N0} MB working set, {3:N0} MB at most, {4:N0} MB private' -f `
+    $agent.TotalProcessorTime.TotalSeconds, ((Get-Date) - $agent.StartTime).TotalSeconds,
+    ($agent.WorkingSet64 / 1MB), ($agent.PeakWorkingSet64 / 1MB), ($agent.PrivateMemorySize64 / 1MB))
 # As someone would who wants to go unseen. The subscription lives through it.
 wevtutil sl $tasks /e:false
 wevtutil sl $tasks /e:true

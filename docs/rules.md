@@ -425,7 +425,8 @@ The heartbeat (`agent.heartbeat`, every 60 seconds) reports the drop counters:
 "dropped": {"buffer_full": 0, "rate_limited": 1250, "sampled": 9000, "oversize": 0}
 ```
 
-`wedgetail-agent status` shows the same counters.
+`wedgetail-agent status` shows the same counters, and `rejected`: events in batches that the server
+refused for good. The agent log has its reason.
 
 ## Parsers
 

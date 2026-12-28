@@ -70,3 +70,15 @@ print(f"after {time.time() - started:.0f} s:", found)
 assert not bad, bad[:3]
 assert not missing, missing
 PY
+# What the agent uses, with the journalctl processes it runs, which share the limits of its unit.
+cgroup=/sys/fs/cgroup$(systemctl show -p ControlGroup --value wedgetail-agent)
+cpu() { systemctl show -p CPUUsageNSec --value wedgetail-agent; }
+before=$(cpu)
+sleep 30
+echo "CPU over 30 s without much to do: $((($(cpu) - before) / 1000000)) ms"
+systemctl show wedgetail-agent -p TasksCurrent -p MemoryCurrent -p MemoryPeak -p CPUUsageNSec -p ActiveEnterTimestamp
+sudo grep -E '^(anon|file|kernel) ' "$cgroup/memory.stat"
+ps -o rss,time,args -p "$(paste -sd, "$cgroup/cgroup.procs")" | cut -c1-150
+cat "$cgroup/memory.events"
+# Never at its limit, and nothing was killed for it.
+awk '$1 == "max" || $1 ~ /^oom/ { bad += $2 } END { exit bad > 0 }' "$cgroup/memory.events"

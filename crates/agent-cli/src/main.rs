@@ -807,11 +807,12 @@ fn format_status_at(s: &Value, now_us: u64) -> String {
             text(&s["buffer_bytes"])
         ),
         format!(
-            "dropped:     buffer_full {}, oversize {}, sampled {}, rate_limited {}",
+            "dropped:     buffer_full {}, oversize {}, sampled {}, rate_limited {}, rejected {}",
             text(&s["dropped"]["buffer_full"]),
             text(&s["dropped"]["oversize"]),
             text(&s["dropped"]["sampled"]),
-            text(&s["dropped"]["rate_limited"])
+            text(&s["dropped"]["rate_limited"]),
+            text(&s["rejected_events"])
         ),
         format!(
             "sent:        {} events in {} batches",
@@ -1113,7 +1114,7 @@ mod tests {
             "updated": "2026-10-21T08:04:55.000000Z", "uptime_s": 61, "hostname": "web-01",
             "os": "linux", "os_version": "Ubuntu 24.04", "buffer_events": 3, "buffer_bytes": 300,
             "dropped": {"buffer_full": 0, "oversize": 1, "sampled": 0, "rate_limited": 0},
-            "sent_events": 10, "sent_batches": 2, "ship": {"last_success": null, "last_error": "HTTP 503"},
+            "sent_events": 10, "sent_batches": 2, "rejected_events": 7, "ship": {"last_success": null, "last_error": "HTTP 503"},
             "collectors": [{"rule_id": "ssh", "state": "error", "errors": 2, "last_error": "journalctl exited"}]
         });
         let text = format_status_at(&s, now_us);
@@ -1121,6 +1122,7 @@ mod tests {
         assert!(!text.contains("stale"), "{text}");
         assert!(text.contains("web-01 (linux, Ubuntu 24.04)"));
         assert!(text.contains("last error:  HTTP 503"));
+        assert!(text.contains("rate_limited 0, rejected 7"), "{text}");
         assert!(text.contains("journalctl exited"));
 
         // An old running status is flagged as stale; a cleanly stopped status is not.
