@@ -16,6 +16,12 @@ foreach ($guid in '0CCE9215', '0CCE922B', '0CCE9211', '0CCE9227', '0CCE9232') {
 }
 reg add 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' /v ProcessCreationIncludeCmdLine_Enabled /t REG_DWORD /d 1 /f | Out-Null
 reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' /v EnableScriptBlockLogging /t REG_DWORD /d 1 /f | Out-Null
+# PowerShell 7 has a log and a policy of its own.
+if (-not (Get-WinEvent -ListLog 'PowerShellCore/Operational' -ErrorAction SilentlyContinue)) {
+    Write-Host 'registering the log of PowerShell 7'
+    & "$PSHOME\RegisterManifest.ps1"
+}
+reg add 'HKLM\SOFTWARE\Policies\Microsoft\PowerShellCore\ScriptBlockLogging' /v EnableScriptBlockLogging /t REG_DWORD /d 1 /f | Out-Null
 # Off while the agent subscribes, and on once it runs.
 $tasks = 'Microsoft-Windows-TaskScheduler/Operational'
 wevtutil sl $tasks /e:false
@@ -39,6 +45,7 @@ Remove-NetFirewallRule -DisplayName "$run-firewall"
 $lines = @("# $run-script-start") + (1..1500 | ForEach-Object { "`$wtLine$_ = 'line $_ of a script that is long enough to be split'" }) + @("# $run-script-end")
 Set-Content -Path "$work\big.ps1" -Value $lines
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\big.ps1"
+pwsh.exe -NoProfile -Command "'$run-pwsh'" | Out-Null
 # A program that WMI would start: a way to stay on a host. The filter never matches.
 $in = @{ Namespace = 'root/subscription' }
 $filter = New-CimInstance @in -ClassName __EventFilter -Property @{
@@ -83,7 +90,8 @@ $expected = @(
     @('a new firewall rule, in its own log', 'windows-operational.firewall', $null, "$run-firewall"),
     @('a WMI subscription', 'windows-operational.wmi', 5861, "$run-consumer"),
     @('a script, whole', 'windows-powershell.operational', 4104, "$run-script-end"),
-    @('PowerShell started', 'windows-powershell.classic', 400, 'big.ps1')
+    @('PowerShell started', 'windows-powershell.classic', 400, 'big.ps1'),
+    @('a script in PowerShell 7', 'windows-powershell-core.operational', 4104, "$run-pwsh")
 )
 if ($defender) { $expected += , @('a Defender exclusion', 'windows-defender.operational', 5007, "$run-excluded") }
 if ($spooler) { $expected += , @('a service that was killed', 'windows-system.core', $null, '"param1":"Print Spooler"') }
