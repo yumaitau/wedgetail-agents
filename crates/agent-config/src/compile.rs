@@ -145,6 +145,66 @@ impl CompiledRule {
         }
         out
     }
+
+    /// [`Self::redact`], and again with the escapes in the text undone, one level at a time, as
+    /// for JSON in a string in JSON. If that finds something the text is returned as it was at
+    /// that level, redacted: the escaped form would still hold it.
+    pub fn redact_escaped(&self, text: &str) -> Option<String> {
+        let mut found = self.redact(text);
+        // Each level has at most half as many backslashes as the one before.
+        let mut level = unescape(found.as_deref().unwrap_or(text));
+        while let Some(plain) = level {
+            level = match self.redact(&plain) {
+                Some(redacted) if redacted != plain => {
+                    let next = unescape(&redacted);
+                    found = Some(redacted);
+                    next
+                }
+                _ => unescape(&plain),
+            };
+        }
+        found
+    }
+}
+
+/// `text` with one level of escapes undone: those of JSON, `\x22` as nginx writes it, and a
+/// backslash before any other character. `None` if it has none.
+fn unescape(text: &str) -> Option<String> {
+    fn hex(chars: &std::str::Chars<'_>, digits: usize) -> Option<u32> {
+        let text = chars.as_str().get(..digits)?;
+        let all = text.bytes().all(|b| b.is_ascii_hexdigit());
+        all.then(|| u32::from_str_radix(text, 16).ok())?
+    }
+    if !text.contains('\\') {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(kind) = chars.next() else { break };
+        let digits = match kind {
+            'u' => 4,
+            'x' => 2,
+            _ => 0,
+        };
+        match (kind, hex(&chars, digits)) {
+            ('n', _) => out.push('\n'),
+            ('r', _) => out.push('\r'),
+            ('t', _) => out.push('\t'),
+            ('b' | 'f', _) => out.push(' '),
+            ('u' | 'x', Some(code)) => {
+                chars.nth(digits - 1);
+                // Half of a pair stands for a character no pattern can name on its own.
+                out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            (other, _) => out.push(other),
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -185,6 +245,24 @@ exclude_match = ['/healthz']"#,
             Some("login password=[REDACTED] card [REDACTED] token=$1".into())
         );
         assert_eq!(c.redact("nothing here"), None);
+    }
+
+    #[test]
+    fn escapes_are_undone_one_level_at_a_time() {
+        for (text, plain) in [
+            (r#"\"a\": \\n\n"#, "\"a\": \\n\n"),
+            (r"\u0041\x42\u004", "ABu004"),
+            (r"\ud83d\ude00\=\|\]\/", "\u{fffd}\u{fffd}=|]/"),
+            (r"caf\u00e9 \é \xé1 end\", "café é xé1 end"),
+        ] {
+            assert_eq!(unescape(text).as_deref(), Some(plain), "{text}");
+        }
+        assert_eq!(unescape("nothing"), None);
+        // As many levels as fit in a line.
+        let c = CompiledRule::new(&rule("redact = [{ pattern = 'a\"b' }]")).expect("compile");
+        let deep = format!("a{}\"b", "\\".repeat((1 << 16) - 1));
+        assert_eq!(c.redact_escaped(&deep).as_deref(), Some("[REDACTED]"));
+        assert_eq!(c.redact_escaped(r"C:\new\x"), None);
     }
 
     #[test]

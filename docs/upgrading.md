@@ -12,10 +12,10 @@ soon as you can: 0.1.0 has a security problem on both.
 On every system, 0.1.0 sent some secrets that a `redact` pattern should have removed:
 
 - in log files written in UTF-16, as SQL Server and Windows PowerShell 5.1 do, patterns did not match;
-- with `parser = "json"`, a secret in the name of a field was missed if it was written with an
-  escape such as `\u0068`.
+- a secret that was escaped in the log, for example with `\"` or `\u0068` in JSON, was missed: in the
+  line, in the `fields` a parser made of it, and in the names of those fields.
 
-If you have a `file` rule with `redact` for such logs, treat the secrets in them as sent: change
+If you have a rule with `redact` for such logs, treat the secrets in them as sent: change
 them, and look for them in the events you already have. Upgrading does not remove those.
 
 `agent.toml`, `rules.d`, the disk buffer and the agent's position in every log are kept on all
@@ -84,6 +84,8 @@ sudo wedgetail-agent enrol --force < token.txt
 - An event over 256 KiB is cut to fit and marked `attrs.truncated`, not dropped.
 - When redaction finds a secret in a parsed line that the raw line only held escaped, the raw line
   is left out: `body` is null and `attrs.body_removed` is set.
+- A line in which redaction finds an escaped secret and that no parser reads is sent without its
+  escapes.
 - A log file that was truncated, or replaced, while the agent was stopped is read from its start even
   if it has grown past where the agent was up to.
 - If a log was rotated more than once while the agent was stopped, the files in between are read too,
