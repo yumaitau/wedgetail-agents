@@ -3,8 +3,8 @@
 # Each macos_unified rule is one `log stream` process. The predicates are written so the log
 # system filters on its side: every alternative is anchored by `process ==` or
 # `subsystem ==` (never `IN {...}` or a bare `eventMessage` test, which make `log stream`
-# receive and test every message on the system), and every rule but macos-core.sshd streams
-# default-level messages only (info-level streaming costs CPU in diagnosticd). Field reference, volumes and
+# receive and test every message on the system), and only macos-core.sshd and .accounts stream
+# more than default-level messages (info-level streaming costs CPU in diagnosticd). Field reference, volumes and
 # the CPU measurements: docs/presets/macos.md.
 schema_version = 1
 
@@ -41,6 +41,29 @@ predicate = '''
 eventType == "logEvent" AND (process == "sshd" OR process == "sshd-session" OR process == "sshd-auth")
   AND NOT subsystem BEGINSWITH "com.apple."
   AND NOT eventMessage BEGINSWITH "Initial audit status check failed"
+'''
+
+# Accounts and groups: records created, deleted and renamed, passwords set, and changes of who is in a
+# group, of ids and of how an account may log in. opendirectoryd logs each request with the program
+# that made it, at info level, and hides the names. Requests that only read are left out.
+[[rule]]
+id = "macos-core.accounts"
+type = "macos_unified"
+level = "info"
+predicate = '''
+process == "opendirectoryd" AND subsystem == "com.apple.opendirectoryd" AND category == "session" AND (
+  eventMessage CONTAINS " ODNodeCreateRecord request"
+  OR eventMessage CONTAINS " ODNodeReplaceUserRecord request"
+  OR eventMessage CONTAINS " ODRecordDelete request"
+  OR eventMessage CONTAINS " ODRecordChangePassword request"
+  OR ((eventMessage CONTAINS " ODRecordSetValue request" OR eventMessage CONTAINS " ODRecordAddValue request"
+      OR eventMessage CONTAINS " ODRecordRemoveValue request") AND (
+    eventMessage CONTAINS "Attribute: dsAttrTypeStandard:GroupMember"
+    OR eventMessage CONTAINS "Attribute: dsAttrTypeStandard:NestedGroups"
+    OR eventMessage CONTAINS "Attribute: dsAttrTypeStandard:UniqueID"
+    OR eventMessage CONTAINS "Attribute: dsAttrTypeStandard:PrimaryGroupID"
+    OR eventMessage CONTAINS "Attribute: dsAttrTypeStandard:AuthenticationAuthority"))
+)
 '''
 
 # Gatekeeper decisions and prompts, XProtect detections and remediator results, and code

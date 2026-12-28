@@ -146,6 +146,8 @@ sudo wedgetail-agent enrol --force < token.txt
   network protection blocked.
 - `windows-system.service-stopped` knows the names that Defender and the firewall have on Windows Server
   2016 and 2019.
+- New rule `macos-core.accounts`: accounts and groups created, changed and deleted on Macs, and the
+  program that did it. macOS hides their names.
 - New preset `windows-openssh`, selected by `"auto"` where OpenSSH for Windows is installed: SSH logins,
   with the address they came from.
 - New preset `windows-powershell-core`, selected by `"auto"` where PowerShell 7 has registered its log. If

@@ -150,6 +150,34 @@ OpenSSH logs these at info level, which is why they have a rule of their own. ma
 info-level messages in memory for a while and does not write them to disk, so those logged while the
 agent is stopped can be missed.
 
+### `macos-core.accounts`
+
+`macos_unified`, `source_type` `macos.unified`, level `info`.
+
+```text
+process == "opendirectoryd" AND subsystem == "com.apple.opendirectoryd" AND category == "session" AND (
+  eventMessage CONTAINS " ODNodeCreateRecord request"
+  OR eventMessage CONTAINS " ODNodeReplaceUserRecord request"
+  OR eventMessage CONTAINS " ODRecordDelete request"
+  OR eventMessage CONTAINS " ODRecordChangePassword request"
+  OR ((eventMessage CONTAINS " ODRecordSetValue request" OR eventMessage CONTAINS " ODRecordAddValue request"
+      OR eventMessage CONTAINS " ODRecordRemoveValue request") AND (
+    eventMessage CONTAINS "Attribute: dsAttrTypeStandard:GroupMember"
+    OR eventMessage CONTAINS "Attribute: dsAttrTypeStandard:NestedGroups"
+    OR eventMessage CONTAINS "Attribute: dsAttrTypeStandard:UniqueID"
+    OR eventMessage CONTAINS "Attribute: dsAttrTypeStandard:PrimaryGroupID"
+    OR eventMessage CONTAINS "Attribute: dsAttrTypeStandard:AuthenticationAuthority"))
+)
+```
+
+Changes to accounts and groups, as Open Directory's daemon gets them: records created, deleted and
+renamed, passwords set, and changes of who is in a group, of ids and of how an account may log in. Each
+message has the user id, process id and name of the program that asked:
+`UID: 0, EUID: 0, GID: 0, EGID: 0, PID: 3697, PROC: sysadminctl ODNodeCreateRecord request, NodeID: ..., RecordType: dsRecTypeStandard:Users, RecordName: <private>, Attributes: (null)`.
+macOS hides which account or group it is, unless a configuration profile turns private data in the log
+on. Without auditd, which newer versions of macOS may not run, nothing else in the presets tells of a new
+account. What is said above about info level and `macos-core.sshd` holds here too.
+
 ### `macos-core.gatekeeper`
 
 `macos_unified`, `source_type` `macos.unified`, level `default`.
@@ -464,7 +492,7 @@ process, which then tests each one:
 
 So every `macos-core` predicate anchors each alternative with `process ==` or
 `subsystem ==` (never `IN`, never a lone `eventMessage` test), and every rule but
-`macos-core.sshd` streams at level `default`. Info level is what Gatekeeper's and tccd's chattiest messages use, and
+`macos-core.sshd` and `macos-core.accounts` streams at level `default`. Info level is what Gatekeeper's and tccd's chattiest messages use, and
 streaming it cost 0.6 to 2% of a core in `diagnosticd` per rule.
 
 The first draft of the preset (one rule using `process IN {...}`, Gatekeeper and TCC at
@@ -593,6 +621,7 @@ the real `log`.
 | --- | --- | --- |
 | Failed sudo | `unified/failed-sudo.ndjson` | Open Directory lines captured on the test Mac (a real failed password check); the `sudo` line itself is synthesised in the same shape (sudo was not run for this work) |
 | SSH login | `unified/ssh-login.ndjson` | synthesised, with the level and format of real lines from macOS 27.2 |
+| New account | `unified/new-account.ndjson` | the messages of `sysadminctl -addUser` on GitHub's macOS 15.8 and 26.7 runners |
 | Screen sharing session | `unified/screen-sharing.ndjson` | captured on the test Mac (a real session) |
 | New login item | `unified/login-item.ndjson` | captured on the test Mac (BTM registering an app's login item and a launch agent) |
 | Gatekeeper block | `unified/gatekeeper-block.ndjson` | captured on the test Mac: an unsigned, quarantined binary was run and blocked |
@@ -619,7 +648,7 @@ turns auditd on with flags `lo,aa,ad,ex`, runs the agent as the root launchd dae
 `"auto"` presets (so both `macos-core` and `macos-audit` load) and checks from the disk
 buffer that: `macos-core` rules buffer real events (on macOS 14 the `sudo` command line of
 the job's own `sudo /usr/bin/true`), `macos-core.sshd` has a login to an `sshd` that the job
-starts for itself and a refused one, and `macos-audit.trail` reads the live trail (for
+starts for itself and a refused one, `macos-core.accounts` has the creation of an account, and `macos-audit.trail` reads the live trail (for
 example 60 `AUE_EXECVE` records on macOS 14) with no `AUE_MAC_SYSCALL`.
 
 Not done yet (needs hardware, accounts or certificates): an MDM-managed Mac, a signed and
