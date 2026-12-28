@@ -1136,7 +1136,8 @@ mod tests {
             std::thread::spawn(move || agent.run(stop))
         };
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        // It takes a few seconds, but a busy Windows runner needed more than 30.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         while !server
             .requests()
             .iter()
