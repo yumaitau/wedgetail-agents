@@ -52,7 +52,13 @@ done
 section 'The same again changes nothing'
 unchanged
 
+section 'A configuration that only 0.1.0 accepts'
+playbook -e '{"wedgetail_agent_settings": {"state_dir": "/var/lib/wedgetail-agent/../wedgetail-agent"}}'
+systemctl is-active wedgetail-agent
+
 section 'Upgrade to this package'
+# The package does not replace the running agent, as the new one refuses that configuration. The role
+# then corrects it, and has to see to the restart.
 # With a version that is newer whatever the workspace says.
 dpkg-deb -R "$deb" "$work/repack"
 sed -i 's/^Version: .*/Version: 999.0.0-1/' "$work/repack/DEBIAN/control"

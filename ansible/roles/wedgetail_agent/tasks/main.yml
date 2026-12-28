@@ -41,6 +41,28 @@
         enabled: "{{ wedgetail_agent_service_enabled | bool }}"
         state: "{{ wedgetail_agent_service_state }}"
 
+    # The package leaves the agent from before running if the new one refuses the configuration
+    # that was there. By now it is a valid one, and a reload would only give it to the old agent.
+    - name: Look at the program that runs
+      ansible.builtin.command:
+        argv:
+          - sh
+          - -c
+          - pid=$(systemctl show -p MainPID --value "$0") && readlink "/proc/$pid/exe" || true
+          - "{{ wedgetail_agent__service }}"
+      register: wedgetail_agent__program
+      changed_when: false
+      check_mode: false
+      when: wedgetail_agent_service_state == 'started'
+
+    - name: Restart an agent from before the upgrade
+      ansible.builtin.systemd_service:
+        name: "{{ wedgetail_agent__service }}"
+        state: restarted
+      when:
+        - wedgetail_agent_service_state == 'started'
+        - wedgetail_agent__program.stdout is search('\(deleted\)$')
+
 - name: Remove the agent
   ansible.builtin.include_tasks: absent.yml
   when: wedgetail_agent_state == 'absent'
