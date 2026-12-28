@@ -17,10 +17,11 @@ sudo /usr/bin/env echo "$token"
 sudo useradd "$token"
 sudo userdel "$token"
 buffer() { sudo sh -c 'cat /var/lib/wedgetail-agent/buffer/*.seg'; }
-for _ in $(seq 30); do
+for waited in $(seq 0 30); do
   if buffer | grep -a "delete user '$token'" >/dev/null; then break; fi
   sleep 1
 done
+echo "the last message was buffered within $((waited + 1)) s"
 buffer > buffer.bin
 python3 - "$token" "$suffix" <<'PY'
 import collections, json, sys

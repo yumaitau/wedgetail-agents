@@ -173,7 +173,7 @@ jobs:
       - name: Logins, sudo and new users are collected
         run: |
           set -x
-          sudo apt-get install -y openssh-server rsyslog
+          sudo apt-get install -y cron openssh-server rsyslog
           sudo systemctl enable --now rsyslog
           sudo dpkg -i dist/*.deb
           printf 'endpoint = "https://ingest.example.invalid"\n' \
@@ -187,6 +187,7 @@ jobs:
           sudo systemctl start wedgetail-agent
           sleep 8
           .github/scripts/linux-logins.sh journald
+          .github/scripts/linux-activity.sh
           sudo dpkg --purge wedgetail-agent
           sudo systemctl enable --now rsyslog
       - name: Upgrade a running 0.1.0
@@ -292,7 +293,7 @@ jobs:
           docker run --rm -v "$PWD/target/${{ matrix.target }}/release/wedgetail-agent:/usr/bin/wedgetail-agent:ro" \
             -v "$PWD/.github/scripts:/scripts:ro" alpine:latest sh -euxc '
             cat /etc/alpine-release
-            apk add --quiet bash openssh python3 shadow sudo
+            apk add --quiet bash grep openssh python3 shadow sudo
             syslogd
             logger -t wt "there is a log"
             for _ in $(seq 10); do test -s /var/log/messages && break; sleep 1; done
