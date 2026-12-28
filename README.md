@@ -69,7 +69,7 @@ each OS, rotation and revocation.
   on standard input under `no_log`, and runs the service; `wedgetail_agent_state: absent`
   removes it. Tested against a real systemd host.
 - **Windows MSI** (Intune, Group Policy, msiexec): public properties `ENDPOINT`, `PRESETS`,
-  `ENROLTOKEN` (hidden, given to `enrol` on standard input) and `ADD_EVENT_LOG_READERS`
+  `PROXY`, `ENROLTOKEN` (hidden, given to `enrol` on standard input) and `ADD_EVENT_LOG_READERS`
   (default `1`), so no separate `agent.toml` is needed:
   `msiexec /i wedgetail-agent-<v>-x86_64.msi /qn ENDPOINT=https://... PRESETS=auto`. See
   [packaging/windows/README.md](packaging/windows/README.md), including what a token on the
