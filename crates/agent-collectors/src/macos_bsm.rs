@@ -900,11 +900,20 @@ mod collector {
                 )
             });
             self.trail = Some(match saved.or(previous) {
-                Some((_, pos)) => match self.find(pos.ino) {
+                Some((path, pos)) => match self.find(pos.ino) {
                     // The trail we were reading, possibly renamed by a rotation since.
                     Some(path) => Trail::open(&path, Some(pos.offset))?,
-                    // Gone: everything in the current trail is new to us.
-                    None => Trail::open(&current, Some(0))?,
+                    // Deleted, as auditd does with old ones: everything in those after it is
+                    // new to us.
+                    None => {
+                        let next = self.next(&path, current);
+                        log::warn!(
+                            "audit trail {} is gone; reading on from {}",
+                            path.display(),
+                            next.display()
+                        );
+                        Trail::open(&next, Some(0))?
+                    }
                 },
                 None => Trail::open(&current, None)?,
             });
