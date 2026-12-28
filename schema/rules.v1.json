@@ -168,6 +168,25 @@
       },
       "additionalProperties": false
     },
+    "ExcludeGroup": {
+      "description": "`exclude_group = { key = 'request=(\\d+)', match = 'healthz' }`: an event that matches is dropped, and\nso are those after it that belong to the same group.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Regular expression whose first capture group is what the events of a group have in common.",
+          "type": "string"
+        },
+        "match": {
+          "description": "Regular expression: drop the group of an event that matches.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "match"
+      ]
+    },
     "FileFormat": {
       "description": "How a `file` rule turns the bytes of a file into events.",
       "oneOf": [
@@ -473,6 +492,17 @@
           "items": {
             "type": "string"
           }
+        },
+        "exclude_group": {
+          "description": "Drop events that belong together, such as the lines about one request, once one matches.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExcludeGroup"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "exclude_match": {
           "description": "Drop events matching any of these regular expressions.",

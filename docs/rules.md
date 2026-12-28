@@ -185,6 +185,7 @@ rate_limit = { events_per_second = 500, burst = 2000 }
 | `tags` | table of strings | none | At most 32; keys 1 to 64 characters, values up to 256, no control characters. Sent as `attrs.tags`. |
 | `include_match` | list of regex | none | Keep only events matching at least one. At most 32, each at most 1,024 characters. |
 | `exclude_match` | list of regex | none | Drop events matching any. Same limits. |
+| `exclude_group` | `{ key, match }` | none | Drop events that belong together, such as the lines about one request, when only one of them shows that they are not wanted. `key` is a regex whose first capture group is what they have in common; the group of an event that matches the regex `match` is dropped, from that event on. The latest 1,000 groups are remembered. For example `{ key = 'request=(\d+)', match = 'path=/healthz' }`. |
 | `redact` | list of `{ pattern, replace }` | none | At most 32. Every match of `pattern` (a regex) is replaced with `replace` (literal text, default `[REDACTED]`, at most 256 characters; `$1` is not expanded). |
 | `sample_rate` | float | `1.0` | Greater than 0 and at most 1: the fraction of events kept. Dropped events are counted in the heartbeat as `dropped.sampled`. |
 | `rate_limit` | `{ events_per_second, burst }` | none | A token bucket per rule. `events_per_second` 1 to 1,000,000 (required); `burst` 1 to 10,000,000, default `events_per_second`. Events over the limit are dropped and counted as `dropped.rate_limited`. |
@@ -391,8 +392,8 @@ can only narrow it. Without a checkpoint the rule starts at the end of the curre
 Every event from a rule goes through these steps, in order, **before** it is written to the
 disk buffer:
 
-1. `include_match` and `exclude_match`. Dropped events are filtered on purpose and not counted
-   as loss.
+1. `exclude_group`, then `include_match` and `exclude_match`. Dropped events are filtered on purpose
+   and not counted as loss.
 2. `sample_rate`. Dropped events are counted in the heartbeat as `dropped.sampled`.
 3. `rate_limit`. Dropped events are counted in the heartbeat as `dropped.rate_limited`.
 4. `redact`, on the raw line and on every string inside `fields`. A redacted secret never

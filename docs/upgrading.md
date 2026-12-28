@@ -170,6 +170,11 @@ sudo wedgetail-agent enrol --force < token.txt
   2016 and 2019.
 - On Macs whose clock was ahead and set back, a restart again reads what was logged while the agent was
   stopped.
+- `macos-core.tcc` no longer sends requests in which a program only asks whether it may, and
+  `macos-core.persistence` leaves out what is written each time an app starts. On Macs with such programs
+  that was most of what the agent sent.
+- New setting for rules, [`exclude_group`](rules.md#rule-common-fields), which drops events that belong
+  together.
 - New rule `macos-core.accounts`: accounts and groups created, changed and deleted on Macs, and the
   program that did it. macOS hides their names.
 - New preset `windows-openssh`, selected by `"auto"` where OpenSSH for Windows is installed: SSH logins,

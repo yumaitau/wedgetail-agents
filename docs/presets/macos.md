@@ -198,8 +198,9 @@ eventType == "logEvent" AND (
 - Gatekeeper (`syspolicyd`, subsystem `com.apple.syspolicy.exec`, a child of the
   `com.apple.syspolicy` subsystem named in the issue): one
   `GK evaluateScanResult: <result>, PST: (path: <hash>), (team: <team id>), (id: <signing id>), (bundle_id: ...), ...`
-  per assessment of new or quarantined code (`<result>` 0 allowed; non-zero needs a prompt
-  or is blocked), and `Prompt shown (...), waiting for response: PST: ...` when the user is
+  per assessment of new or quarantined code (`<result>` 0 allowed, 1 needs a prompt or is blocked;
+  on macOS 27.2 also 2, for unsigned code that is not quarantined, such as what a compiler has just
+  written: it runs without a prompt, as would a program that a script downloaded), and `Prompt shown (...), waiting for response: PST: ...` when the user is
   shown the "cannot be opened" dialogue. Observed blocking an unsigned, quarantined binary:
   `GK evaluateScanResult: 1, ... (bundle_id: NOT_A_BUNDLE), 1, 0, 1, 0, 7, 7, 0` then
   `Prompt shown (8, 0)`. The info-level detail lines (`GK eval - was allowed: 0, show prompt: 1`,
@@ -221,20 +222,23 @@ eventType == "logEvent" AND (
 process == "tccd" AND subsystem == "com.apple.TCC" AND (
   (eventMessage BEGINSWITH "AUTHREQ_RESULT" AND NOT eventMessage CONTAINS "authReason=11,")
   OR eventMessage BEGINSWITH "AUTHREQ_SUBJECT"
-  OR (eventMessage BEGINSWITH "AUTHREQ_CTX" AND eventMessage CONTAINS "preflight=no")
+  OR eventMessage BEGINSWITH "AUTHREQ_CTX"
   OR eventMessage CONTAINS "Access Record"
 )
 ```
+
+`exclude_group = { key = 'AUTHREQ_[A-Z]+: msgID=([0-9.]+)', match = 'AUTHREQ_CTX: .*preflight=yes' }`
 
 Privacy decisions made by `tccd`. For every access check the system `tccd` writes, at
 default level, `AUTHREQ_CTX` (function, service, whether it is a preflight check),
 `AUTHREQ_ATTRIBUTION` (the accessing and responsible process), sometimes `AUTHREQ_SUBJECT`
 (the requesting app's identifier) and `AUTHREQ_RESULT: msgID=..., authValue=2, authReason=..., ...`;
 lines of one request share the `msgID`. `authValue` is 0 denied, 1 unknown, 2 allowed,
-3 limited; `authReason` 11 means granted by entitlement. On the test Mac that was about
-70 lines a minute, nearly all preflight checks by entitled Apple processes, so the rule keeps
-only results not granted by entitlement (user consent, user settings, MDM policy, denials),
-`AUTHREQ_SUBJECT` lines, non-preflight requests, and lines containing `Access Record`, which
+3 limited; `authReason` 11 means granted by entitlement. Nearly all of it is preflight checks: a
+program asks whether it may, and nothing is accessed. Some ask every few seconds, which on macOS 27.2
+made 170 lines a minute. Only `AUTHREQ_CTX`, the first line of a request, says so, so the agent drops
+the whole request from there on. Of the others the rule keeps `AUTHREQ_CTX`, `AUTHREQ_SUBJECT`, results
+not granted by entitlement (user consent, user settings, MDM policy, denials), and lines containing `Access Record`, which
 tccd writes when access is changed in System Settings or by MDM (not seen on the test Mac,
 where no setting was changed). Routine access checks at info level (`Handling access request
 to kTCCService...`, `REQUEST_MSG`/`REPLY_MSG`) are not collected: streaming info-level `tccd`
@@ -246,7 +250,13 @@ own rule if you want them; an example is under [Tuning](#tuning).
 `macos_unified`, `source_type` `macos.unified`, level `default`. macOS 13 and later.
 
 ```text
-eventType == "logEvent" AND subsystem == "com.apple.backgroundtaskmanagement"
+eventType == "logEvent" AND subsystem == "com.apple.backgroundtaskmanagement" AND NOT (
+  eventMessage BEGINSWITH "saveStoreForUserIdentifier"
+  OR eventMessage BEGINSWITH "BTMStore: store saved"
+  OR eventMessage BEGINSWITH "noteUseOfItemWith"
+  OR eventMessage BEGINSWITH "checkTasksAllowedInBackgroundForAppURL"
+  OR eventMessage BEGINSWITH "itemWithAppURL"
+)
 ```
 
 Background Task Management records every login item, launch agent, launch daemon and app
@@ -258,7 +268,8 @@ extension that registers to run in the background:
 default level (none in three days of observation on the test Mac, against 138,000 launchd
 messages in six hours), so launchd job loads are covered through BTM, which launchd consults
 for every new plist (`launchdWillScanPath`, `registerLaunchItem ... type=legacy agent|daemon`).
-Typical volume is tens of messages a day.
+Typical volume is tens of messages a day. What is left out is written each time an app with such an
+item starts (17 messages a minute on macOS 27.2), and says nothing about new ones.
 
 ### `macos-core.mdm`
 
@@ -544,8 +555,8 @@ lower), counted with `log show --last 24h` and the rule's own predicate:
 | Rule | Events in 24 h |
 | --- | --- |
 | `macos-core.auth` | 315 |
-| `macos-core.gatekeeper` | 2,799 (roughly one per new or changed executable run; most are `GK evaluateScanResult: 0`, allowed) |
-| `macos-core.tcc` | 0 on the test Mac; GitHub's macOS 26 runner logged a handful of `AUTHREQ_SUBJECT`/`AUTHREQ_RESULT` pairs from Software Update in a few minutes |
+| `macos-core.gatekeeper` | 2,799 (roughly one per new or changed executable run; most are `GK evaluateScanResult: 0`, allowed). On a Mac with macOS 27.2 that compiles all day, about 100 a minute, nearly all of them result 2 |
+| `macos-core.tcc` | 0 on the test Mac; GitHub's macOS 26 runner logged a handful of `AUTHREQ_SUBJECT`/`AUTHREQ_RESULT` pairs from Software Update in a few minutes. On macOS 27.2, three for each request that is not a preflight check |
 | `macos-core.persistence` | 251 |
 | `macos-core.mdm` | 146 (not enrolled: these are `mdmclient` errors) |
 | `macos-core.firewall` | 35 |
@@ -599,6 +610,10 @@ exclude_match = [
 ]
 ```
 
+On a Mac that compiles software, add `'"eventMessage":"GK evaluateScanResult: 2,'` to leave out what it
+builds. That also leaves out unsigned programs that came without a quarantine mark, for example with
+`curl`.
+
 Every routine TCC access check, at the cost measured above:
 
 ```toml
@@ -623,6 +638,7 @@ the real `log`.
 | SSH login | `unified/ssh-login.ndjson` | synthesised, with the level and format of real lines from macOS 27.2 |
 | New account | `unified/new-account.ndjson` | the messages of `sysadminctl -addUser` on GitHub's macOS 15.8 and 26.7 runners |
 | Screen sharing session | `unified/screen-sharing.ndjson` | captured on the test Mac (a real session) |
+| TCC requests | `unified/tcc-requests.ndjson` | in the format of real lines from macOS 27.2 |
 | New login item | `unified/login-item.ndjson` | captured on the test Mac (BTM registering an app's login item and a launch agent) |
 | Gatekeeper block | `unified/gatekeeper-block.ndjson` | captured on the test Mac: an unsigned, quarantined binary was run and blocked |
 | Installs | `install.log` | written in the shape of the test Mac's `install.log` |

@@ -1,6 +1,6 @@
 //! The per-rule event pipeline, run by the writer before events reach the disk buffer:
 //!
-//! 1. `include_match` / `exclude_match` (dropped events are filtered, not counted as loss);
+//! 1. `exclude_group`, then `include_match` / `exclude_match` (dropped events are filtered, not counted as loss);
 //! 2. `sample_rate` (dropped events count as `dropped.sampled` in the heartbeat);
 //! 3. `rate_limit`, a token bucket (dropped events count as `dropped.rate_limited`);
 //! 4. `redact`, on the body and on every string in `fields`, so a secret never reaches the
@@ -18,7 +18,7 @@
 //! Event Log) the event's fields as compact JSON.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use agent_collectors::RawEvent;
@@ -61,8 +61,38 @@ impl TokenBucket {
     }
 }
 
+/// The groups of events that `exclude_group` drops, the latest [`Self::MAX`] of them.
+#[derive(Debug, Default)]
+struct DroppedGroups(VecDeque<String>);
+
+impl DroppedGroups {
+    const MAX: usize = 1000;
+    /// Longer ones are not remembered: only the event that matches is dropped then.
+    const MAX_ID_BYTES: usize = 256;
+
+    /// Whether the event with this text is dropped.
+    fn drops(&mut self, rule: &CompiledRule, text: &str) -> bool {
+        let Some((id, matches)) = rule.group(text) else {
+            return false;
+        };
+        let Some(id) = id else { return matches };
+        // The events of a group come soon after each other.
+        if self.0.iter().rev().any(|dropped| dropped == id) {
+            return true;
+        }
+        if matches && id.len() <= Self::MAX_ID_BYTES {
+            if self.0.len() == Self::MAX {
+                self.0.pop_front();
+            }
+            self.0.push_back(id.to_owned());
+        }
+        matches
+    }
+}
+
 #[derive(Debug)]
 struct RuleState {
+    dropped_groups: DroppedGroups,
     compiled: CompiledRule,
     sample_rate: f64,
     bucket: Option<TokenBucket>,
@@ -86,6 +116,7 @@ impl RuleProcessor {
             states.insert(
                 rule.id.clone(),
                 RuleState {
+                    dropped_groups: DroppedGroups::default(),
                     compiled,
                     sample_rate: rule.sample_rate,
                     bucket: rule
@@ -187,8 +218,11 @@ impl Processor for RuleProcessor {
         let Some(rule) = self.rules.get_mut(&event.rule_id) else {
             return Verdict::Keep(event);
         };
-        if rule.compiled.has_filters() && !rule.compiled.keeps(&match_text(&event)) {
-            return Verdict::Filtered;
+        if rule.compiled.has_filters() || rule.compiled.has_groups() {
+            let text = match_text(&event);
+            if rule.dropped_groups.drops(&rule.compiled, &text) || !rule.compiled.keeps(&text) {
+                return Verdict::Filtered;
+            }
         }
         if rule.sample_rate < 1.0 && self.rng.f64() >= rule.sample_rate {
             return Verdict::Sampled;
@@ -335,6 +369,34 @@ parser = "logfmt""#,
         );
         let e = keep(&mut p, event(Some("user=\"unterminated"), json!({})));
         assert_eq!(e.attrs["parse_error"], "logfmt");
+    }
+
+    #[test]
+    fn a_group_is_dropped_from_the_event_that_matches_on() {
+        let mut p = RuleProcessor::new(&[file_rule(
+            r"exclude_group = { key = 'id=(\d+)', match = 'check' }",
+        )])
+        .expect("processor");
+        let mut kept = |text: &str| {
+            let verdict = p.process(event(Some(text), json!({})));
+            matches!(verdict, Verdict::Keep(_))
+        };
+        assert!(kept("id=1 start"));
+        assert!(!kept("id=2 check"));
+        assert!(!kept("id=2 result"));
+        assert!(kept("id=1 result"));
+        assert!(kept("id=22 result"), "another group");
+        assert!(!kept("a check of nothing"), "in no group");
+        assert!(kept("in no group"));
+        // Only the latest are remembered, so memory stays bounded.
+        for id in 100..100 + DroppedGroups::MAX {
+            assert!(!kept(&format!("id={id} check")));
+        }
+        assert!(!kept("id=100 result"));
+        assert!(kept("id=2 result"));
+        let long = "9".repeat(DroppedGroups::MAX_ID_BYTES + 1);
+        assert!(!kept(&format!("id={long} check")));
+        assert!(kept(&format!("id={long} result")));
     }
 
     #[test]

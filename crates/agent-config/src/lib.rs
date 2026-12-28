@@ -355,6 +355,18 @@ fn default_multiline_max_lines() -> u32 {
     DEFAULT_MULTILINE_MAX_LINES
 }
 
+/// `exclude_group = { key = 'request=(\d+)', match = 'healthz' }`: an event that matches is dropped, and
+/// so are those after it that belong to the same group.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExcludeGroup {
+    /// Regular expression whose first capture group is what the events of a group have in common.
+    pub key: String,
+    /// Regular expression: drop the group of an event that matches.
+    #[serde(rename = "match")]
+    pub match_: String,
+}
+
 /// `redact = [{ pattern = 'password=\S+', replace = "password=[REDACTED]" }]`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -454,6 +466,9 @@ pub struct Rule {
     /// Drop events matching any of these regular expressions.
     #[serde(default)]
     pub exclude_match: Vec<String>,
+    /// Drop events that belong together, such as the lines about one request, once one matches.
+    #[serde(default)]
+    pub exclude_group: Option<ExcludeGroup>,
     /// Replacements applied before the event is written to the disk buffer.
     #[serde(default)]
     pub redact: Vec<Redaction>,
