@@ -179,6 +179,18 @@ jobs:
             sleep 3
           done
           sudo wedgetail-agent status | grep -E 'linux-auditd\.audit .*auditd is not running'
+          # As at boot, when auditd may start after the agent.
+          sudo systemctl stop wedgetail-agent
+          sudo sh -c 'rm -f /var/log/audit/audit.log*'
+          sudo systemctl start wedgetail-agent
+          sleep 8
+          if sudo wedgetail-agent status | grep linux-auditd; then echo "there is no auditd yet"; exit 1; fi
+          sudo systemctl start auditd
+          for _ in $(seq 40); do
+            if sudo wedgetail-agent status | grep -E 'linux-auditd\.audit +running'; then break; fi
+            sleep 3
+          done
+          sudo wedgetail-agent status | grep -E 'linux-auditd\.audit +running'
           sudo dpkg --purge wedgetail-agent
           sudo auditctl -D
           sudo apt-get purge -y auditd
