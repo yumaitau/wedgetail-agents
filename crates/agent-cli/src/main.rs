@@ -10,11 +10,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_collectors::time;
 use agent_config::AgentConfig;
-use agent_config::presets::{Auto, BUILTIN};
+use agent_config::presets::{self, Auto, BUILTIN};
 use agent_core::enrolment::RotationOptions;
 use agent_core::telemetry::{AGENT_VERSION, STATUS_FILE};
 use agent_core::{Agent, CredentialStore, Stop};
@@ -341,12 +341,47 @@ pub(crate) enum Control {
     Reload,
 }
 
+/// How often to look whether a preset applies to this host that did not when it was loaded.
+const DETECT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What was asked for in `presets`, and what that loaded.
+struct Selected {
+    selection: Vec<String>,
+    loaded: Vec<String>,
+}
+
+fn prepare(config_path: &Path) -> Result<(Agent, Selected), String> {
+    let config = load(config_path)?;
+    let selected = Selected {
+        selection: config.preset_selection.clone(),
+        loaded: config.presets.clone(),
+    };
+    Ok((build_agent(config)?, selected))
+}
+
 /// Run the agent until [`Control::Stop`] (or until every sender is gone). On
 /// [`Control::Reload`] the configuration is loaded again; if it is valid the pipeline restarts
 /// with it, otherwise the problems are logged and the running configuration is kept. The disk
 /// buffer and checkpoints carry over, so a reload neither loses nor repeats events.
+///
+/// It is also loaded again when a preset starts to apply to the host. At boot auditd may start
+/// after the agent, and its log would be left out until somebody noticed.
 pub(crate) fn supervise(config_path: &Path, control: &Receiver<Control>) -> Result<(), String> {
-    let mut agent = build_agent(load(config_path)?)?;
+    supervise_with(config_path, control, DETECT_INTERVAL, &|s| {
+        presets::newly_detected(&s.selection, &s.loaded, BUILTIN, std::env::consts::OS)
+    })
+}
+
+fn supervise_with(
+    config_path: &Path,
+    control: &Receiver<Control>,
+    detect_interval: Duration,
+    newly_detected: &dyn Fn(&Selected) -> Vec<&'static str>,
+) -> Result<(), String> {
+    let (mut agent, mut selected) = prepare(config_path)?;
+    let mut next_detection = Instant::now() + detect_interval;
+    // Each preset is a reason to load the configuration only once, whatever comes of it.
+    let mut tried: Vec<&'static str> = Vec::new();
     loop {
         let stop = Stop::new();
         let handle = {
@@ -359,7 +394,7 @@ pub(crate) fn supervise(config_path: &Path, control: &Receiver<Control>) -> Resu
         let next = loop {
             match control.recv_timeout(Duration::from_millis(500)) {
                 Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => break None,
-                Ok(Control::Reload) => match load(config_path).and_then(build_agent) {
+                Ok(Control::Reload) => match prepare(config_path) {
                     Ok(next) => break Some(next),
                     Err(e) => log::error!(
                         "reload: {} is invalid; keeping the running configuration:\n{e}",
@@ -367,6 +402,24 @@ pub(crate) fn supervise(config_path: &Path, control: &Receiver<Control>) -> Resu
                     ),
                 },
                 Err(RecvTimeoutError::Timeout) if handle.is_finished() => break None,
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= next_detection => {
+                    next_detection = Instant::now() + detect_interval;
+                    let mut new = newly_detected(&selected);
+                    new.retain(|id| !tried.contains(id));
+                    if new.is_empty() {
+                        continue;
+                    }
+                    tried.extend(&new);
+                    let ids = new.join(", ");
+                    log::info!("preset {ids} applies to this host now; loading the configuration");
+                    match prepare(config_path) {
+                        Ok(next) => break Some(next),
+                        Err(e) => log::error!(
+                            "{} is invalid; going on without preset {ids}:\n{e}",
+                            config_path.display()
+                        ),
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         };
@@ -393,7 +446,7 @@ pub(crate) fn supervise(config_path: &Path, control: &Receiver<Control>) -> Resu
             }
         }
         if reload_again {
-            match load(config_path).and_then(build_agent) {
+            match prepare(config_path) {
                 Ok(latest) => next = latest,
                 Err(e) => log::error!(
                     "reload: {} is invalid; keeping the reloaded configuration:\n{e}",
@@ -402,7 +455,7 @@ pub(crate) fn supervise(config_path: &Path, control: &Receiver<Control>) -> Resu
             }
         }
         log::info!("configuration reloaded from {}", config_path.display());
-        agent = next;
+        (agent, selected) = next;
     }
 }
 
@@ -883,15 +936,57 @@ mod tests {
     }
 
     fn wait_for_rules(dir: &Path, want: &[&str]) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while running_rules(dir) != want {
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "still running {:?}, want {want:?}",
                 running_rules(dir)
             );
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// As when auditd starts after the agent. It is only tried once, also if that fails.
+    #[test]
+    fn a_preset_that_applies_later_loads_the_configuration_again() {
+        let dir = std::env::temp_dir().join(format!("wt-cli-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc")).expect("mkdir");
+        std::fs::create_dir_all(dir.join("logs")).expect("mkdir");
+        let config = dir.join("etc").join("agent.toml");
+        std::fs::write(&config, config_with_rules(&dir, &["a"])).expect("write");
+        let detected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let supervisor = {
+            let (config, detected) = (config.clone(), Arc::clone(&detected));
+            thread::spawn(move || {
+                supervise_with(&config, &rx, Duration::ZERO, &|_| {
+                    detected.lock().expect("lock").clone()
+                })
+            })
+        };
+        wait_for_rules(&dir, &["a"]);
+        // Nothing new: the file is not read again by itself.
+        std::fs::write(&config, config_with_rules(&dir, &["a", "b"])).expect("write");
+        thread::sleep(Duration::from_millis(1500));
+        wait_for_rules(&dir, &["a"]);
+        detected.lock().expect("lock").push("one");
+        wait_for_rules(&dir, &["a", "b"]);
+
+        // "one" stays detected, as if it could not be loaded, and is left at that.
+        std::fs::write(&config, config_with_rules(&dir, &["a", "b", "c"])).expect("write");
+        thread::sleep(Duration::from_millis(1500));
+        wait_for_rules(&dir, &["a", "b"]);
+        std::fs::write(&config, "[[rule]]\nid = \"Bad Id\"\n").expect("write");
+        detected.lock().expect("lock").push("two");
+        thread::sleep(Duration::from_millis(1500));
+        assert!(!supervisor.is_finished());
+        wait_for_rules(&dir, &["a", "b"]);
+
+        tx.send(Control::Stop).expect("send");
+        supervisor.join().expect("join").expect("clean stop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -35,7 +35,7 @@ Contents:
 
 Detection for `windows-sysmon` and `windows-defender` is a registry lookup under
 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels`; it runs when the agent
-starts or reloads. The agent never installs or configures Sysmon or Defender.
+starts or reloads, and once a minute, so Sysmon is picked up if it is installed later. The agent never installs or configures Sysmon or Defender.
 
 ```toml
 [agent]

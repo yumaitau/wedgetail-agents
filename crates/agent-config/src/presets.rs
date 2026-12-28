@@ -354,6 +354,20 @@ pub fn select<'a>(selection: &[String], registry: &'a [Preset], os: &str) -> Sel
     out
 }
 
+/// The presets that `selection` picks on this host now and that are not among `loaded`: auditd may
+/// start after the agent, or Sysmon be installed later. One that is loaded and would not be picked
+/// any more is not the caller's concern: its rules report that their source is gone.
+pub fn newly_detected(
+    selection: &[String],
+    loaded: &[String],
+    registry: &[Preset],
+    os: &str,
+) -> Vec<&'static str> {
+    let now = select(selection, registry, os).presets;
+    let ids = now.into_iter().map(|p| p.id);
+    ids.filter(|id| !loaded.iter().any(|l| l == id)).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -398,6 +412,27 @@ pub(crate) mod tests {
             toml: "[[rule]]\nid = \"windows-security.log\"\ntype = \"wineventlog\"\nchannel = \"Security\"\n",
         },
     ];
+
+    #[test]
+    fn a_preset_that_applies_later_is_noticed() {
+        let owned = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let new = |selection: &[&str], loaded: &[&str]| {
+            newly_detected(&owned(selection), &owned(loaded), TEST_REGISTRY, "linux")
+        };
+        assert_eq!(new(&["auto"], &["linux-core"]), ["linux-auditd"]);
+        assert!(new(&["auto"], &["linux-core", "linux-auditd"]).is_empty());
+        // Loaded, but not detected any more: nothing to do.
+        assert!(
+            new(
+                &["auto"],
+                &["linux-core", "linux-auditd", "linux-containers"]
+            )
+            .is_empty()
+        );
+        // Not asked for.
+        assert!(new(&["linux-core"], &["linux-core"]).is_empty());
+        assert!(new(&[], &[]).is_empty());
+    }
 
     fn ids(selection: &[&str], os: &str) -> (Vec<&'static str>, Selection<'static>) {
         let selection: Vec<String> = selection.iter().map(|s| (*s).to_owned()).collect();

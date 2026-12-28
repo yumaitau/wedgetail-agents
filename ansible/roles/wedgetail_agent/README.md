@@ -156,8 +156,8 @@ to `/etc/systemd/system/wedgetail-agent.service.d/`.
 
 CI runs `ansible-lint` (production profile), and `.github/scripts/ansible-role.sh` on Ubuntu 24.04
 (x86_64 and aarch64). That refuses a package with another checksum or signer, installs the published
-0.1.0 with its checksum and Sigstore signature, upgrades it to the package just built, repeats each with
-`changed=0`, reloads the agent for a changed setting, and purges it.
+0.1.0 with its checksum and Sigstore signature, upgrades it to the package just built although the old
+configuration is one that this refuses, repeats each with `changed=0`, reloads the agent for a changed setting, and purges it.
 `.github/scripts/ansible-role-rhel.sh` does the same with the .rpm on RHEL 9, over SSH, without the
 signature. `.github/scripts/ansible-e2e.sh`
 is run by hand, as it needs a server. It runs `tests/test.yml` against an Ubuntu 24.04 host with a locally built

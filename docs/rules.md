@@ -514,7 +514,9 @@ disable_rules = ["linux-core.kernel"]
 ```
 
 `"auto"` selects the presets that are on by default for the OS plus the ones whose source is
-detected on the host (for example `linux-auditd` when auditd is running). Run
+detected on the host (for example `linux-auditd` when auditd is running). The agent looks again
+every minute, and reloads its configuration when another preset applies. It does not drop one whose
+source is gone: its rules are shown as `error` instead. Run
 `wedgetail-agent list-presets` (or `list-presets --json`) to see which presets are available
 and selected on this host. `check-config` lists the presets that were loaded and the heartbeat
 reports them.

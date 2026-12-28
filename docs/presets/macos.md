@@ -3,7 +3,7 @@
 | Preset | Selected by `"auto"` | Collects |
 | --- | --- | --- |
 | `macos-core` | always | Unified log: logins, privilege use, remote access, Gatekeeper, XProtect, code signing, privacy (TCC) decisions, login and background items, configuration profiles, firewall. Files: `/var/log/install.log`, `/var/log/system.log`. |
-| `macos-audit` | when auditd has an active trail (`/var/audit/current` exists) | OpenBSM audit trail, classes `lo`, `aa`, `ad`, `ex`. |
+| `macos-audit` | when auditd has an active trail (`/var/audit/current` exists), also if it starts after the agent | OpenBSM audit trail, classes `lo`, `aa`, `ad`, `ex`. |
 | `macos-es` | not built (phase 2) | Endpoint Security events. Plan and entitlement status: [macos-es.md](macos-es.md). |
 
 Contents:

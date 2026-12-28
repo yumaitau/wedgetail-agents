@@ -110,6 +110,8 @@ sudo wedgetail-agent enrol --force < token.txt
   is in it.
 - On Windows, a channel that is switched on while the agent runs, such as Task Scheduler history, is
   read without a reload. One that is switched off is reported in `status` and in the heartbeat.
+- `presets = ["auto"]` picks up auditd or Sysmon also if it is started or installed after the agent.
+  When that happens the agent reloads its configuration.
 - UTF-16 log files arrive as readable text, so filters and parsers for them start to match.
 - Only one agent runs with a state directory. `wedgetail-agent run` by hand ends with `another agent
   is running` until the service is stopped.
