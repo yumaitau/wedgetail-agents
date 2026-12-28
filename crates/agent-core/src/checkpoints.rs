@@ -68,25 +68,33 @@ impl CheckpointStore {
         write_atomic(&self.dir, FILE, &bytes)
     }
 
-    /// Set and persist one rule's checkpoint. If persistence fails, the in-memory map is rolled
-    /// back so a retry with the same checkpoint will attempt the write again.
+    /// Set and persist one rule's checkpoint.
     pub fn save(&mut self, rule_id: &str, checkpoint: Checkpoint) -> io::Result<()> {
-        if self.map.get(rule_id) == Some(&checkpoint) {
+        self.save_all(vec![(rule_id.to_owned(), checkpoint)])
+    }
+
+    /// Set the checkpoints of some rules, and persist them at once. If that fails, the in-memory map is
+    /// rolled back so a retry with the same checkpoints will attempt the write again.
+    pub fn save_all(&mut self, checkpoints: Vec<(String, Checkpoint)>) -> io::Result<()> {
+        let mut previous = Vec::new();
+        for (rule_id, checkpoint) in checkpoints {
+            if self.map.get(&rule_id) != Some(&checkpoint) {
+                let old = self.map.insert(rule_id.clone(), checkpoint);
+                previous.push((rule_id, old));
+            }
+        }
+        if previous.is_empty() {
             return Ok(());
         }
-        let previous = self.map.insert(rule_id.to_owned(), checkpoint);
-        if let Err(e) = self.write() {
-            match previous {
-                Some(old) => {
-                    self.map.insert(rule_id.to_owned(), old);
-                }
-                None => {
-                    self.map.remove(rule_id);
-                }
+        self.write().inspect_err(|_| {
+            // The latest first, should a rule be there twice.
+            for (rule_id, old) in previous.into_iter().rev() {
+                match old {
+                    Some(old) => self.map.insert(rule_id, old),
+                    None => self.map.remove(&rule_id),
+                };
             }
-            return Err(e);
-        }
-        Ok(())
+        })
     }
 }
 

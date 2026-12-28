@@ -170,6 +170,8 @@ sudo wedgetail-agent enrol --force < token.txt
   again with it.
 - On Linux, a certificate authority that is added or replaced on the host is trusted without a restart of
   the agent. The packages recommend `ca-certificates`.
+- The agent writes to the disk at most five times a second, not once or more for each rule that has
+  something. A slow disk is no longer kept busy by a trickle of events.
 - In the agent's own log, further lines of a message are indented and control characters are written as
   escapes.
 - A full batch gets through on a slow link too. It was given up after two minutes before, and sent again

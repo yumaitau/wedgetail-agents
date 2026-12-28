@@ -123,10 +123,18 @@ Targets: under 2% of one CPU on average and under 50 MB RSS in steady state on a
 The systemd unit sets ceilings (`CPUQuota=25%`, `MemoryMax=256M`) that you can change with
 `systemctl edit wedgetail-agent`.
 
-Measured so far (one machine, not a fleet): on an Apple M3 Max running macOS 26.6, a release
-build with a file rule and a unified log rule, not enrolled (so no network traffic), used
-0.12 s of CPU over 300 s idle (about 0.04%) with 7.5 MB RSS, plus 4.9 MB for the `log stream`
-child process. Linux and Windows figures on real hosts are still to be measured.
+Measured so far, with release builds that were not enrolled, so without network traffic:
+
+| Host | CPU with little to do | Memory |
+| --- | --- | --- |
+| Ubuntu 24.04 on GitHub's runners (x86_64, aarch64), default presets and `linux-containers`, no auditd | about 0.2% of one core | 20 MB, with 13 `journalctl` processes |
+| Windows Server 2022 and 2025 on GitHub's runners, default presets | under 0.1% of one core | 11 MB |
+| macOS 26.6 on an Apple M3 Max, a file rule and a unified log rule | about 0.04% of one core | 7.5 MB, and 4.9 MB for `log stream` |
+
+Work through a backlog costs about 16 microseconds of CPU for each program start in the Linux audit
+log (7 records) and 4 for a syslog line, on an Apple silicon Mac, with at most 50 MB of memory. A quarter
+of such a core, which is what the systemd unit allows, would be enough for thousands of program starts a
+second. Busy servers over a longer time are still to be measured.
 
 ## Security model
 
