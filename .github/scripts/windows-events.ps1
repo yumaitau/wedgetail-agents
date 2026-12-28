@@ -91,6 +91,8 @@ $binding, $consumer, $filter | Remove-CimInstance
 # Not stopped but killed. Windows starts it again. Not every image runs it.
 $spooler = (Get-CimInstance Win32_Service -Filter "Name='Spooler'").ProcessId
 if ($spooler) { Stop-Process -Id $spooler -Force } else { Write-Host 'no print spooler here' }
+# By a user, not by the Windows Time service.
+Set-Date -Adjust 0:0:1 | Out-Null
 # Not every session may use BITS.
 $bits = $true
 try {
@@ -121,6 +123,7 @@ $expected = @(
     @('a WMI subscription', 'windows-operational.wmi', 5861, "$run-consumer"),
     @('a script, whole', 'windows-powershell.operational', 4104, "$run-script-end"),
     @('PowerShell started', 'windows-powershell.classic', 400, 'big.ps1'),
+    @('the clock changed', 'windows-security.time', 4616, 'pwsh.exe'),
     @('a script in PowerShell 7', 'windows-powershell-core.operational', 4104, "$run-pwsh")
 )
 if ($defender) { $expected += , @('a Defender exclusion', 'windows-defender.operational', 5007, "$run-excluded") }
@@ -156,7 +159,7 @@ function WaitForAll($expected, $words) {
     }
     $events
 }
-$events = WaitForAll $expected $run, 'big.ps1', 'Print Spooler'
+$events = WaitForAll $expected $run, 'big.ps1', 'Print Spooler', 'windows-security.time'
 # Windows refuses filters that are too long.
 $status = Get-Content "$data\state\status.json" -Raw | ConvertFrom-Json
 $stopped = $status.collectors | Where-Object { $_.rule_id -eq 'windows-system.service-stopped' }

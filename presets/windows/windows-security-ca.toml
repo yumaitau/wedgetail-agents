@@ -1,0 +1,23 @@
+# Preset windows-security-ca: a certification authority (Active Directory Certificate Services), selected
+# automatically where one is set up. Whoever gets the wrong certificate from it can log in as any user
+# of the domain. The events need the audit policy subcategory Certification Services and the audit
+# filter of the CA; see presets/windows/recommended-audit-policy.md.
+
+schema_version = 1
+
+# Certificates requested (4886), issued (4887), refused (4888) and revoked (4870), and pending requests
+# whose extensions (4873) or attributes (4874) were changed.
+[[rule]]
+id = "windows-security-ca.requests"
+type = "wineventlog"
+channel = "Security"
+event_ids = [4870, 4873, 4874, 4886, 4887, 4888]
+
+# The CA itself: backed up, maybe with its key (4876), permissions (4882), an archived key retrieved
+# (4883), audit filter (4885), certificate managers (4890), configuration (4891, 4892), rows deleted from
+# its database (4896), role separation (4897), and templates loaded (4898) or changed (4899, 4900).
+[[rule]]
+id = "windows-security-ca.settings"
+type = "wineventlog"
+channel = "Security"
+event_ids = [4876, 4882, 4883, 4885, 4890, 4891, 4892, 4896, 4897, 4898, 4899, 4900]
