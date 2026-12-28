@@ -812,6 +812,7 @@ mod collector {
                     ino: t.ino,
                     offset: t.offset,
                     mark: None,
+                    modified: None,
                 },
             );
             Some(Checkpoint::File {
@@ -896,6 +897,7 @@ mod collector {
                         ino: t.ino,
                         offset: t.offset,
                         mark: None,
+                        modified: None,
                     },
                 )
             });

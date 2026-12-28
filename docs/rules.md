@@ -242,9 +242,12 @@ the checkpoint, so it also notices a new file that was given the inode number of
 copy that a glob matches is not read again. A copy of a file that is not truncated within a
 minute is followed from its end.
 
-A rule that names a plain path does not read a file that was both created and rotated while the
-agent was stopped; with a glob (`app.log*`) it does. Exclude compressed rotations (`*.gz`)
-anyway: they are not text.
+If a file was rotated more than once while the agent was stopped, those in between are read too,
+oldest first. A glob matches them itself. A rule that names a plain path looks next to it for
+files that were changed since, with a number or a date added to the name (`audit.log.2`,
+`cron-20261227`). Files that were compressed in the meantime are not read, so keep
+`delaycompress` in logrotate. Exclude compressed rotations (`*.gz`) from globs: they are not
+text.
 
 ### `format`
 
