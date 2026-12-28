@@ -408,12 +408,12 @@ fn run(exe: &Path, args: &[&str], path: &Path, stdin: Option<&str>) -> Result<Ou
         .map_err(|e| format!("cannot run {}: {e}", exe.display()))
 }
 
+/// Line by line, so that a search of the installer log for `Wedgetail:` finds all of it.
 fn log_output(install: MSIHANDLE, what: &str, output: &Output) {
     for stream in [&output.stdout, &output.stderr] {
         let text = String::from_utf8_lossy(stream);
-        let text = text.trim();
-        if !text.is_empty() {
-            log(install, &format!("{what}: {text}"));
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            log(install, &format!("{what}: {}", line.trim_end()));
         }
     }
 }
