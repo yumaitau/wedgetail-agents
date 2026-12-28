@@ -27,6 +27,12 @@ const BUFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Failed attempts to read the disk buffer before the file that cannot be read is given up.
 const UNREADABLE_TRIES: u32 = 6;
 
+/// How long a request may take, unless a batch needs longer on a slow link.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bytes a second of the slowest link that a batch is waited for on. A full one takes under nine
+/// minutes at this rate.
+const SLOWEST_UPLOAD: u64 = 2048;
+
 const EVENTS_PATH: &str = "/v1/agent/events";
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 /// Empty `2xx` replies in a row to one batch before it counts as delivered.
@@ -45,6 +51,8 @@ pub struct ShipperOptions {
     pub max_requests_per_minute: u32,
     /// A partly filled batch is sent once its oldest record has waited this long.
     pub flush_interval: Duration,
+    /// How long a request may take at first.
+    pub request_timeout: Duration,
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
 }
@@ -57,6 +65,7 @@ impl ShipperOptions {
             limits: BatchLimits::default(),
             max_requests_per_minute: agent_config::SERVER_MAX_REQUESTS_PER_MINUTE,
             flush_interval: Duration::from_secs(5),
+            request_timeout: REQUEST_TIMEOUT,
             backoff_base: Duration::from_secs(1),
             backoff_cap: Duration::from_secs(300),
         }
@@ -193,7 +202,7 @@ pub(crate) fn http_agent(endpoint: &str, proxy: Option<&str>) -> Result<ureq::Ag
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(120)))
+        .timeout_global(Some(REQUEST_TIMEOUT))
         .user_agent(format!("wedgetail-agent/{AGENT_VERSION}"))
         .build()
         .new_agent())
@@ -217,6 +226,9 @@ pub struct Shipper {
     metrics: Arc<Metrics>,
     rate: RateLimiter,
     backoff: Backoff,
+    /// How long the next request may take. More after one that took too long, or else a full batch
+    /// would never get through on a slow link; a link that is dead is noticed soon all the same.
+    patience: Duration,
     pending_since: Option<Instant>,
     /// The server's last word was an empty reply, and asking again did not change that.
     answers_empty: bool,
@@ -243,6 +255,7 @@ impl Shipper {
             url: format!("{}{EVENTS_PATH}", opts.endpoint),
             rate: RateLimiter::new(opts.max_requests_per_minute),
             backoff: Backoff::new(opts.backoff_base, opts.backoff_cap),
+            patience: opts.request_timeout,
             opts,
             agent,
             credential,
@@ -592,16 +605,28 @@ impl Shipper {
         }
     }
 
-    fn post(&self, id: &str, body: &[u8], credential: &str) -> Outcome {
+    fn post(&mut self, id: &str, body: &[u8], credential: &str) -> Outcome {
         let auth = Secret::new(format!("Bearer {credential}"));
+        let shortest = self.opts.request_timeout;
+        let longest = shortest + Duration::from_secs(body.len() as u64 / SLOWEST_UPLOAD);
+        let allowed = self.patience.clamp(shortest, longest);
+        let started = Instant::now();
         let result = self
             .agent
             .post(&self.url)
+            .config()
+            .timeout_global(Some(allowed))
+            .build()
             .header("Authorization", auth.expose())
             .header("Content-Type", "application/x-ndjson")
             .header("Content-Encoding", "gzip")
             .header("X-Wedgetail-Batch-Id", id)
             .send(body);
+        match &result {
+            Ok(_) => self.patience = started.elapsed() * 2,
+            Err(ureq::Error::Timeout(ureq::Timeout::Global)) => self.patience = allowed * 2,
+            Err(_) => {}
+        }
         match result {
             Ok(mut resp) => {
                 let status = resp.status().as_u16();
@@ -901,6 +926,57 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             3
         );
+    }
+
+    /// A batch that takes longer than a request may at first has to get through nevertheless.
+    #[test]
+    fn a_slow_link_is_waited_for() {
+        let server = Server::with_handler(|req| {
+            thread::sleep(Duration::from_secs(1));
+            ok_reply(req.lines.len())
+        });
+        let dir = TempDir::new("ship-slow");
+        let mut rng = fastrand::Rng::with_seed(5);
+        // Does not compress, so that a slow link would need a while for it.
+        let mut line = || {
+            let text: String = (0..40_000).map(|_| rng.alphanumeric()).collect();
+            format!(r#"{{"v":1,"n":"{text}"}}"#)
+        };
+        let mut buffer = DiskBuffer::open(&dir.0, 16 << 20).expect("open");
+        buffer.append(&[line(), line()]).expect("append");
+        let buffer = Mutex::new(buffer);
+        let mut s = shipper(&server.url, 1);
+        s.opts.request_timeout = Duration::from_millis(300);
+        s.patience = s.opts.request_timeout;
+        assert!(s.ship_once(&buffer, &Stop::new()).expect("ship"));
+        let tries = server.requests().len();
+        assert!(tries > 1, "not put to the test");
+        let ids: std::collections::HashSet<_> = server
+            .requests()
+            .iter()
+            .map(|r| r.headers["x-wedgetail-batch-id"].clone())
+            .collect();
+        assert_eq!(ids.len(), 1, "the same batch each time");
+        // The next one is given the time at once.
+        assert!(s.ship_once(&buffer, &Stop::new()).expect("ship"));
+        assert_eq!(server.requests().len(), tries + 1);
+        assert_eq!(lock(&buffer).pending_records(), 0);
+    }
+
+    /// Nothing that does not answer is waited for without end, and little is not waited for long.
+    #[test]
+    fn patience_has_a_limit() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", silent.local_addr().expect("address"));
+        let mut s = shipper(&url, 1);
+        s.opts.request_timeout = Duration::from_millis(50);
+        for _ in 0..8 {
+            assert!(matches!(
+                s.post("id", b"small", CRED),
+                Outcome::Retry { .. }
+            ));
+            assert!(s.patience <= Duration::from_millis(100), "{:?}", s.patience);
+        }
     }
 
     #[test]

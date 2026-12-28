@@ -162,4 +162,6 @@ sudo wedgetail-agent enrol --force < token.txt
   WMI persistence, tampering with either of them, and items put back from quarantine.
 - In the agent's own log, further lines of a message are indented and control characters are written as
   escapes.
+- A full batch gets through on a slow link too. It was given up after two minutes before, and sent again
+  without end on links of less than about 70 kbit/s.
 - Windows 11 is reported as Windows 11, and the addresses in the heartbeat follow the host.
