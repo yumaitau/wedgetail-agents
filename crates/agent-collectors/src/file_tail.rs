@@ -341,6 +341,8 @@ pub struct FileTail {
     saved: BTreeMap<PathBuf, FilePosition>,
     /// Saved positions in files that were already rotated away.
     saved_rotated: Vec<(PathBuf, FilePosition)>,
+    /// See [`Checkpoint::File`].
+    saved_sent: Vec<(u64, u64, String, u64)>,
     /// Whether the rule had the same paths, and read all they match, when `saved` was saved.
     same_paths: bool,
     /// See [`Checkpoint::File`].
@@ -704,6 +706,7 @@ impl FileTail {
             retired: Retired::default(),
             saved: BTreeMap::new(),
             saved_rotated: Vec::new(),
+            saved_sent: Vec::new(),
             same_paths: false,
             paths_hash,
             rewritten: Vec::new(),
@@ -760,6 +763,15 @@ impl FileTail {
             files,
             rotated,
             paths: self.warned.is_empty().then_some(self.paths_hash),
+            audit_sent: self
+                .harvesters
+                .iter()
+                .filter_map(|h| Some((h.id, h.audit.as_ref()?)))
+                .flat_map(|((dev, ino), a)| {
+                    let sent = a.sent().iter();
+                    sent.map(move |s| (dev, ino, s.stamp.clone(), s.end))
+                })
+                .collect(),
         }
     }
 
@@ -1261,7 +1273,13 @@ impl FileTail {
         let mut h = Harvester::from_open(file, id, path, offset, slot, assembler);
         match self.format {
             FileFormat::Auditd => {
-                h.audit = Some(auditd::Assembler::new(self.max_line_bytes));
+                let of_this = self.saved_sent.iter().filter(|s| (s.0, s.1) == h.id);
+                let sent = of_this.map(|(_, _, stamp, end)| auditd::Sent {
+                    stamp: stamp.clone(),
+                    end: *end,
+                });
+                let assembler = auditd::Assembler::new(self.max_line_bytes);
+                h.audit = Some(assembler.with_sent(sent.collect()));
             }
             FileFormat::Utmp => h.record_size = Some(self.utmp_layout.utmp_size()),
             FileFormat::Lines | FileFormat::Lastlog => {}
@@ -2030,12 +2048,17 @@ impl Collector for FileTail {
     }
 
     fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
+        self.saved_sent.clear();
         (self.saved, self.saved_rotated, self.same_paths) = match checkpoint {
             Some(Checkpoint::File {
                 files,
                 rotated,
                 paths,
-            }) => (files, rotated, paths == Some(self.paths_hash)),
+                audit_sent,
+            }) => {
+                self.saved_sent = audit_sent;
+                (files, rotated, paths == Some(self.paths_hash))
+            }
             _ => (BTreeMap::new(), Vec::new(), false),
         };
         self.plain_positions = self

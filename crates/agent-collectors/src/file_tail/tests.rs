@@ -843,6 +843,7 @@ fn utmp_rotation_and_resume_preserve_record_alignment() {
         files,
         rotated: Vec::new(),
         paths: None,
+        audit_sent: Vec::new(),
     }))
     .expect("restart");
     let batch = t2.poll(100, Duration::ZERO).expect("poll aligned");
@@ -1246,6 +1247,7 @@ fn a_new_device_number_after_a_reboot_does_not_resend_the_file() {
         files,
         rotated: Vec::new(),
         paths: None,
+        audit_sent: Vec::new(),
     }))
     .expect("restart");
     assert_eq!(bodies(&mut t), ["three"]);

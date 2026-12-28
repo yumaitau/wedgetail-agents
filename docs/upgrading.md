@@ -105,6 +105,8 @@ sudo wedgetail-agent enrol --force < token.txt
   longer misses its first event after a reboot if the journal is kept in memory.
 - On Linux, a rule that reads the files of auditd, rsyslog or another syslog service is shown as
   `error` while that service is stopped, as nothing would arrive.
+- An event of the Linux audit log that was sent just before a restart or reload is no longer sent a
+  second time, in part or whole.
 - A long argument of a program in the Linux audit log, such as a script given to `sh -c`, arrives whole
   as `a1`, not in pieces as `a1[0]`, `a1[1]` and so on.
 - On Windows, a rule whose log was cleared or made anew while the agent was stopped reads all that
