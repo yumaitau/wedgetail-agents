@@ -27,6 +27,7 @@ Contents:
 | `windows-security-dc` | no (opt-in, for domain controllers) | `Security` |
 | `windows-security-ca` | when a certification authority (Active Directory Certificate Services) is set up | `Security` |
 | `windows-system` | yes | `System` |
+| `windows-application` | yes | `Application` |
 | `windows-powershell` | yes | `Microsoft-Windows-PowerShell/Operational`, `Windows PowerShell` |
 | `windows-powershell-core` | when the channel of PowerShell 7 exists | `PowerShellCore/Operational` |
 | `windows-openssh` | when the channel of OpenSSH for Windows exists | `OpenSSH/Operational`, `OpenSSH/Admin` |
@@ -58,7 +59,7 @@ depends on each channel's access control list (`wevtutil gl <channel>`, `channel
 
 | Channels | Needs |
 | --- | --- |
-| `System`, `Windows PowerShell`, `Microsoft-Windows-PowerShell/Operational`, Task Scheduler, RDP, WMI-Activity, Firewall, BITS, AppLocker, CodeIntegrity, Defender | Nothing extra: their default lists give services (`SU`) read, and also Event Log Readers (`S-1-5-32-573`). |
+| `System`, `Application`, `Windows PowerShell`, `Microsoft-Windows-PowerShell/Operational`, Task Scheduler, RDP, WMI-Activity, Firewall, BITS, AppLocker, CodeIntegrity, Defender | Nothing extra: their default lists give services (`SU`) read, and also Event Log Readers (`S-1-5-32-573`). |
 | `Security` | **Event Log Readers.** The default list is `O:BAG:SYD:(A;;0xf0005;;;SY)(A;;0x5;;;BA)(A;;0x1;;;S-1-5-32-573)`: SYSTEM, Administrators, and read for Event Log Readers only. |
 | `Microsoft-Windows-Sysmon/Operational` | Event Log Readers. Sysmon's manifest restricts its channel to SYSTEM, Administrators and Event Log Readers (not checked in CI: the runners have no Sysmon). |
 
@@ -191,6 +192,14 @@ without which the events are not written (see the recommended policy).
 | --- | --- | --- | --- |
 | `windows-system.core` | 7045, 7040, 104, 6005, 6006, 6008, 1074, 7031, 7034 | Service installed (WT-ENDPOINT-013), service start type changed (disabling security services), any log cleared (WT-ENDPOINT-015), event log service started and stopped, unexpected shutdowns, who requested a shutdown or restart, services that crashed or were killed | nothing |
 | `windows-system.service-stopped` | 7036, only when a security service stops | Windows Event Log, Microsoft Defender Antivirus (and its network inspection), Defender for Endpoint, Windows Defender Firewall, Security Center, Sysmon or the Wedgetail agent itself stopping | nothing. Matches the English service display names, also those of Windows Server 2016 and 2019, and the word `stopped`; on other display languages copy the rule with the local text. |
+
+### windows-application
+
+| Rule id | Event ids | Detection value | Needs |
+| --- | --- | --- | --- |
+| `windows-application.software` | 1033, 1034, 1036, 1037, 1040 from `MsiInstaller` | Windows Installer packages opened, with their path or address (`msiexec /i https://...`), and products and updates installed and removed, such as remote access tools or a security product. 1035 (product configured) is left out: a query of `Win32_Product` writes one for every product. Programs with another kind of installer do not show here | nothing |
+| `windows-application.crashes` | 1000 from `Application Error` | Programs that crashed, with the module: exploits that failed, security products made to crash | nothing |
+| `windows-application.sql-server` | 15281, 15457, 18456 | SQL Server logins refused, with the client's address (password guessing), settings changed, such as `xp_cmdshell` switched on to run programs, and attempts to use such a feature while it is off | SQL Server; failed logins are logged unless its login auditing was set to none |
 
 ### windows-powershell
 
@@ -398,7 +407,7 @@ event_ids = [4625, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779, 4649, 4
 - In CI, on Windows Server 2022 and 2025 with the MSI installed: a local account that is
   created, added to a group, removed from it, renamed and deleted is collected from Security, and
   so are a failed logon, a program with its command line, a new service, scheduled task, firewall
-  rule and WMI subscription, the clock put forward by a second, a BITS transfer, a long script as one event, and a Defender exclusion.
+  rule and WMI subscription, the clock put forward by a second, an MSI package installed and removed, a BITS transfer, a long script as one event, and a Defender exclusion.
 - On the same runners, by hand (`.github/scripts/windows-e2e.ps1`): the service runs as LocalService in Event Log Readers
   with every default preset collector running, Security included; `status` reports audit
   policy gaps and the 4688 command line setting; events generated for each preset (failed
@@ -406,6 +415,6 @@ event_ids = [4625, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779, 4649, 4
   install, scheduled task, a script block long enough to be split, firewall rule, log clears)
   arrive at a mock ingest endpoint in the WEF shape; and across a service restart events
   written while it was stopped arrive once, with no event sent twice.
-- Not yet tested: Windows Server 2019, Windows 11, domain controllers, certification
+- Not yet tested: Windows Server 2019, Windows 11, domain controllers, SQL Server, certification
   authorities (the samples follow Microsoft's documentation), Sysmon, and the Athena
   and endpoint rule checks in a real Wedgetail install.

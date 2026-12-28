@@ -91,6 +91,25 @@ $binding, $consumer, $filter | Remove-CimInstance
 # Not stopped but killed. Windows starts it again. Not every image runs it.
 $spooler = (Get-CimInstance Win32_Service -Filter "Name='Spooler'").ProcessId
 if ($spooler) { Stop-Process -Id $spooler -Force } else { Write-Host 'no print spooler here' }
+# A package with one file in it.
+Set-Content "$work\package.wxs" @"
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="$run-package" Manufacturer="Example" Version="1.0.0" UpgradeCode="$([guid]::NewGuid())">
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="PackageFolder" Name="$run-package"><Component><File Source="$work\package.wxs" /></Component></Directory>
+    </StandardDirectory>
+  </Package>
+</Wix>
+"@
+wix build "$work\package.wxs" -o "$work\$run-package.msi"
+if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
+foreach ($operation in '/i', '/x') {
+    $p = Start-Process msiexec -ArgumentList $operation, "$work\$run-package.msi", '/qn' -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "msiexec $operation ended with $($p.ExitCode)" }
+}
+# There is no SQL Server here. This is an event with the source and the id of a named instance.
+[Diagnostics.EventLog]::CreateEventSource("MSSQL`$$run", 'Application')
+[Diagnostics.EventLog]::WriteEntry("MSSQL`$$run", "$run-setting", 'Information', 15457)
 # By a user, not by the Windows Time service.
 Set-Date -Adjust 0:0:1 | Out-Null
 # Not every session may use BITS.
@@ -123,6 +142,10 @@ $expected = @(
     @('a WMI subscription', 'windows-operational.wmi', 5861, "$run-consumer"),
     @('a script, whole', 'windows-powershell.operational', 4104, "$run-script-end"),
     @('PowerShell started', 'windows-powershell.classic', 400, 'big.ps1'),
+    @('a package opened', 'windows-application.software', 1040, "$run-package.msi"),
+    @('a package installed', 'windows-application.software', 1033, "$run-package"),
+    @('a package removed', 'windows-application.software', 1034, "$run-package"),
+    @('an event of SQL Server', 'windows-application.sql-server', 15457, "$run-setting"),
     @('the clock changed', 'windows-security.time', 4616, 'pwsh.exe'),
     @('a script in PowerShell 7', 'windows-powershell-core.operational', 4104, "$run-pwsh")
 )
