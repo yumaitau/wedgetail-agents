@@ -102,7 +102,7 @@ jobs:
           "$bin" version
       - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
-          tool: cargo-deb,cargo-generate-rpm
+          tool: cargo-deb,cargo-generate-rpm,cosign
       - name: Build .deb and .rpm
         run: |
           cargo deb -p agent-cli --target ${{ matrix.target }} --no-build --no-strip
@@ -169,6 +169,14 @@ jobs:
           sudo dpkg --purge wedgetail-agent
           sudo auditctl -D
           sudo apt-get purge -y auditd
+      - name: The Ansible role installs, upgrades and removes the .deb
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible"
+          "$RUNNER_TEMP/ansible/bin/pip" install --quiet ansible-core==2.21.5
+          # The role looks for it as root.
+          sudo install "$(command -v cosign)" /usr/local/bin/cosign
+          PATH="$RUNNER_TEMP/ansible/bin:$PATH" .github/scripts/ansible-role.sh dist
+          sudo rm /usr/local/bin/cosign
       # With and without a syslog service, which decides where the presets read.
       - name: Logins, sudo and new users are collected
         run: |
@@ -390,6 +398,7 @@ jobs:
             exit 1
           }
           docker exec -u ci -w /tmp rhel /scripts/linux-logins.sh journald
+          PATH="$RUNNER_TEMP/ansible/bin:$PATH" .github/scripts/ansible-role-rhel.sh rhel "$RUNNER_TEMP/rpm/new.rpm"
           docker rm -f rhel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

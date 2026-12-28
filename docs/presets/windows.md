@@ -188,12 +188,15 @@ without which the events are not written (see the recommended policy).
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
 | `windows-sysmon.events` | 1, 3, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 17, 18, 22, 23, 25, 26 | Process creation with hashes (WT-ENDPOINT-001 to 003), network connections, driver and image loads, remote threads, process access such as LSASS reads (WT-ENDPOINT-014), file creation and alternate data streams, registry persistence, named pipes, DNS queries, file deletion, process tampering | A Sysmon configuration that logs these ids |
+| `windows-sysmon.tampering` | 2, 4, 9, 16, 19, 20, 21, 27, 28, 29, 255 | Sysmon stopped or reconfigured, WMI persistence, changed file times, raw disk reads, blocked and new executables, blocked shredding, Sysmon errors | A Sysmon configuration that logs these ids; 4 and 16 are always logged |
+
+Clipboard changes (24) are left out for privacy.
 
 ### windows-defender (when Defender is present)
 
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
-| `windows-defender.operational` | 1006, 1007, 1008, 1015, 1116, 1117, 1118, 1119, 5001, 5004, 5007, 5010, 5012 | Malware and suspicious behaviour detected, actions taken and failed, real-time protection disabled, configuration changed (exclusions added), scanning disabled | nothing |
+| `windows-defender.operational` | 1006, 1007, 1008, 1013, 1015, 1116, 1117, 1118, 1119, 1121, 1127, 3002, 5001, 5004, 5007, 5008, 5010, 5012, 5013 | Malware and suspicious behaviour detected, actions taken and failed, detection history deleted, blocked by attack surface reduction or controlled folder access, real-time protection disabled or failed, configuration changed (exclusions added), scanning disabled, a change blocked by tamper protection | nothing |
 
 ### windows-operational
 
@@ -364,7 +367,7 @@ reassembled the same way.
 - In CI, on Windows Server 2022 and 2025 with the MSI installed: a local account that is
   created, added to a group, removed from it, renamed and deleted is collected from Security, and
   so are a failed logon, a program with its command line, a new service, scheduled task, firewall
-  rule and WMI subscription, a BITS transfer, and a long script as one event.
+  rule and WMI subscription, a BITS transfer, a long script as one event, and a Defender exclusion.
 - On the same runners, by hand (`.github/scripts/windows-e2e.ps1`): the service runs as LocalService in Event Log Readers
   with every default preset collector running, Security included; `status` reports audit
   policy gaps and the 4688 command line setting; events generated for each preset (failed
