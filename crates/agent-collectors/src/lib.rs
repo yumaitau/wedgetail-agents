@@ -33,6 +33,7 @@ mod subprocess;
 pub mod time;
 pub mod utmp;
 pub mod wineventlog;
+mod writer;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]

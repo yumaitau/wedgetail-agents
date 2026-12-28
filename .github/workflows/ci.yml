@@ -140,6 +140,8 @@ jobs:
           sleep 8
           token="wt-audit-$RANDOM"
           sudo /usr/bin/env echo "$token"
+          # Longer than fits in a record, so the kernel splits it.
+          sudo /usr/bin/env echo "$token-long$(printf '%020000d' 0)end" >/dev/null
           sudo touch "/etc/cron.d/$token"
           sudo rm "/etc/cron.d/$token"
           sleep 10
@@ -165,7 +167,18 @@ jobs:
           print("audit events with the token, by key:", keys)
           print(json.dumps(last, indent=1))
           assert keys["exec"] and keys["cron"], "not collected"
+          args = [v for e in events for r in e["fields"].get("records", []) if r["type"] == "EXECVE" for v in r.values()]
+          whole = [v for v in args if v == token + "-long" + "0" * 20000 + "end"]
+          print("long arguments:", len(whole), "whole, of", sum(v.startswith(token + "-long") for v in args))
+          assert whole, "the split argument was not put together"
           PY
+          # Its unit refuses to be stopped, but not to be killed.
+          sudo systemctl kill auditd
+          for _ in $(seq 40); do
+            if sudo wedgetail-agent status | grep -E 'linux-auditd\.audit +error'; then break; fi
+            sleep 3
+          done
+          sudo wedgetail-agent status | grep -E 'linux-auditd\.audit .*auditd is not running'
           sudo dpkg --purge wedgetail-agent
           sudo auditctl -D
           sudo apt-get purge -y auditd
@@ -189,6 +202,19 @@ jobs:
           sudo systemctl start wedgetail-agent
           sleep 8
           .github/scripts/linux-logins.sh file
+          # The file only looks quiet once nothing writes it.
+          state() {
+            for _ in $(seq 40); do
+              sudo wedgetail-agent status | grep -E "linux-core\.auth +$1" && return
+              sleep 3
+            done
+            return 1
+          }
+          sudo systemctl stop syslog.socket rsyslog
+          state error
+          sudo wedgetail-agent status | grep -E 'linux-core\.auth .*the syslog service is not running'
+          sudo systemctl start syslog.socket rsyslog
+          state running
           sudo systemctl stop wedgetail-agent
           sudo rm -r /var/lib/wedgetail-agent/buffer
           sudo systemctl disable --now rsyslog

@@ -29,13 +29,23 @@ pub const JOURNALCTL: &str = "/usr/bin/journalctl";
 pub const JOURNALCTL_FALLBACK: &str = "/bin/journalctl";
 
 /// Services that write `/var/log/auth.log`, `secure` and `cron`.
-const SYSLOG_UNITS: &[&str] = &["rsyslog.service", "syslog-ng.service", "syslogd.service"];
+pub const SYSLOG_UNITS: &[&str] = &["rsyslog.service", "syslog-ng.service", "syslogd.service"];
+/// Writes [`AUDIT_LOG`].
+pub const AUDIT_UNITS: &[&str] = &["auditd.service"];
 /// Where systemd keeps units and the links of enabled ones: the administrator's directory
 /// first, then the distribution's.
 const SYSTEMD_DIRS: &[&str] = &[
     "/etc/systemd/system",
     "/usr/lib/systemd/system",
     "/lib/systemd/system",
+];
+
+/// Where systemd keeps the control group of a service while it runs: with version 2, version 1
+/// and both.
+const SYSTEM_SLICES: &[&str] = &[
+    "/sys/fs/cgroup/system.slice",
+    "/sys/fs/cgroup/systemd/system.slice",
+    "/sys/fs/cgroup/unified/system.slice",
 ];
 
 /// Longest os-release file read.
@@ -170,12 +180,12 @@ pub fn has_journal(exists: &dyn Fn(&str) -> bool) -> bool {
     exists(JOURNAL_RUNTIME_DIR) && journalctl_path(exists).is_some()
 }
 
-/// Whether a syslog service is enabled in the systemd unit directories `dirs` (the
+/// Whether one of `units` is enabled in the systemd unit directories `dirs` (the
 /// administrator's first): it has a `multi-user.target.wants` link that resolves, so its
 /// package is still installed, and it is not masked. Not whether it is running, which would
 /// depend on the order services start in.
-pub fn syslog_enabled(dirs: &[PathBuf]) -> bool {
-    SYSLOG_UNITS.iter().any(|unit| {
+pub fn is_enabled(units: &[&str], dirs: &[PathBuf]) -> bool {
+    units.iter().any(|unit| {
         let masked = dirs.first().is_some_and(|etc| {
             std::fs::read_link(etc.join(unit)).is_ok_and(|to| to == Path::new("/dev/null"))
         });
@@ -184,6 +194,23 @@ pub fn syslog_enabled(dirs: &[PathBuf]) -> bool {
                 .iter()
                 .any(|dir| dir.join("multi-user.target.wants").join(unit).exists())
     })
+}
+
+/// Whether one of `units` is running: systemd keeps a control group for it as long as it does.
+/// `None` if there are no control groups to look at in `slices`.
+pub fn is_active(units: &[&str], slices: &[PathBuf]) -> Option<bool> {
+    let slice = slices.iter().find(|slice| slice.is_dir())?;
+    Some(units.iter().any(|unit| slice.join(unit).is_dir()))
+}
+
+/// The directories of this host for [`is_enabled`].
+pub fn systemd_dirs() -> Vec<PathBuf> {
+    SYSTEMD_DIRS.iter().map(Into::into).collect()
+}
+
+/// The directories of this host for [`is_active`].
+pub fn system_slices() -> Vec<PathBuf> {
+    SYSTEM_SLICES.iter().map(Into::into).collect()
 }
 
 /// Where authentication messages (sshd, sudo, su, PAM, logind, useradd, ...) are read.
@@ -276,12 +303,7 @@ pub mod checks {
     }
 
     fn syslog() -> bool {
-        super::syslog_enabled(
-            &super::SYSTEMD_DIRS
-                .iter()
-                .map(Into::into)
-                .collect::<Vec<_>>(),
-        )
+        super::is_enabled(super::SYSLOG_UNITS, &super::systemd_dirs())
     }
 
     fn auth(source: Source) -> bool {
@@ -542,23 +564,23 @@ mod tests {
         let unit = lib.join("rsyslog.service");
         let link = wants.join("rsyslog.service");
 
-        assert!(!syslog_enabled(&dirs), "not installed");
+        assert!(!is_enabled(SYSLOG_UNITS, &dirs), "not installed");
         std::fs::write(&unit, "[Service]\n").expect("unit");
-        assert!(!syslog_enabled(&dirs), "installed, not enabled");
+        assert!(!is_enabled(SYSLOG_UNITS, &dirs), "installed, not enabled");
         symlink(&unit, &link).expect("enable");
-        assert!(syslog_enabled(&dirs), "enabled");
+        assert!(is_enabled(SYSLOG_UNITS, &dirs), "enabled");
         // `systemctl mask` leaves the wants link in place.
         symlink("/dev/null", etc.join("rsyslog.service")).expect("mask");
-        assert!(!syslog_enabled(&dirs), "masked");
+        assert!(!is_enabled(SYSLOG_UNITS, &dirs), "masked");
         std::fs::remove_file(etc.join("rsyslog.service")).expect("unmask");
         // A removed package can leave a dangling link.
         std::fs::remove_file(&unit).expect("remove");
-        assert!(!syslog_enabled(&dirs), "removed");
+        assert!(!is_enabled(SYSLOG_UNITS, &dirs), "removed");
         // syslog-ng instead, enabled by the distribution.
         let vendor = lib.join("multi-user.target.wants");
         std::fs::create_dir_all(&vendor).expect("mkdir");
         std::fs::write(vendor.join("syslog-ng.service"), "").expect("vendor link");
-        assert!(syslog_enabled(&dirs), "syslog-ng");
+        assert!(is_enabled(SYSLOG_UNITS, &dirs), "syslog-ng");
         let _ = std::fs::remove_dir_all(&root);
     }
 

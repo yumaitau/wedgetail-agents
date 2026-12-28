@@ -13,7 +13,9 @@
 //! written; fields auditd hex-encodes when they hold spaces or control characters (PROCTITLE
 //! `proctitle`, EXECVE `a0`, `a1`, ..., `cmd`, `comm`, `exe`, `name`, `cwd`, ...) are decoded,
 //! and PROCTITLE's NUL-separated arguments are joined with spaces. A user-space record's
-//! `msg='op=login acct="alice" res=failed'` is flattened into the record. With
+//! `msg='op=login acct="alice" res=failed'` is flattened into the record. The pieces of an EXECVE
+//! argument that the kernel split (`a1[0]`, `a1[1]`, ..., maybe over several records) are joined
+//! as `a1` in the record with the first of them. With
 //! `log_format = ENRICHED` the interpreted fields after the `0x1d` separator (`UID="root"`,
 //! `SYSCALL=execve`, ...) are added in upper case, as auditd writes them.
 
@@ -76,6 +78,16 @@ pub struct Record {
     pub fields: Map<String, Value>,
     /// Had a `msg='...'` part: a user-space event, always a single record.
     pub user_space: bool,
+    /// Pieces of split EXECVE arguments, which are not in `fields`.
+    pieces: Vec<Piece>,
+}
+
+/// One piece of an EXECVE argument, `a<arg>[<index>]=`.
+#[derive(Debug, Clone, PartialEq)]
+struct Piece {
+    arg: u32,
+    index: u32,
+    bytes: Vec<u8>,
 }
 
 /// Parse one audit log line. `None` for anything that is not a record.
@@ -120,10 +132,42 @@ pub fn parse_record(line: &str) -> Option<Record> {
         ts_us,
         serial,
         node,
+        pieces: pieces(&kind, body),
         kind,
         fields,
         user_space,
     })
+}
+
+/// The argument and index of `a1[0]`.
+fn piece_name(kind: &str, key: &str) -> Option<(u32, u32)> {
+    let digits = |s: &str| {
+        let all = s.bytes().all(|b| b.is_ascii_digit());
+        all.then(|| s.parse().ok())?
+    };
+    let rest = (kind == "EXECVE")
+        .then(|| key.strip_prefix('a'))
+        .flatten()?;
+    let (arg, index) = rest.strip_suffix(']')?.split_once('[')?;
+    Some((digits(arg)?, digits(index)?))
+}
+
+fn pieces(kind: &str, body: &str) -> Vec<Piece> {
+    if kind != "EXECVE" {
+        return Vec::new();
+    }
+    tokens(body)
+        .filter_map(|token| {
+            let Token::Pair(key, value, quote) = token else {
+                return None;
+            };
+            let (arg, index) = piece_name(kind, key)?;
+            let decoded = quote.is_none().then(|| hex_bytes(value)).flatten();
+            let bytes = decoded.unwrap_or_else(|| value.as_bytes().to_vec());
+            Some(Piece { arg, index, bytes })
+        })
+        .take(MAX_FIELDS)
+        .collect()
 }
 
 /// `1729497600.123` as microseconds.
@@ -224,6 +268,8 @@ fn add_fields(kind: &str, text: &str, fields: &mut Map<String, Value>, nested: b
                     insert(fields, "msg", value.to_owned());
                 }
             }
+            // See `pieces`.
+            Token::Pair(key, ..) if piece_name(kind, key).is_some() => {}
             Token::Pair(key, value, quote) => {
                 let value = if quote.is_none() && is_encoded(kind, key) {
                     decode_hex(kind, value).unwrap_or_else(|| value.to_owned())
@@ -256,27 +302,28 @@ fn is_encoded(kind: &str, key: &str) -> bool {
     if ENCODED.contains(&key) {
         return true;
     }
-    // EXECVE arguments: a0, a1, ... and the chunks of long ones, a1[0], a1[1], ...
-    let Some(rest) = (kind == "EXECVE").then(|| key.strip_prefix('a')).flatten() else {
-        return false;
-    };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    match rest.split_once('[') {
-        None => digits(rest),
-        Some((arg, tail)) => digits(arg) && tail.strip_suffix(']').is_some_and(digits),
-    }
+    // EXECVE arguments: a0, a1, ...
+    let arg = (kind == "EXECVE").then(|| key.strip_prefix('a')).flatten();
+    arg.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Decode an unquoted hex value; `None` if it is not hex (`(null)`, `?`, a number).
-fn decode_hex(kind: &str, value: &str) -> Option<String> {
+/// The bytes of a hex value; `None` if it is not hex.
+fn hex_bytes(value: &str) -> Option<Vec<u8>> {
     let b = value.as_bytes();
     if b.len() < 2 || !b.len().is_multiple_of(2) || !b.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    let mut bytes: Vec<u8> = b
-        .chunks(2)
-        .map(|pair| (hex_digit(pair[0]) << 4) | hex_digit(pair[1]))
-        .collect();
+    let pairs = b.chunks(2);
+    Some(
+        pairs
+            .map(|pair| (hex_digit(pair[0]) << 4) | hex_digit(pair[1]))
+            .collect(),
+    )
+}
+
+/// Decode an unquoted hex value; `None` if it is not hex (`(null)`, `?`, a number).
+fn decode_hex(kind: &str, value: &str) -> Option<String> {
+    let mut bytes = hex_bytes(value)?;
     if kind == "PROCTITLE" {
         // Arguments are NUL-separated.
         while bytes.last() == Some(&0) {
@@ -312,6 +359,8 @@ struct Group {
     serial: u64,
     node: Option<String>,
     records: Vec<Value>,
+    /// Pieces of split arguments, with the record they came in.
+    pieces: Vec<(usize, Piece)>,
     bytes: usize,
     truncated: bool,
     /// File offset of the group's first record line.
@@ -320,7 +369,33 @@ struct Group {
 }
 
 impl Group {
-    fn finish(self) -> Event {
+    /// Put split arguments together, in the record with their first piece.
+    fn join_pieces(&mut self) {
+        // Stable: of a piece that is there twice, which is not auditd's doing, the first counts.
+        self.pieces.sort_by_key(|(_, p)| (p.arg, p.index));
+        self.pieces.dedup_by_key(|(_, p)| (p.arg, p.index));
+        for pieces in self.pieces.chunk_by(|(_, a), (_, b)| a.arg == b.arg) {
+            let in_a_row = (0u32..).zip(pieces).all(|(n, (_, p))| p.index == n);
+            self.truncated |= !in_a_row;
+            let bytes: Vec<u8> = pieces.iter().flat_map(|(_, p)| p.bytes.clone()).collect();
+            let (at, first) = &pieces[0];
+            if let Some(Value::Object(record)) = self.records.get_mut(*at) {
+                record
+                    .entry(format!("a{}", first.arg))
+                    .or_insert_with(|| String::from_utf8_lossy(&bytes).into());
+            }
+        }
+        // Records that held nothing else.
+        for at in (0..self.records.len()).rev() {
+            let is_empty = self.records[at].as_object().is_some_and(|r| r.len() == 1);
+            if is_empty && self.pieces.iter().any(|(i, _)| *i == at) {
+                self.records.remove(at);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Event {
+        self.join_pieces();
         let mut fields = Map::new();
         fields.insert("serial".into(), Value::from(self.serial));
         if let Some(node) = self.node {
@@ -386,6 +461,7 @@ impl Assembler {
                     serial: record.serial,
                     node: record.node.clone(),
                     records: Vec::new(),
+                    pieces: Vec::new(),
                     bytes: 0,
                     truncated: false,
                     start,
@@ -407,6 +483,10 @@ impl Assembler {
             group.truncated = true;
         } else {
             group.bytes += line.len();
+            let at = group.records.len();
+            group
+                .pieces
+                .extend(record.pieces.into_iter().map(|piece| (at, piece)));
             group.records.push(Value::Object(record.fields));
         }
         let single =
@@ -486,7 +566,8 @@ mod tests {
             "type=EXECVE msg=audit(1.0:1): argc=2 a0=\"x\" a1_len=8 a1[0]=41424344 a1[1]=45464748 a1[bad]=4142 a1[]=4142",
         )
         .expect("record");
-        assert_eq!(r.fields["a1[0]"], "ABCD");
+        assert_eq!(r.pieces.len(), 2);
+        assert!(!r.fields.contains_key("a1[0]"));
         assert_eq!(r.fields["a1_len"], "8");
         assert_eq!(r.fields["a1[bad]"], "4142");
         assert_eq!(r.fields["a1[]"], "4142");
@@ -610,6 +691,54 @@ mod tests {
             .collect();
         assert_eq!(types, ["SYSCALL", "EXECVE", "CWD", "PROCTITLE"]);
         assert_eq!(fields["records"][3]["proctitle"], "cat /etc/shadow");
+    }
+
+    /// The kernel splits an argument that does not fit in a record, over several if it must. A
+    /// script given to `sh -c` is one.
+    #[test]
+    fn a_split_argument_is_joined() {
+        let line = |rest: &str| format!("type=EXECVE msg=audit(1.0:1): {rest}");
+        let hex = |s: &[u8]| s.iter().map(|b| format!("{b:02X}")).collect::<String>();
+        // Split within the two bytes of the \u{e9}.
+        let script = "echo caf\u{e9} | sh";
+        let (one, two) = script.as_bytes().split_at(9);
+        let mut a = Assembler::new(64 * 1024);
+        let mut out = Vec::new();
+        let now = Instant::now();
+        for text in [
+            "type=SYSCALL msg=audit(1.0:1): syscall=59 a0=1 a1=2".to_owned(),
+            line(&format!(
+                "argc=4 a0=\"sh\" a1=\"-c\" a2_len=40 a2[0]={}",
+                hex(one)
+            )),
+            line(&format!("a2[1]={} a2[2]=\" # end\"", hex(two))),
+            line("a3=\"last\""),
+            "type=EOE msg=audit(1.0:1): ".to_owned(),
+        ] {
+            a.push(text.as_bytes(), false, 0, now, &mut out);
+        }
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].truncated);
+        let records = &out[0].fields["records"];
+        assert_eq!(
+            records[1],
+            json!({"type": "EXECVE", "argc": "4", "a0": "sh", "a1": "-c", "a2_len": "40",
+                   "a2": format!("{script} # end")})
+        );
+        assert_eq!(records[2], json!({"type": "EXECVE", "a3": "last"}));
+        assert_eq!(records.as_array().map(Vec::len), Some(3));
+
+        // A piece is missing: what is there is sent, and marked.
+        a.push(
+            line("a0[0]=\"x\" a0[2]=\"z\"").as_bytes(),
+            false,
+            0,
+            now,
+            &mut out,
+        );
+        a.flush_all(&mut out);
+        assert_eq!(out[1].fields["records"][0]["a0"], "xz");
+        assert!(out[1].truncated);
     }
 
     #[test]
