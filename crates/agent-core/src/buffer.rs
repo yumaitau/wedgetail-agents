@@ -18,7 +18,8 @@
 //! - A torn record at the end of the newest segment (crash mid-write) is cut off on open.
 //! - A segment that is gone or cannot be read (a disk fault, antivirus software) costs the
 //!   events in it, not those in the others. Without a readable `meta.json` sending starts again
-//!   at the oldest record there is.
+//!   at the oldest record there is. That also goes for files removed while the agent runs, and the
+//!   directory is made again.
 //! - Sending goes on while the disk is full, when `meta.json` cannot be written, because it is
 //!   what frees the space this buffer takes. A crash in that state sends the batches since the
 //!   last save again.
@@ -278,6 +279,7 @@ impl DiskBuffer {
                 ));
             }
         }
+        self.notice_removed_tail()?;
         if self.writer.is_none()
             && let Some(tail) = self.segments.back()
             && tail.id >= self.meta.cursor.segment
@@ -323,6 +325,30 @@ impl DiskBuffer {
         }
         self.enforce_cap();
         Ok(())
+    }
+
+    /// On Unix a file that is open can still be written after it was removed, by hand or by a clean-up
+    /// program, but nobody can read what comes after that. If this happened to the newest segment, give
+    /// it up, and the others that are gone with it.
+    fn notice_removed_tail(&mut self) -> io::Result<()> {
+        let dir = &self.dir;
+        let gone = |s: &Segment| {
+            fs::symlink_metadata(segment_path(dir, s.id))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        };
+        if !self.segments.back().is_some_and(gone) {
+            return Ok(());
+        }
+        let unsent_before = self.pending_records();
+        self.writer = None;
+        self.segments.retain(|s| !gone(s));
+        self.normalise_cursor();
+        log::error!(
+            "disk buffer: files were removed from {}; {} unsent events are lost",
+            self.dir.display(),
+            unsent_before.saturating_sub(self.pending_records())
+        );
+        self.save_meta_if_room()
     }
 
     /// Undo a failed append: remove the segments it started and cut the one it began in back to
@@ -566,7 +592,14 @@ impl DiskBuffer {
     }
 
     fn save_meta(&self) -> io::Result<()> {
-        write_atomic(&self.dir, META, &self.meta.to_bytes()?)
+        let meta = self.meta.to_bytes()?;
+        match write_atomic(&self.dir, META, &meta) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                create_dir(&self.dir)?;
+                write_atomic(&self.dir, META, &meta)
+            }
+            saved => saved,
+        }
     }
 
     /// Save the metadata, or keep it in memory for now if the disk is full.
@@ -1566,6 +1599,57 @@ pub(crate) mod tests {
                     assert_eq!(first(&got), first(&records), "{what}");
                 }
             }
+        }
+    }
+
+    /// By hand or by a clean-up program, while nothing can be sent. On Unix a file that is open can
+    /// be written after it was removed, and all of it is gone once it is closed.
+    #[test]
+    #[cfg(unix)]
+    fn what_comes_after_the_buffer_was_removed_is_kept() {
+        for whole_directory in [false, true] {
+            let dir = TempDir::new("removed");
+            let open = || DiskBuffer::open(&dir.0, 16 << 20).expect("open");
+            let mut buf = open();
+            buf.append(&lines(0..3)).expect("append");
+            if whole_directory {
+                fs::remove_dir_all(&dir.0).expect("remove");
+            } else {
+                fs::remove_file(segment_path(&dir.0, 0)).expect("remove");
+            }
+            buf.append(&lines(3..6)).expect("append");
+            assert_eq!(buf.pending_records(), 3, "directory: {whole_directory}");
+            // As after a crash.
+            drop(buf);
+            let mut buf = open();
+            let (id, sent) = take_batch(&mut buf, 10);
+            assert_eq!(sent, lines(3..6), "directory: {whole_directory}");
+            buf.ack(&id).expect("ack");
+            assert_eq!(buf.pending_records(), 0);
+        }
+    }
+
+    /// The same while a batch is on its way, and after everything was sent.
+    #[test]
+    #[cfg(unix)]
+    fn sending_goes_on_after_the_buffer_was_removed() {
+        for sent_before in [false, true] {
+            let dir = TempDir::new("removed-sending");
+            let mut buf = DiskBuffer::open(&dir.0, 16 << 20).expect("open");
+            buf.append(&lines(0..3)).expect("append");
+            let (id, _) = take_batch(&mut buf, 10);
+            if sent_before {
+                buf.ack(&id).expect("ack");
+            }
+            fs::remove_dir_all(&dir.0).expect("remove");
+            if !sent_before {
+                buf.ack(&id).expect("ack");
+            }
+            buf.append(&lines(3..6)).expect("append");
+            let (next, sent) = take_batch(&mut buf, 10);
+            assert_eq!(sent, lines(3..6), "sent before: {sent_before}");
+            assert_ne!(next, id);
+            buf.ack(&next).expect("ack");
         }
     }
 

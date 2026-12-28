@@ -144,6 +144,9 @@ sudo wedgetail-agent enrol --force < token.txt
   message of systemd is about.
 - Lines of web access logs with spaces in the user name or path, or that were cut, have their fields. The
   parsers `nginx_combined` and `apache_combined` also read the `common` format.
+- If files of the disk buffer, or all of it, are removed while the agent runs, only the unsent events in them
+  are lost. What came later was lost too until now, and without its directory the agent could neither store
+  nor send events until it was restarted.
 - On Linux and macOS the agent starts again when it is ended with `kill`. Stop it with `systemctl stop` or
   `launchctl bootout`.
 - New rules `windows-security.groups` and `windows-security.trusts`, and, in the preset for domain

@@ -225,4 +225,23 @@ WaitForAll @(
     @('a new service after that, in Security', 'windows-security.services', 4697, "$run-after"),
     @('a new service after that, in System', 'windows-system.core', 7045, "$run-after")
 ) "$run-after", 'LogFileCleared' | Out-Null
+# The same while the agent reads them.
+function CountCleared($rule) {
+    @(Collected | Where-Object { $_.Contains("`"rule_id`":`"$rule`"") -and $_.Contains('LogFileCleared') }).Count
+}
+$cleared = 'windows-security.policy', 'windows-system.core'
+$before = $cleared | ForEach-Object { CountCleared $_ }
+foreach ($log in 'Security', 'System') {
+    wevtutil cl $log
+    if ($LASTEXITCODE -ne 0) { throw "could not clear $log" }
+}
+sc.exe create "$run-live" binPath= 'C:\Windows\System32\cmd.exe /c exit 0' | Out-Null
+sc.exe delete "$run-live" | Out-Null
+WaitForAll @(
+    @('a new service after clearing Security while it is read', 'windows-security.services', 4697, "$run-live"),
+    @('a new service after clearing System while it is read', 'windows-system.core', 7045, "$run-live")
+) "$run-live" | Out-Null
+foreach ($i in 0, 1) {
+    if ((CountCleared $cleared[$i]) -le $before[$i]) { throw "$($cleared[$i]) did not report that the log was cleared" }
+}
 Remove-Item $work -Recurse -Force
