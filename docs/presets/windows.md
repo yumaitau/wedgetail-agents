@@ -28,13 +28,14 @@ Contents:
 | `windows-system` | yes | `System` |
 | `windows-powershell` | yes | `Microsoft-Windows-PowerShell/Operational`, `Windows PowerShell` |
 | `windows-powershell-core` | when the channel of PowerShell 7 exists | `PowerShellCore/Operational` |
+| `windows-openssh` | when the channel of OpenSSH for Windows exists | `OpenSSH/Operational`, `OpenSSH/Admin` |
 | `windows-sysmon` | when the Sysmon channel exists | `Microsoft-Windows-Sysmon/Operational` |
 | `windows-defender` | when the Defender channel exists | `Microsoft-Windows-Windows Defender/Operational` |
 | `windows-operational` | yes | Task Scheduler, RDP (RemoteConnectionManager, LocalSessionManager), WMI-Activity, Windows Firewall, BITS |
 | `windows-app-control` | yes | `Microsoft-Windows-AppLocker/*` (4 channels), `Microsoft-Windows-CodeIntegrity/Operational` |
 | `windows-app-control-allowed` | no (opt-in, high volume) | `Microsoft-Windows-AppLocker/*` (4 channels) |
 
-Detection for `windows-powershell-core`, `windows-sysmon` and `windows-defender` is a registry lookup under
+Detection for `windows-powershell-core`, `windows-openssh`, `windows-sysmon` and `windows-defender` is a registry lookup under
 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels`; it runs when the agent
 starts or reloads, and once a minute, so Sysmon is picked up if it is installed later. The agent never installs or configures Sysmon or Defender.
 
@@ -192,6 +193,16 @@ without which the events are not written (see the recommended policy).
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
 | `windows-powershell-core.operational` | 4103, 4104, 4105, 4106 | The same as `windows-powershell.operational`, for `pwsh.exe`, which does not write to the log of Windows PowerShell | The channel registered (`REGISTER_MANIFEST=1` when its MSI is installed, or `RegisterManifest.ps1` in its folder), and the logging policies of PowerShell 7, which are [not those of Windows PowerShell](../../presets/windows/recommended-audit-policy.md#other-settings-the-presets-rely-on) |
+
+### windows-openssh (when OpenSSH for Windows is installed)
+
+| Rule id | Event ids | Detection value | Needs |
+| --- | --- | --- | --- |
+| `windows-openssh.operational` | 3, 4 | SSH logins accepted and refused, with the user, the address they came from and the key: the logon events in Security do not have that address | nothing; `SyslogFacility LOCAL0` in `sshd_config` makes sshd write to a file instead |
+| `windows-openssh.admin` | 1, 2 | Errors, such as too many attempts to log in | the same |
+
+The text is in `EventData.payload`, and the program (`sshd`, or `sshd-session` in newer versions) in
+`EventData.process`. Windows Server 2025 comes with OpenSSH, not enabled.
 
 ### windows-sysmon (when Sysmon is installed)
 

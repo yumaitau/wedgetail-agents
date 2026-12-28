@@ -116,6 +116,12 @@ pub static BUILTIN: &[Preset] = &[
         toml: include_str!("../../../presets/windows/windows-powershell-core.toml"),
     },
     Preset {
+        id: "windows-openssh",
+        os: "windows",
+        auto: Auto::Detect(detect::windows_openssh),
+        toml: include_str!("../../../presets/windows/windows-openssh.toml"),
+    },
+    Preset {
         id: "windows-sysmon",
         os: "windows",
         auto: Auto::Detect(detect::windows_sysmon),
@@ -305,6 +311,11 @@ mod detect {
     /// The channel of PowerShell 7 is registered.
     pub(super) fn windows_powershell_core() -> bool {
         windows_channel("PowerShellCore/Operational")
+    }
+
+    /// The channel of OpenSSH for Windows is registered.
+    pub(super) fn windows_openssh() -> bool {
+        windows_channel("OpenSSH/Operational")
     }
 
     /// The Sysmon channel is registered (Sysmon is installed).

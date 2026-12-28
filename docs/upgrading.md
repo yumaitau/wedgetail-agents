@@ -146,6 +146,8 @@ sudo wedgetail-agent enrol --force < token.txt
   network protection blocked.
 - `windows-system.service-stopped` knows the names that Defender and the firewall have on Windows Server
   2016 and 2019.
+- New preset `windows-openssh`, selected by `"auto"` where OpenSSH for Windows is installed: SSH logins,
+  with the address they came from.
 - New preset `windows-powershell-core`, selected by `"auto"` where PowerShell 7 has registered its log. If
   you have a rule of your own for `PowerShellCore/Operational`, as the guide advised, delete it: its
   events are sent twice.
