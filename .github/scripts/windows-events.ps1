@@ -46,6 +46,15 @@ $lines = @("# $run-script-start") + (1..1500 | ForEach-Object { "`$wtLine$_ = 'l
 Set-Content -Path "$work\big.ps1" -Value $lines
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\big.ps1"
 pwsh.exe -NoProfile -Command "'$run-pwsh'" | Out-Null
+# Windows Server 2025 comes with an SSH server, which is off.
+$ssh = [bool](Get-Service sshd -ErrorAction SilentlyContinue)
+if ($ssh) {
+    Set-Service sshd -StartupType Manual
+    Start-Service sshd
+    & "$env:SystemRoot\System32\OpenSSH\ssh.exe" -n -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no `
+        -o UserKnownHostsFile=NUL "$run-ssh@127.0.0.1" exit
+    Write-Host "the SSH login ended with $LASTEXITCODE, as it should"
+} else { Write-Host 'no SSH server here' }
 # A program that WMI would start: a way to stay on a host. The filter never matches.
 $in = @{ Namespace = 'root/subscription' }
 $filter = New-CimInstance @in -ClassName __EventFilter -Property @{
@@ -94,6 +103,7 @@ $expected = @(
     @('a script in PowerShell 7', 'windows-powershell-core.operational', 4104, "$run-pwsh")
 )
 if ($defender) { $expected += , @('a Defender exclusion', 'windows-defender.operational', 5007, "$run-excluded") }
+if ($ssh) { $expected += , @('a refused SSH login', 'windows-openssh.operational', 4, "$run-ssh from 127.0.0.1") }
 if ($spooler) { $expected += , @('a service that was killed', 'windows-system.core', $null, '"param1":"Print Spooler"') }
 if ($bits) { $expected += , @('a BITS transfer', 'windows-operational.bits', 59, "$run-bits") }
 

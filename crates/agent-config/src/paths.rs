@@ -19,6 +19,7 @@
 //! Rule paths may not contain `.` or `..` components, and `check-config` also refuses a rule
 //! whose root is inside a protected directory.
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 /// `agent.toml` location.
@@ -87,15 +88,28 @@ pub fn glob_root(pattern: &Path) -> PathBuf {
 }
 
 /// Whether `path` is `dir` or inside it, comparing components (case-insensitively on
-/// Windows, treating `\\?\` verbatim prefixes equivalently to normal paths).
+/// Windows, treating `\\?\` verbatim prefixes equivalently to normal paths; on macOS
+/// a path on the data volume is the same as without the volume).
 pub fn is_within(path: &Path, dir: &Path) -> bool {
     if dir.as_os_str().is_empty() {
         return false;
     }
     if cfg!(windows) {
         normalise_windows_path(path).starts_with(normalise_windows_path(dir))
+    } else if cfg!(target_os = "macos") {
+        without_data_volume(path).starts_with(without_data_volume(dir))
     } else {
         path.starts_with(dir)
+    }
+}
+
+/// `/Library`, `/Users`, `/private` and others lead into the data volume, which is mounted at
+/// `/System/Volumes/Data`. They are not links that canonicalising would resolve, so each file there
+/// has two paths.
+fn without_data_volume(path: &Path) -> Cow<'_, Path> {
+    match path.strip_prefix("/System/Volumes/Data") {
+        Ok(rest) => Cow::Owned(Path::new("/").join(rest)),
+        Err(_) => Cow::Borrowed(path),
     }
 }
 
@@ -218,6 +232,13 @@ mod tests {
                 Path::new(r"C:\ProgramData\Wedgetail\state")
             ));
         }
+        for (path, same) in [
+            ("/System/Volumes/Data/Library/Logs/x", "/Library/Logs/x"),
+            ("/System/Volumes/Data", "/"),
+            ("/System/Volumes/Database/x", "/System/Volumes/Database/x"),
+        ] {
+            assert_eq!(without_data_volume(Path::new(path)), Path::new(same));
+        }
         assert_eq!(
             normalise_windows_path(Path::new(r"\\?\C:\ProgramData\Wedgetail\state")),
             normalise_windows_path(Path::new(r"c:\programdata\wedgetail\state"))
@@ -238,6 +259,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The same file through the mount point of the data volume.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn protected_directories_have_no_second_path() {
+        let dir = Dir(std::env::temp_dir().join(format!("wt-volume-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(dir.0.join("state")).expect("mkdir");
+        std::fs::write(dir.0.join("state/credential"), "secret\n").expect("write");
+        std::fs::write(dir.0.join("app.log"), "x\n").expect("write");
+        let real = std::fs::canonicalize(&dir.0).expect("canonical");
+        let other =
+            Path::new("/System/Volumes/Data").join(real.strip_prefix("/").expect("absolute"));
+        assert_ne!(
+            std::fs::canonicalize(&other).expect("the same directory"),
+            real
+        );
+
+        let protected = [dir.0.join("state")];
+        let err =
+            check_file(&other.join("state/credential"), &other, &protected).expect_err("state");
+        assert!(err.contains("agent's own files"), "{err}");
+        assert!(check_file(&other.join("app.log"), &other, &protected).is_ok());
     }
 
     #[test]

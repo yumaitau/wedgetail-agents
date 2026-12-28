@@ -953,6 +953,22 @@ jobs:
           sudo packaging/macos/uninstall.sh --purge
           test ! -e /usr/local/bin/wedgetail-agent -a ! -L /usr/local/bin/wedgetail-agent
           test ! -e "$program"
+      # For a rule that does not exist yet: without auditd, nothing the presets collect tells of a new
+      # account. Shows what the log has about one, and does not fail.
+      - name: What macOS logs about a new account
+        continue-on-error: true
+        run: |
+          start=$(date '+%Y-%m-%d %H:%M:%S')
+          user="wtci$RANDOM"
+          sudo sysadminctl -addUser "$user" -password "$(uuidgen)" || true
+          sudo dseditgroup -o edit -a "$user" -t user admin || true
+          sudo dscl . -create "/Users/$user" RealName changed || true
+          sudo sysadminctl -deleteUser "$user" || true
+          sleep 5
+          sudo log show --start "$start" --info --debug --style compact --predicate '
+            process == "sysadminctl" OR process == "dseditgroup" OR process == "dscl" OR (
+            process == "opendirectoryd" AND (eventMessage CONTAINS "Record" OR eventMessage CONTAINS "ember"))' \
+            | grep -vE 'ODRecordCopy|ODQuery|ODNodeRelease' | cut -c1-420 | head -n 150
       - name: Upgrade a running 0.1.0
         run: |
           set -x

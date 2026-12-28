@@ -1,0 +1,18 @@
+# Preset windows-openssh: OpenSSH for Windows, selected automatically when its channel exists. Its log
+# has the address that a login came from; the logon events in Security do not have it for SSH. With
+# `SyslogFacility LOCAL0` in sshd_config, sshd writes to a file instead and nothing arrives here.
+schema_version = 1
+
+# Warnings (3) and information (4): logins accepted and refused, unknown users, disconnects.
+[[rule]]
+id = "windows-openssh.operational"
+type = "wineventlog"
+channel = "OpenSSH/Operational"
+event_ids = [3, 4]
+
+# Critical (1) and errors (2), such as too many attempts to log in.
+[[rule]]
+id = "windows-openssh.admin"
+type = "wineventlog"
+channel = "OpenSSH/Admin"
+event_ids = [1, 2]
