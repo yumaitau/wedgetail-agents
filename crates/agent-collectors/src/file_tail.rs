@@ -1057,13 +1057,21 @@ impl FileTail {
                 return false;
             };
             // Open for a moment, to see whether it is the file it was: by its length alone, a new
-            // one with the same inode number may seem to have nothing new.
-            let file = open_canonical(&canonical, root, &self.env.protected).ok();
+            // one with the same inode number may seem to have nothing new. There may be thousands
+            // that were never read, and nothing to see in those.
+            let rotated = self.saved_rotated.iter().map(|(_, pos)| pos);
+            let was_read = self.retired.positions.contains_key(&id)
+                || self.saved.contains_key(path)
+                || self.saved.values().chain(rotated).any(|p| p.id() == id);
+            let file = was_read
+                .then(|| open_canonical(&canonical, root, &self.env.protected).ok())
+                .flatten();
             let file = file.filter(|f| handle_id(f).is_ok_and(|now| now == id));
-            let modified = file
-                .as_ref()
-                .and_then(|f| f.metadata().ok()?.modified().ok());
-            let pos = self.initial_position(path, id, len, file.as_ref());
+            let modified = canonical.metadata().and_then(|m| m.modified()).ok();
+            let mut pos = self.initial_position(path, id, len, file.as_ref());
+            if pos.offset == 0 {
+                pos.modified = modified.and_then(as_us);
+            }
             self.parked.insert(
                 id,
                 Parked {
