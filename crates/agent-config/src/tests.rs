@@ -206,6 +206,10 @@ fn every_rule_field_accepts_valid_values() {
         ("file", "exclude_match = ['/healthz', 'kube-probe']"),
         (
             "file",
+            "exclude_group = { key = 'request=(\\d+)', match = 'healthz' }",
+        ),
+        (
+            "file",
             "redact = [{ pattern = 'password=\\S+', replace = \"password=[REDACTED]\" }]",
         ),
         ("file", "redact = [{ pattern = 'secret' }]"),
@@ -298,6 +302,11 @@ fn every_rule_field_rejects_invalid_values() {
         ("file", "include_match = ['(']", "include_match"),
         ("file", "include_match = 'x'", "invalid type"),
         ("file", "exclude_match = ['(?=x)']", "exclude_match"),
+        (
+            "file",
+            "exclude_group = { key = 'a' }",
+            "missing field `match`",
+        ),
         ("file", "redact = [{ pattern = '[' }]", "redact"),
         (
             "file",
@@ -835,6 +844,7 @@ fn json_schema_is_current() {
         "tags",
         "include_match",
         "exclude_match",
+        "exclude_group",
         "redact",
         "sample_rate",
         "rate_limit",

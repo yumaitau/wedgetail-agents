@@ -92,6 +92,8 @@ fn one_line(error: &str) -> String {
 pub struct CompiledRule {
     include: Option<RegexSet>,
     exclude: Option<RegexSet>,
+    /// The key and the match of `exclude_group`.
+    group: Option<(Regex, Regex)>,
     redact: Vec<(Regex, String)>,
     pub parser: Parser,
 }
@@ -111,7 +113,21 @@ impl CompiledRule {
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let group = match &rule.exclude_group {
+            Some(group) => {
+                let key = regex("exclude_group.key", &group.key, MAX_PATTERN_CHARS)?;
+                if key.captures_len() < 2 {
+                    return Err(
+                        "exclude_group.key: needs a capture group, for example id=(\\d+)".into(),
+                    );
+                }
+                let matches = regex("exclude_group.match", &group.match_, MAX_PATTERN_CHARS)?;
+                Some((key, matches))
+            }
+            None => None,
+        };
         Ok(Self {
+            group,
             include: regex_set("include_match", &rule.include_match)?,
             exclude: regex_set("exclude_match", &rule.exclude_match)?,
             redact,
@@ -128,6 +144,22 @@ impl CompiledRule {
     /// Whether `include_match` or `exclude_match` is set.
     pub fn has_filters(&self) -> bool {
         self.include.is_some() || self.exclude.is_some()
+    }
+
+    pub fn has_groups(&self) -> bool {
+        self.group.is_some()
+    }
+
+    /// The group that an event with this text belongs to, and whether the event is one for which it is
+    /// dropped. `None` if it belongs to no group and may stay.
+    pub fn group<'a>(&self, text: &'a str) -> Option<(Option<&'a str>, bool)> {
+        let (key, matches) = self.group.as_ref()?;
+        let id = key
+            .captures(text)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str());
+        let drops = matches.is_match(text);
+        (drops || id.is_some()).then_some((id, drops))
     }
 
     pub fn has_redactions(&self) -> bool {
@@ -270,6 +302,14 @@ exclude_match = ['/healthz']"#,
         for (extra, want) in [
             ("include_match = ['(']", "include_match"),
             ("exclude_match = ['[z-a]']", "exclude_match"),
+            (
+                "exclude_group = { key = 'id=\\d+', match = 'x' }",
+                "capture group",
+            ),
+            (
+                "exclude_group = { key = 'id=(\\d+)', match = '(' }",
+                "exclude_group.match",
+            ),
             ("redact = [{ pattern = '' }]", "empty"),
             ("redact = [{ pattern = '(?<n>a' }]", "redact"),
             // Look-around and backreferences are not supported by a linear-time engine.

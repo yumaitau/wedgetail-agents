@@ -31,6 +31,7 @@ const UNIFIED: &[(&str, &str)] = &[
     ("screen-sharing", "macos-core.auth"),
     ("login-item", "macos-core.persistence"),
     ("gatekeeper-block", "macos-core.gatekeeper"),
+    ("tcc-requests", "macos-core.tcc"),
 ];
 
 #[derive(Deserialize)]

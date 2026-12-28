@@ -87,11 +87,12 @@ eventType == "logEvent" AND (
 '''
 
 # Privacy (TCC) decisions by tccd. The system tccd logs four AUTHREQ_* lines at default
-# level for every access check (tens of thousands a day), nearly all preflight checks by
-# entitled Apple processes. Kept: results that were not granted by entitlement (user consent,
-# user settings, MDM, denials), AUTHREQ_SUBJECT (written for some requests only, naming the
-# requesting app), non-preflight requests, and changes to the access database. Info-level access checks are
-# left out for CPU (see docs/presets/macos.md).
+# level for every request (up to hundreds of thousands a day). Nearly all are preflight checks: a program
+# asks whether it may, some of them every few seconds, and nothing is accessed. AUTHREQ_CTX comes first
+# and is the only line that says so, hence the group. Kept of the others: results that were not granted
+# by entitlement (user consent, user settings, MDM, denials), AUTHREQ_SUBJECT (naming the requesting
+# app) and AUTHREQ_CTX, and changes to the access database. Info-level access checks are left out for
+# CPU (see docs/presets/macos.md).
 [[rule]]
 id = "macos-core.tcc"
 type = "macos_unified"
@@ -100,10 +101,11 @@ predicate = '''
 process == "tccd" AND subsystem == "com.apple.TCC" AND (
   (eventMessage BEGINSWITH "AUTHREQ_RESULT" AND NOT eventMessage CONTAINS "authReason=11,")
   OR eventMessage BEGINSWITH "AUTHREQ_SUBJECT"
-  OR (eventMessage BEGINSWITH "AUTHREQ_CTX" AND eventMessage CONTAINS "preflight=no")
+  OR eventMessage BEGINSWITH "AUTHREQ_CTX"
   OR eventMessage CONTAINS "Access Record"
 )
 '''
+exclude_group = { key = 'AUTHREQ_[A-Z]+: msgID=([0-9.]+)', match = 'AUTHREQ_CTX: .*preflight=yes' }
 
 # Persistence: login items, launch agents and daemons registered with Background Task
 # Management (macOS 13+). launchd hands every new launchd plist to BTM, so this is also where
@@ -113,7 +115,13 @@ id = "macos-core.persistence"
 type = "macos_unified"
 level = "default"
 predicate = '''
-eventType == "logEvent" AND subsystem == "com.apple.backgroundtaskmanagement"
+eventType == "logEvent" AND subsystem == "com.apple.backgroundtaskmanagement" AND NOT (
+  eventMessage BEGINSWITH "saveStoreForUserIdentifier"
+  OR eventMessage BEGINSWITH "BTMStore: store saved"
+  OR eventMessage BEGINSWITH "noteUseOfItemWith"
+  OR eventMessage BEGINSWITH "checkTasksAllowedInBackgroundForAppURL"
+  OR eventMessage BEGINSWITH "itemWithAppURL"
+)
 '''
 
 # Configuration profiles and MDM commands.
