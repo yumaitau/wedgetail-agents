@@ -1768,3 +1768,211 @@ fn lines_left_in_the_copy_of_a_file_truncated_while_stopped_are_read_first() {
         }
     }
 }
+
+/// copytruncate while the agent runs, under a glob that matches the copy too.
+#[test]
+fn a_copy_made_by_copytruncate_is_not_sent_again() {
+    for idle in [false, true] {
+        let dir = Dir::new("copytruncate-glob");
+        let path = dir.0.join("app.log");
+        append(&path, "old 1\nold 2\n");
+        let spec = FileSpec::new(vec![dir.0.join("app.log*")], StartAt::Beginning);
+        let mut t = tail_spec(spec, CollectorEnv::default());
+        t.start(None).expect("start");
+        assert_eq!(bodies(&mut t), ["old 1", "old 2"]);
+        // The last line may be written just before the copy is made.
+        if !idle {
+            append(&path, "old 3\n");
+        }
+        std::fs::copy(&path, dir.0.join("app.log.1")).expect("copy");
+        rewrite(&path, "new 1\n");
+        let mut got: Vec<String> = (0..3).flat_map(|_| bodies(&mut t)).collect();
+        got.sort();
+        let want: &[&str] = if idle {
+            &["new 1"]
+        } else {
+            &["new 1", "old 3"]
+        };
+        assert_eq!(got, want, "idle: {idle}");
+    }
+}
+
+/// Lines written between the last read and the truncation are only in the copy, which a plain
+/// path does not match.
+#[test]
+fn lines_written_just_before_a_truncation_are_read_from_the_copy() {
+    for slots in [8, 1] {
+        let dir = Dir::new("copytruncate-late");
+        let (path, other) = (dir.0.join("app.log"), dir.0.join("b.log"));
+        append(&path, "old 1\nold 2\n");
+        append(&other, "");
+        let spec = FileSpec::new(vec![path.clone(), other.clone()], StartAt::Beginning);
+        let mut t = frugal(spec, &CollectorEnv::new(Vec::new(), slots));
+        t.start(None).expect("start");
+        assert_eq!(bodies(&mut t), ["old 1", "old 2"]);
+        // With one slot, app.log is closed for this.
+        append(&other, "b\n");
+        let got: Vec<String> = (0..3).flat_map(|_| bodies(&mut t)).collect();
+        assert_eq!(got, ["b"], "{slots}");
+        append(&path, "old 3\n");
+        std::fs::copy(&path, dir.0.join("app.log.1")).expect("copy");
+        rewrite(&path, "new 1\n");
+        let mut got: Vec<String> = (0..6).flat_map(|_| bodies(&mut t)).collect();
+        got.sort();
+        assert_eq!(got, ["new 1", "old 3"], "{slots}");
+    }
+}
+
+/// Seen while it is being made, before the truncation, and at every size.
+#[test]
+fn a_copy_is_left_alone_until_the_file_is_truncated() {
+    let dir = Dir::new("copy-in-progress");
+    let (path, copy) = (dir.0.join("app.log"), dir.0.join("app.log.1"));
+    let old = "a line that is long enough to go past what is compared 1\nold 2\nold 3\n";
+    append(&path, old);
+    let spec = FileSpec::new(vec![dir.0.join("app.log*")], StartAt::Beginning);
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(None).expect("start");
+    assert_eq!(bodies(&mut t).len(), 3);
+    append(&copy, "");
+    for part in old.as_bytes().chunks(7) {
+        append_bytes(&copy, part);
+        assert!(bodies(&mut t).is_empty());
+    }
+    append(&path, "old 4\n");
+    append(&copy, "old 4\n");
+    assert_eq!(bodies(&mut t), ["old 4"]);
+    rewrite(&path, "new 1\n");
+    let got: Vec<String> = (0..3).flat_map(|_| bodies(&mut t)).collect();
+    assert_eq!(got, ["new 1"]);
+
+    // The next time round, the first copy is renamed.
+    std::fs::rename(&copy, dir.0.join("app.log.2")).expect("rename");
+    append(&path, "new 2\n");
+    std::fs::copy(&path, &copy).expect("copy");
+    // Longer than what it replaces.
+    rewrite(&path, "newer 1\nnewer 2\n");
+    let mut got: Vec<String> = (0..3).flat_map(|_| bodies(&mut t)).collect();
+    got.sort();
+    assert_eq!(got, ["new 2", "newer 1", "newer 2"]);
+}
+
+/// A copy made by hand is not sent, but what is added to it later is; and a file that only has
+/// a like name is read at once.
+#[test]
+fn a_copy_that_is_kept_is_followed_from_its_end() {
+    let dir = Dir::new("copy-kept");
+    let (path, copy) = (dir.0.join("app.log"), dir.0.join("app.log.bak"));
+    append(&path, "old 1\nold 2\n");
+    let spec = FileSpec::new(vec![dir.0.join("app.log*")], StartAt::Beginning);
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(None).expect("start");
+    assert_eq!(bodies(&mut t), ["old 1", "old 2"]);
+    std::fs::copy(&path, &copy).expect("copy");
+    append(&dir.0.join("app.log2"), "another 1\n");
+    assert_eq!(bodies(&mut t), ["another 1"]);
+    t.copy_wait = Duration::ZERO;
+    assert!(bodies(&mut t).is_empty());
+    append(&copy, "added\n");
+    assert_eq!(bodies(&mut t), ["added"]);
+}
+
+/// Writes, both kinds of rotation and restarts in any order: every line is sent, and only once.
+/// `ROTATION_RUNS` sets how many orders are tried.
+#[test]
+fn any_order_of_writes_rotations_and_restarts_sends_each_line_once() {
+    let runs: u64 = std::env::var("ROTATION_RUNS").map_or(24, |n| n.parse().expect("a number"));
+    // Most of the time is spent waiting for files that are gone.
+    thread::scope(|s| {
+        for worker in 0..8 {
+            s.spawn(move || (worker..runs).step_by(8).for_each(rotate_in_any_order));
+        }
+    });
+}
+
+fn rotate_in_any_order(seed: u64) {
+    // xorshift: the same runs every time.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed + 1);
+    let mut roll = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let dir = Dir::new(&format!("any-order-{seed}"));
+    let path = dir.0.join("app.log");
+    append(&path, "");
+    let pattern = if roll(2) == 0 { "app.log" } else { "app.log*" };
+    let start_at = if roll(2) == 0 || pattern != "app.log" {
+        StartAt::Beginning
+    } else {
+        StartAt::End
+    };
+    let slots = [1, 2, 8][usize::try_from(roll(3)).expect("small")];
+    let spec = FileSpec::new(vec![dir.0.join(pattern)], start_at);
+    let mut t = frugal(spec.clone(), &CollectorEnv::new(Vec::new(), slots));
+    t.start(None).expect("start");
+    let mut cp = t.poll(100, Duration::ZERO).expect("poll").checkpoint;
+    let mut running = true;
+    let (mut written, mut got, mut history) = (0, Vec::new(), String::new());
+    // One rotation at a time may be waiting to be read.
+    let mut rotated = false;
+    // Whether anything in the file now at `path` was read: without that, there is nothing to
+    // know a copy by, and a plain path leaves it out.
+    let mut begun = false;
+    for _ in 0..40 {
+        match roll(8) {
+            0..=2 => {
+                for _ in 0..=roll(6) {
+                    append(&path, &format!("line {written}\n"));
+                    written += 1;
+                }
+                history += "write ";
+            }
+            3 | 4 if !rotated => {
+                let nth = |n: u32| dir.0.join(format!("app.log.{n}"));
+                for n in (1..4).rev() {
+                    let _ = std::fs::rename(nth(n), nth(n + 1));
+                }
+                if roll(2) == 0 || (pattern == "app.log" && !begun) {
+                    std::fs::rename(&path, nth(1)).expect("rename");
+                    append(&path, "");
+                    history += "rename ";
+                } else {
+                    std::fs::copy(&path, nth(1)).expect("copy");
+                    rewrite(&path, "");
+                    history += "copytruncate ";
+                }
+                rotated = true;
+                begun = false;
+            }
+            5 if running => {
+                running = false;
+                history += "stop ";
+            }
+            _ => {
+                if !running {
+                    t = frugal(spec.clone(), &CollectorEnv::new(Vec::new(), slots));
+                    t.start(cp.clone()).expect("restart");
+                    running = true;
+                    history += "start ";
+                }
+                for _ in 0..6 {
+                    let batch = t.poll(100, Duration::ZERO).expect("poll");
+                    got.extend(batch.events.into_iter().filter_map(|e| e.body));
+                    cp = batch.checkpoint;
+                }
+                rotated = false;
+                begun = std::fs::metadata(&path).expect("metadata").len() > 0;
+                history += "poll ";
+                let mut sorted = got.clone();
+                sorted.sort_by_key(|l| l[5..].parse::<u32>().unwrap_or(u32::MAX));
+                let want: Vec<String> = (0..written).map(|n| format!("line {n}")).collect();
+                assert_eq!(
+                    sorted, want,
+                    "seed {seed}, {pattern}, {start_at:?}, {slots} slots: {history}"
+                );
+            }
+        }
+    }
+}

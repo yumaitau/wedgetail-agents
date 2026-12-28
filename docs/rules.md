@@ -235,10 +235,12 @@ drained. Lines left in a file that was rotated while the agent was stopped are r
 as it is next to the new one, not compressed, and named like it with something added
 (`app.log.1`, `app.log-20261227`).
 
-If the file was copied and truncated instead (copytruncate), the lines left in the copy are
-read, then the file from its start. The agent notices this by a hash of the last 64 bytes it
-read, kept with the position in the checkpoint, so it also notices a new file that was given the
-inode number of a deleted one.
+If a file is copied and truncated instead (copytruncate), the lines in the copy that were not
+read yet are read, then the file from its start, also if this happened while the agent was
+stopped. The agent notices this by a hash of the last 64 bytes it read, kept with the position in
+the checkpoint, so it also notices a new file that was given the inode number of a deleted one. A
+copy that a glob matches is not read again. A copy of a file that is not truncated within a
+minute is followed from its end.
 
 A rule that names a plain path does not read a file that was both created and rotated while the
 agent was stopped; with a glob (`app.log*`) it does. Exclude compressed rotations (`*.gz`)
