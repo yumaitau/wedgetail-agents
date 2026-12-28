@@ -556,6 +556,33 @@ fn rules_cannot_read_the_agents_own_files() {
     }
 }
 
+/// Notepad starts a file with a byte order mark, and Windows PowerShell writes UTF-16.
+#[test]
+fn config_files_saved_on_windows() {
+    let dir = TempDir::new("encodings");
+    let path = dir.0.join("agent.toml");
+    let text = "[agent]\r\nendpoint = \"https://ingest.example.com\"\r\npresets = []\r\n";
+    let load = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).expect("write");
+        AgentConfig::load(&path)
+    };
+    let config = load(format!("\u{feff}{text}").as_bytes()).expect("loads");
+    assert_eq!(config.endpoint_base(), "https://ingest.example.com");
+    let units: Vec<u16> = format!("\u{feff}{text}").encode_utf16().collect();
+    for bytes in [
+        units
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        units.iter().flat_map(|u| u.to_be_bytes()).collect(),
+    ] {
+        let err = load(&bytes).expect_err("UTF-16").to_string();
+        assert!(err.contains("is UTF-16: save it as UTF-8"), "{err}");
+    }
+    let err = load(b"# caf\xE9\n").expect_err("Latin-1").to_string();
+    assert!(err.contains("not valid UTF-8"), "{err}");
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {

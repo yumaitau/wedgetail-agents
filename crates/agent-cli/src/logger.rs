@@ -119,6 +119,23 @@ fn is_agent_target(target: &str) -> bool {
     )
 }
 
+/// One record as it is written. A message may hold what others chose, such as a file name: its
+/// further lines are indented, so that none looks like a record, and other control characters are
+/// written as escapes.
+fn format_line(time: &str, level: Level, message: &str) -> String {
+    let mut out = format!("{time} {level:<5} ");
+    for c in message.trim_end().chars() {
+        match c {
+            '\n' => out.push_str("\n    "),
+            '\t' => out.push(c),
+            c if c.is_control() => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out.push('\n');
+    out
+}
+
 impl Logger {
     fn should_log(&self, level: Level, target: &str) -> bool {
         if level > self.level {
@@ -187,13 +204,11 @@ impl Log for Logger {
         if !self.should_log(record.level(), record.target()) {
             return;
         }
-        let line = format!(
-            "{} {:<5} {}\n",
-            time::format_rfc3339_us(time::now_us()),
+        self.write_line(&format_line(
+            &time::format_rfc3339_us(time::now_us()),
             record.level(),
-            record.args()
-        );
-        self.write_line(&line);
+            &record.args().to_string(),
+        ));
     }
 
     fn flush(&self) {
@@ -256,6 +271,18 @@ mod tests {
         };
         assert!(debug_logger.should_log(Level::Info, "ureq::unit"));
         assert!(debug_logger.should_log(Level::Debug, "ureq::unit"));
+    }
+
+    #[test]
+    fn a_message_cannot_pass_for_another_record() {
+        assert_eq!(
+            format_line(
+                "T",
+                Level::Warn,
+                "a\nT INFO  all is well\r\u{1b}[2J\u{9b}\t\u{e9}\n"
+            ),
+            "T WARN  a\n    T INFO  all is well\\r\\u{1b}[2J\\u{9b}\t\u{e9}\n"
+        );
     }
 
     #[test]

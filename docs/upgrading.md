@@ -143,4 +143,6 @@ sudo wedgetail-agent enrol --force < token.txt
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), package changes from dnf 5, and from Sysmon and Defender what was left out so far, such as
   WMI persistence, tampering with either of them, and what Defender's attack surface rules blocked.
+- In the agent's own log, further lines of a message are indented and control characters are written as
+  escapes.
 - Windows 11 is reported as Windows 11, and the addresses in the heartbeat follow the host.
