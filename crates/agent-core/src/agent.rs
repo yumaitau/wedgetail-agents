@@ -8,10 +8,11 @@
 //! shipper thread ◀── peek/begin/ack ── disk buffer ──▶ POST /v1/agent/events
 //! ```
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, TryLockError};
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +38,11 @@ const POLL_MAX_EVENTS: usize = 1000;
 const POLL_WAIT: Duration = Duration::from_secs(1);
 /// Batches queued between collectors and the writer.
 const QUEUE_BATCHES: usize = 16;
+/// Least time between two writes to the disk buffer. Each makes the disk write several times over, so
+/// what comes in between, from whichever collector, goes with the next.
+const WRITE_INTERVAL: Duration = Duration::from_millis(200);
+/// Bytes of events after which a write does not wait for more. A part of the smallest buffer.
+const WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// How often `status.json` is refreshed for `wedgetail-agent status`.
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 /// Longest wait at a stop or reload for a request in progress. Within the 30 seconds systemd
@@ -61,11 +67,51 @@ struct Message {
     batch: Batch,
 }
 
-/// A processed batch the disk buffer does not hold yet.
+/// Processed batches the disk buffer does not hold yet.
+#[derive(Default)]
 struct Unwritten {
-    collector: usize,
     lines: Vec<Vec<u8>>,
-    checkpoint: Option<Checkpoint>,
+    bytes: usize,
+    /// The collectors they came from, each with its latest checkpoint.
+    collectors: BTreeMap<usize, Option<Checkpoint>>,
+}
+
+impl Unwritten {
+    fn add(&mut self, collector: usize, lines: Vec<Vec<u8>>, checkpoint: Option<Checkpoint>) {
+        self.bytes += lines.iter().map(Vec::len).sum::<usize>();
+        self.lines.extend(lines);
+        let latest = self.collectors.entry(collector).or_default();
+        if checkpoint.is_some() {
+            *latest = checkpoint;
+        }
+    }
+}
+
+/// What comes from the collectors until `until`, or until there is enough of it. What has come by now
+/// is taken in any case. `None` if they have all ended.
+fn gather(
+    rx: &Receiver<Message>,
+    until: Instant,
+    mut process: impl FnMut(Vec<RawEvent>) -> Vec<Vec<u8>>,
+) -> Option<Unwritten> {
+    let mut gathered = Unwritten::default();
+    let mut wait = Duration::from_secs(1);
+    loop {
+        match rx.recv_timeout(wait) {
+            Ok(Message { collector, batch }) => {
+                gathered.add(collector, process(batch.events), batch.checkpoint);
+            }
+            Err(RecvTimeoutError::Timeout) => return Some(gathered),
+            // What was gathered comes first.
+            Err(RecvTimeoutError::Disconnected) => {
+                return (!gathered.collectors.is_empty()).then_some(gathered);
+            }
+        }
+        if gathered.bytes >= WRITE_BYTES {
+            return Some(gathered);
+        }
+        wait = until.saturating_duration_since(Instant::now());
+    }
 }
 
 /// A configured agent, ready to [`run`](Agent::run).
@@ -293,6 +339,7 @@ impl Agent {
         let mut unwritten: Option<Unwritten> = None;
         let mut append_backoff = Backoff::new(Duration::from_secs(1), APPEND_RETRY_MAX);
         let mut next_append = Instant::now();
+        let mut next_write = Instant::now();
         // A batch given up on at shutdown stops its collector's persisted checkpoint, so later
         // (including checkpoint-only) batches cannot skip the unbuffered events on restart.
         let mut append_failed = vec![false; rule_ids.len()];
@@ -335,21 +382,17 @@ impl Agent {
                 }
                 continue;
             } else {
-                match rx.recv_timeout(Duration::from_secs(1)) {
-                    Ok(Message { collector, batch }) => Unwritten {
-                        collector,
-                        lines: process(batch.events, processor.as_mut(), max_event_bytes, &metrics),
-                        checkpoint: batch.checkpoint,
-                    },
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => {
+                let process =
+                    |events| process(events, processor.as_mut(), max_event_bytes, &metrics);
+                match gather(&rx, next_write, process) {
+                    Some(gathered) if gathered.collectors.is_empty() => continue,
+                    Some(gathered) => gathered,
+                    None => {
                         collectors_done = true;
                         continue;
                     }
                 }
             };
-            let collector = pending.collector;
-            let rule_id = &rule_ids[collector];
             let appended = buffer
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -358,31 +401,43 @@ impl Agent {
                 Ok(()) => {
                     if retrying {
                         log::info!("the disk buffer can be written again; collection continues");
-                        metrics.collector_running(collector);
+                        for &collector in pending.collectors.keys() {
+                            metrics.collector_running(collector);
+                        }
                         append_backoff.reset();
                     }
-                    if !append_failed[collector]
-                        && let Some(cp) = pending.checkpoint
-                        && let Err(e) = checkpoints.save(rule_id, cp)
-                    {
-                        log::error!("cannot save checkpoint for {rule_id}: {e}");
+                    let latest = pending.collectors.into_iter();
+                    let latest = latest.filter(|(collector, _)| !append_failed[*collector]);
+                    let latest = latest.filter_map(|(collector, checkpoint)| {
+                        Some((rule_ids[collector].clone(), checkpoint?))
+                    });
+                    if let Err(e) = checkpoints.save_all(latest.collect()) {
+                        log::error!("cannot save checkpoints: {e}");
                     }
+                    next_write = Instant::now() + WRITE_INTERVAL;
                 }
                 Err(e) if stop.is_stopped() => {
                     // Without the checkpoint these events are read again after a restart.
-                    append_failed[collector] = true;
+                    let mut without = Vec::new();
+                    for &collector in pending.collectors.keys() {
+                        append_failed[collector] = true;
+                        without.push(rule_ids[collector].as_str());
+                    }
                     log::error!(
-                        "cannot write to the disk buffer: {e}; stopping without the last events of {rule_id}"
+                        "cannot write to the disk buffer: {e}; stopping without the last events of {}",
+                        without.join(", ")
                     );
                 }
                 Err(e) => {
                     log::error!(
                         "cannot write to the disk buffer: {e}; collection waits until it can be written"
                     );
-                    metrics.collector_error(
-                        collector,
-                        &format!("cannot write to the disk buffer: {e}"),
-                    );
+                    for &collector in pending.collectors.keys() {
+                        metrics.collector_error(
+                            collector,
+                            &format!("cannot write to the disk buffer: {e}"),
+                        );
+                    }
                     next_append = Instant::now() + append_backoff.next_delay();
                     unwritten = Some(pending);
                 }
@@ -973,6 +1028,65 @@ sample_rate = 0.000000001
             twice.first()
         );
         assert!(r.repeated > 5, "not put to the test: {}", r.repeated);
+    }
+
+    /// One write for all that comes within a while, and no waiting once there is a lot.
+    #[test]
+    fn batches_are_gathered_for_one_write() {
+        let event = |body: String| {
+            EventTemplate::new("r", "file", None, &Default::default()).event(
+                1,
+                Some(body),
+                serde_json::Map::new(),
+            )
+        };
+        let checkpoint = |n: u64| Checkpoint::Lastlog { mtime_us: n };
+        let lines = |events: Vec<RawEvent>| -> Vec<Vec<u8>> {
+            events
+                .into_iter()
+                .filter_map(|e| Some(e.body?.into_bytes()))
+                .collect()
+        };
+        let (tx, rx) = mpsc::sync_channel::<Message>(QUEUE_BATCHES);
+        let send = |collector: usize, body: String, n: Option<u64>| {
+            let batch = Batch {
+                events: vec![event(body)],
+                checkpoint: n.map(checkpoint),
+            };
+            tx.send(Message { collector, batch }).expect("send");
+        };
+        send(1, "a".into(), Some(1));
+        send(0, "b".into(), Some(2));
+        send(1, "c".into(), Some(3));
+        send(1, "d".into(), None);
+        // The time is up already: what is there is taken all the same.
+        let got = gather(&rx, Instant::now(), lines).expect("running");
+        assert_eq!(got.lines, [b"a", b"b", b"c", b"d"]);
+        let want = [(0, Some(checkpoint(2))), (1, Some(checkpoint(3)))];
+        assert_eq!(got.collectors, want.into());
+
+        // What comes a little later still goes along.
+        let started = Instant::now();
+        thread::scope(|s| {
+            s.spawn(|| {
+                send(0, "e".into(), None);
+                thread::sleep(Duration::from_millis(50));
+                send(0, "f".into(), None);
+            });
+            let got = gather(&rx, started + Duration::from_secs(2), lines).expect("running");
+            assert_eq!(got.lines, [b"e", b"f"]);
+        });
+        assert!(started.elapsed() >= Duration::from_secs(2));
+
+        // A lot does not wait.
+        let far = Instant::now() + Duration::from_secs(600);
+        send(0, "x".repeat(WRITE_BYTES), None);
+        send(0, "next".into(), None);
+        assert_eq!(gather(&rx, far, lines).expect("running").lines.len(), 1);
+        // Nor does anything once the collectors have ended, and none of it is lost.
+        drop(tx);
+        assert_eq!(gather(&rx, far, lines).expect("the rest").lines, [b"next"]);
+        assert!(gather(&rx, far, lines).is_none());
     }
 
     /// A service may start before the network is up, and a laptop changes networks.

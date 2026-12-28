@@ -428,6 +428,6 @@ rules are only tested with samples.
 
 ## Not yet measured
 
-Events per day on an idle and a busy host, CPU and memory with and without the execve audit
-rules, and runs on real Debian, RHEL, Amazon Linux and Alpine machines are still to be done
+Events per day on an idle and a busy host, what auditd itself costs with the execve rules (for the
+agent's part see [Resource use](../../README.md#resource-use)), and runs on real Debian, RHEL, Amazon Linux and Alpine machines are still to be done
 and will be added here.
