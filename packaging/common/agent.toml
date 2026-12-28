@@ -34,7 +34,8 @@ presets = ["auto"]
 # [limits] defaults are the server limits (1 MiB gzip, 5,000 records, 120 requests a minute)
 # and can only be lowered.
 
-# Your own rules. They can also live in rules.d/*.toml, read in file name order.
+# Your own rules. They can also live in rules.d/*.toml, read in file name order. The presets
+# already have logins, sudo, SSH, RDP and more: a rule for the same events sends them twice.
 #
 # [[rule]]
 # id = "nginx-access"
@@ -47,17 +48,17 @@ presets = ["auto"]
 # redact = [{ pattern = 'password=\S+', replace = "password=[REDACTED]" }]
 #
 # [[rule]]
-# id = "ssh"
+# id = "app-journal"
 # type = "journald"
-# units = ["ssh.service"]
+# units = ["myapp.service"]
 #
 # [[rule]]
-# id = "win-rdp"
+# id = "powershell-7"
 # type = "wineventlog"
-# channel = "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational"
-# event_ids = [1149]
+# channel = "PowerShellCore/Operational"
+# event_ids = [4103, 4104]
 #
 # [[rule]]
-# id = "mac-ssh"
+# id = "app-mac"
 # type = "macos_unified"
-# predicate = 'process == "sshd"'
+# predicate = 'subsystem == "com.example.myapp"'

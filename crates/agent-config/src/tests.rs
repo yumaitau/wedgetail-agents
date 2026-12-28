@@ -854,6 +854,73 @@ fn shipped_examples_load() {
     }
 }
 
+/// The rules that are commented out in the packaged config: people copy them. They have to load,
+/// and must not send what a preset sends already.
+#[cfg(unix)]
+#[test]
+fn packaged_example_rules_load_and_repeat_no_preset() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let packaged =
+        std::fs::read_to_string(root.join("packaging/common/agent.toml")).expect("example");
+    let from = packaged.find("# [[rule]]").expect("example rules");
+    let examples: String = packaged[from..]
+        .lines()
+        .map(|l| format!("{}\n", l.trim_start_matches('#').trim_start()))
+        .collect();
+    let mut kinds = Vec::new();
+    for os in ["linux", "windows", "macos"] {
+        let presets: Vec<String> = presets::BUILTIN
+            .iter()
+            .filter(|p| p.os == os)
+            .map(|p| format!("{:?}", p.id))
+            .collect();
+        let text = format!(
+            "[agent]\nendpoint = \"https://ingest.example.com\"\npresets = [{}]\n{examples}",
+            presets.join(", ")
+        );
+        let main = Path::new("agent.toml");
+        let config = AgentConfig::from_sources(main, &text, &[], presets::BUILTIN, os, None)
+            .unwrap_or_else(|e| panic!("{os}: {e}"));
+        let is_example = |r: &&Rule| {
+            let origin = r.origin.as_ref().expect("origin");
+            origin.file == main
+        };
+        let (own, preset): (Vec<&Rule>, Vec<&Rule>) = config.rules.iter().partition(is_example);
+        assert!(own.len() >= 4 && !preset.is_empty(), "{os}");
+        for (a, b) in own.iter().flat_map(|a| preset.iter().map(move |b| (a, b))) {
+            if a.kind != b.kind {
+                continue;
+            }
+            let predicate = |r: &Rule| r.predicate.clone().unwrap_or_default();
+            // The names in quotes that a predicate looks for.
+            let named = |p: String| p.split('"').skip(1).step_by(2).map(str::to_owned).collect();
+            let (ours, theirs): (HashSet<String>, HashSet<String>) =
+                (named(predicate(a)), named(predicate(b)));
+            let same = match a.kind {
+                RuleKind::File => a.paths.iter().any(|p| b.paths.contains(p)),
+                RuleKind::Journald => {
+                    let (a, b) = (a.journal_matches(), b.journal_matches());
+                    a.iter().any(|m| b.contains(m) || m.contains("=ssh"))
+                }
+                RuleKind::Wineventlog => {
+                    a.channel == b.channel && a.event_ids.iter().any(|id| b.event_ids.contains(id))
+                }
+                _ => !ours.is_disjoint(&theirs),
+            };
+            assert!(!same, "{os}: example {:?} repeats {:?}", a.id, b.id);
+        }
+        kinds.extend(own.iter().map(|r| r.kind));
+    }
+    for kind in [
+        RuleKind::File,
+        RuleKind::Journald,
+        RuleKind::Wineventlog,
+        RuleKind::MacosUnified,
+    ] {
+        assert!(kinds.contains(&kind), "no example for {kind:?}");
+    }
+}
+
 #[test]
 fn file_formats() {
     for format in ["lines", "auditd", "utmp"] {

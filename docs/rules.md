@@ -305,11 +305,11 @@ shape (`System`, `EventData`), and there is no `body`.
 
 ```toml
 [[rule]]
-id = "win-rdp"
+id = "powershell-7"
 type = "wineventlog"
-channel = "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational"
-event_ids = [1149]
-# xpath = "*[System[(EventID=1149)]]"
+channel = "PowerShellCore/Operational"
+event_ids = [4103, 4104]
+# xpath = "*[System[(EventID=4103 or EventID=4104)]]"
 ```
 
 | Field | Type | Default | Valid values and meaning |
@@ -330,9 +330,9 @@ macOS only. Streams the unified log through `/usr/bin/log`; `fields` holds `subs
 
 ```toml
 [[rule]]
-id = "mac-ssh"
+id = "app-mac"
 type = "macos_unified"
-predicate = 'process == "sshd"'
+predicate = 'subsystem == "com.example.myapp"'
 level = "info"
 ```
 
@@ -489,7 +489,8 @@ there are too many files to follow.
 
 Presets are curated rule files compiled into the agent, one set per OS (`linux-*`,
 `windows-*`, `macos-*`). Each preset rule id starts with the preset id, for example
-`linux-core.sshd`, so you can switch single rules off:
+`linux-core.sshd`, so you can switch single rules off. A rule of your own for something that a
+loaded preset has, such as SSH logins, sends those events twice.
 
 ```toml
 [agent]
