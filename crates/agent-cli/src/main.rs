@@ -293,9 +293,9 @@ fn enrol_command(config_path: &Path, explicit_config: bool, args: &Args) -> Resu
         }
         (Some(endpoint), Err(e)) => {
             let default_dir = agent_config::paths::default_state_dir();
-            if explicit_config {
+            if config_expected(config_path, explicit_config) {
                 warn(&format!(
-                    "cannot load {}: {e}; using default state directory {}",
+                    "cannot load {}: {e}\nUsing the default state directory {} and no proxy",
                     config_path.display(),
                     default_dir.display()
                 ));
@@ -660,16 +660,25 @@ fn list_presets(json_output: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a configuration that cannot be loaded is worth a word: not if there is none at the usual
+/// place, as before the agent is set up.
+fn config_expected(config_path: &Path, explicit_config: bool) -> bool {
+    explicit_config || !matches!(config_path.try_exists(), Ok(false))
+}
+
 fn status(config_path: &Path, explicit_config: bool, json: bool) -> Result<(), String> {
+    let mut config_error = None;
     let config = match AgentConfig::load(config_path) {
         Ok(c) => Some(c),
         Err(e) => {
-            if explicit_config {
+            if config_expected(config_path, explicit_config) {
                 warn(&format!(
-                    "cannot load {}: {e}; using default state directory {}",
+                    "cannot load {}: {e}\nThe agent does not start with it; one that runs goes on \
+                     with what it had. Looking in the default state directory {}",
                     config_path.display(),
                     agent_config::paths::default_state_dir().display()
                 ));
+                config_error = Some(e.to_string());
             }
             None
         }
@@ -701,6 +710,9 @@ fn status(config_path: &Path, explicit_config: bool, json: bool) -> Result<(), S
     if json {
         s["stale"] = Value::Bool(stale_age_secs(&s, now_us).is_some());
         s["enrolment"] = enrolment;
+        if let Some(e) = config_error {
+            s["config_error"] = e.into();
+        }
         if let Some(w) = windows {
             s["windows"] = w;
         }
@@ -1078,6 +1090,18 @@ mod tests {
             non_object.contains("expected a JSON object"),
             "{non_object}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unusable_configuration_is_mentioned_unless_there_is_none() {
+        let dir = std::env::temp_dir().join(format!("wt-expected-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("agent.toml");
+        assert!(!config_expected(&path, false));
+        assert!(config_expected(&path, true));
+        std::fs::write(&path, "not valid").expect("write");
+        assert!(config_expected(&path, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
