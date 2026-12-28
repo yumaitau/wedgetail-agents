@@ -841,6 +841,7 @@ fn utmp_rotation_and_resume_preserve_record_alignment() {
     t2.start(Some(Checkpoint::File {
         files,
         rotated: Vec::new(),
+        paths: None,
     }))
     .expect("restart");
     let batch = t2.poll(100, Duration::ZERO).expect("poll aligned");
@@ -1243,6 +1244,7 @@ fn a_new_device_number_after_a_reboot_does_not_resend_the_file() {
     t.start(Some(Checkpoint::File {
         files,
         rotated: Vec::new(),
+        paths: None,
     }))
     .expect("restart");
     assert_eq!(bodies(&mut t), ["three"]);
@@ -1903,7 +1905,7 @@ fn rotate_in_any_order(seed: u64) {
     let path = dir.0.join("app.log");
     append(&path, "");
     let pattern = if roll(2) == 0 { "app.log" } else { "app.log*" };
-    let start_at = if roll(2) == 0 || pattern != "app.log" {
+    let start_at = if roll(2) == 0 {
         StartAt::Beginning
     } else {
         StartAt::End
@@ -1975,4 +1977,37 @@ fn rotate_in_any_order(seed: u64) {
             }
         }
     }
+}
+
+/// `start_at = "end"` is for what was there before the rule: a file that is created while the
+/// agent is stopped is new, as it would be if the agent were running.
+#[test]
+fn a_file_created_while_stopped_is_read_from_its_start() {
+    let dir = Dir::new("created-stopped");
+    let spec = FileSpec::new(vec![dir.0.join("*.log")], StartAt::End);
+    // Whether or not there was a file before.
+    for (day, new) in [("1.log", "2.log"), ("3.log", "4.log")] {
+        append(&dir.0.join(day), "history\n");
+        let cp = read_and_stop(&spec);
+        append(&dir.0.join(new), "first\n");
+        let mut t = tail_spec(spec.clone(), CollectorEnv::default());
+        t.start(Some(cp)).expect("restart");
+        assert_eq!(bodies(&mut t), ["first"], "{new}");
+    }
+    for n in 1..5 {
+        std::fs::remove_file(dir.0.join(format!("{n}.log"))).expect("remove");
+    }
+    let cp = read_and_stop(&spec);
+    append(&dir.0.join("5.log"), "first\n");
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(Some(cp)).expect("restart");
+    assert_eq!(bodies(&mut t), ["first"]);
+
+    // Files the rule did not read before are not new.
+    let cp = t.poll(100, Duration::ZERO).expect("poll").checkpoint;
+    append(&dir.0.join("other.txt"), "history\n");
+    let wider = FileSpec::new(vec![dir.0.join("*.log"), dir.0.join("*.txt")], StartAt::End);
+    let mut t = tail_spec(wider, CollectorEnv::default());
+    t.start(cp).expect("restart");
+    assert!(bodies(&mut t).is_empty());
 }

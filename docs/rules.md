@@ -219,7 +219,7 @@ max_line_bytes = 65536
 | `paths` | list of paths | required | 1 to 64 absolute paths or globs (`*`, `?`, `[abc]`, `**` for any depth). No `.` or `..` components. See [Which files a rule may read](#which-files-a-rule-may-read). |
 | `format` | string | `"lines"` | How the file becomes events: `lines` (text lines), `auditd`, `utmp` or `lastlog`. See [`format`](#format). |
 | `exclude` | list of globs | none | At most 64. A pattern with a path separator is matched against the whole path (`/var/log/app/debug-*.log`), otherwise against the file name (`*.gz`). |
-| `start_at` | string | `"end"` | Where to start in a file that has no checkpoint when the agent starts: `end` (only new lines) or `beginning`. Files that appear later are always read from the start. |
+| `start_at` | string | `"end"` | Where to start in a file that has no checkpoint when the agent starts: `end` (only new lines) or `beginning`. Files that appear later are always read from the start, also while the agent is stopped, unless the paths of the rule were changed or it could not read one of its files. |
 | `multiline` | table | none | Join continuation lines into one event; see below. |
 | `parser` | string | `"raw"` | `raw`, `json`, `syslog_rfc3164`, `syslog_rfc5424`, `cef`, `logfmt`, `regex`, `nginx_combined`, `apache_combined`. See [Parsers](#parsers). |
 | `regex` | string | none | Required with, and only allowed with, `parser = "regex"`. At most 4,096 characters, at least one named capture (`(?P<name>...)`); named captures become fields. |

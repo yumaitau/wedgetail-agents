@@ -245,6 +245,19 @@ impl FileSpec {
             utmp_layout: utmp::Layout::NATIVE,
         }
     }
+
+    fn paths_hash(&self) -> u64 {
+        let mut hash = Fnv::default();
+        for path in &self.paths {
+            hash.write(path.as_os_str().as_encoded_bytes());
+        }
+        // So that a path does not pass for an exclusion.
+        hash.write(b"");
+        for name in &self.exclude {
+            hash.write(name.as_bytes());
+        }
+        hash.0
+    }
 }
 
 #[derive(Debug)]
@@ -327,6 +340,10 @@ pub struct FileTail {
     saved: BTreeMap<PathBuf, FilePosition>,
     /// Saved positions in files that were already rotated away.
     saved_rotated: Vec<(PathBuf, FilePosition)>,
+    /// Whether the rule had the same paths, and read all they match, when `saved` was saved.
+    same_paths: bool,
+    /// See [`Checkpoint::File`].
+    paths_hash: u64,
     /// Where reading was in files that were written anew since, to look for a copy of.
     rewritten: Vec<(PathBuf, FilePosition)>,
     /// Matched files that are copies of a followed one, and since when.
@@ -607,6 +624,7 @@ impl FileTail {
         spec: FileSpec,
         env: CollectorEnv,
     ) -> Result<Self, CollectorError> {
+        let paths_hash = spec.paths_hash();
         let multiline = spec
             .multiline
             .as_ref()
@@ -661,6 +679,8 @@ impl FileTail {
             retired: Retired::default(),
             saved: BTreeMap::new(),
             saved_rotated: Vec::new(),
+            same_paths: false,
+            paths_hash,
             rewritten: Vec::new(),
             copies: HashMap::new(),
             plain_positions: BTreeMap::new(),
@@ -710,7 +730,11 @@ impl FileTail {
             .filter(|(path, pos)| files.get(path).is_some_and(|f| f.id() != pos.id()))
             .collect();
         rotated.sort_unstable_by(|(a, x), (b, y)| (a, x.dev, x.ino).cmp(&(b, y.dev, y.ino)));
-        Checkpoint::File { files, rotated }
+        Checkpoint::File {
+            files,
+            rotated,
+            paths: self.warned.is_empty().then_some(self.paths_hash),
+        }
     }
 
     fn excluded(&self, path: &Path) -> bool {
@@ -1416,10 +1440,11 @@ impl FileTail {
             return self.align(FilePosition::at(id, pos.offset), pos.mark);
         }
         // A different file at a path read before was rotated while the agent was stopped.
-        if self.first_scan && self.start_at == StartAt::End && !self.saved.contains_key(path) {
+        let is_new = !self.first_scan || self.same_paths || self.saved.contains_key(path);
+        if self.start_at == StartAt::End && !is_new {
             return self.align(FilePosition::at(id, len), None);
         }
-        // New since the agent started, or start_at = "beginning".
+        // New since the agent last looked, or start_at = "beginning".
         start
     }
 
@@ -1840,9 +1865,13 @@ impl Collector for FileTail {
     }
 
     fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
-        (self.saved, self.saved_rotated) = match checkpoint {
-            Some(Checkpoint::File { files, rotated }) => (files, rotated),
-            _ => (BTreeMap::new(), Vec::new()),
+        (self.saved, self.saved_rotated, self.same_paths) = match checkpoint {
+            Some(Checkpoint::File {
+                files,
+                rotated,
+                paths,
+            }) => (files, rotated, paths == Some(self.paths_hash)),
+            _ => (BTreeMap::new(), Vec::new(), false),
         };
         self.plain_positions = self
             .saved

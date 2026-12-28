@@ -817,6 +817,7 @@ mod collector {
             Some(Checkpoint::File {
                 files,
                 rotated: Vec::new(),
+                paths: None,
             })
         }
     }

@@ -192,6 +192,11 @@ pub enum Checkpoint {
         /// had, where there is a new file at that path.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rotated: Vec<(PathBuf, FilePosition)>,
+        /// A hash of the paths of the rule, if every file they match is in `files`: one that is
+        /// not there when the agent starts again is then new. Not there in checkpoints written
+        /// by 0.1.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<u64>,
     },
     Journald {
         cursor: String,

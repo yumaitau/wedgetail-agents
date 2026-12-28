@@ -88,6 +88,9 @@ sudo wedgetail-agent enrol --force < token.txt
   if it has grown past where the agent was up to.
 - With logrotate's `copytruncate`, lines written just before the truncation are read from the copy.
   A glob that matches the copy (`app.log*`) no longer sends the whole of it again.
+- A log file that is created while the agent is stopped, such as a new day's, is read from its start.
+  With `start_at = "end"`, the default, what it held when the agent started was left out. This starts
+  with the second start of the new version.
 - UTF-16 log files arrive as readable text, so filters and parsers for them start to match.
 - Only one agent runs with a state directory. `wedgetail-agent run` by hand ends with `another agent
   is running` until the service is stopped.
