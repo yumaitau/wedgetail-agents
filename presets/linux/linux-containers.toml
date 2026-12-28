@@ -21,11 +21,33 @@ type = "journald"
 units = ["kubelet.service"]
 
 [[rule]]
+id = "linux-containers.crio"
+type = "journald"
+units = ["crio.service"]
+
+[[rule]]
+id = "linux-containers.k3s"
+type = "journald"
+# k3s and RKE2 run the kubelet and, on servers, the control plane in one service.
+units = ["k3s.service", "k3s-agent.service", "rke2-server.service", "rke2-agent.service"]
+
+[[rule]]
+id = "linux-containers.podman"
+type = "journald"
+# Podman has no daemon: each command writes what it did to containers, images, pods and volumes.
+matches = ["SYSLOG_IDENTIFIER=podman"]
+exclude_match = ['"MESSAGE":"[^"]* container health_status ']
+
+[[rule]]
 id = "linux-containers.k8s-audit"
 type = "file"
-# Kubernetes API server audit log (kubeadm --audit-log-path), one JSON object per line. Only on
+# Kubernetes API server audit log (kubeadm --audit-log-path, k3s, RKE2), one JSON object per line. Only on
 # control-plane nodes with auditing on; usually readable by root only.
-paths = ["/var/log/kubernetes/audit/*.log"]
+paths = [
+    "/var/log/kubernetes/audit/*.log",
+    "/var/lib/rancher/k3s/server/logs/audit.log",
+    "/var/lib/rancher/rke2/server/logs/audit.log",
+]
 exclude = ["*.gz"]
 parser = "json"
 max_line_bytes = 131072

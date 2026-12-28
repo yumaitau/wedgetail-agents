@@ -1292,14 +1292,19 @@ fn read_bounded(path: &Path) -> Result<String, ConfigError> {
     if meta.len() > MAX_CONFIG_FILE_BYTES {
         return Err(ConfigError::in_file(path, "file is larger than 1 MiB"));
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take(MAX_CONFIG_FILE_BYTES + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|e| ConfigError::in_file(path, e.to_string()))?;
-    if text.len() as u64 > MAX_CONFIG_FILE_BYTES {
+    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
         return Err(ConfigError::in_file(path, "file is larger than 1 MiB"));
     }
-    Ok(text)
+    // What `>` and Out-File write in Windows PowerShell.
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return Err(ConfigError::in_file(path, "is UTF-16: save it as UTF-8"));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| ConfigError::in_file(path, "is not valid UTF-8: save it as UTF-8"))
 }
 
 /// `*.toml` files in `dir`, in lexical (byte-wise) file name order.

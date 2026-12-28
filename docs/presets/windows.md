@@ -151,11 +151,13 @@ without which the events are not written (see the recommended policy).
 
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
-| `windows-security.logon` | 4624, 4625, 4634, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779 | Successful and failed logons with logon type and source address (password spraying, brute force, lateral movement), explicit credential use (`runas`, pass-the-hash tooling), special privileges at logon (admin logons), NTLM validation, Kerberos TGT and service tickets (Kerberoasting, AS-REP roasting; written on domain controllers), RDP reconnects and disconnects | Logon, Logoff, Special Logon, Account Lockout, Other Logon/Logoff Events, Credential Validation; Kerberos subcategories on DCs |
+| `windows-security.logon` | 4624, 4625, 4634, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779, 4649, 4964 | Successful and failed logons with logon type and source address (password spraying, brute force, lateral movement), explicit credential use (`runas`, pass-the-hash tooling), special privileges at logon (admin logons), NTLM validation, Kerberos TGT and service tickets (Kerberoasting, AS-REP roasting; written on domain controllers), RDP reconnects and disconnects, replayed Kerberos requests, logons of members of the groups on your Special Groups list | Logon, Logoff, Special Logon, Account Lockout, Other Logon/Logoff Events, Credential Validation; Kerberos subcategories on DCs |
 | `windows-security.process` | 4688, 4689 | Process creation with parent, token elevation and (when enabled) the full command line: encoded PowerShell, LOLBins, ransomware tooling (WT-ENDPOINT-001 to 003) | Process Creation, Process Termination; "Include command line in process creation events" |
-| `windows-security.accounts` | 4720, 4722, 4723, 4724, 4725, 4726, 4728, 4729, 4732, 4733, 4738, 4740, 4756, 4757, 4767, 4781 | Accounts created, enabled, disabled, deleted, changed, renamed; password changes and resets; members added to and removed from global, local and universal security groups (new local administrators, and ones that were only there for a moment); lockouts and unlocks | User Account Management, Security Group Management |
-| `windows-security.policy` | 1102, 4719, 4739, 4904, 4905, 4946, 4947, 4948 | Security log cleared (WT-ENDPOINT-015, always written), audit policy changed, domain policy changed, security event sources registered or removed, Windows Firewall rules added, changed or deleted | Audit Policy Change, Authentication Policy Change, MPSSVC Rule-Level Policy Change |
-| `windows-security.services` | 4697, 4698, 4699, 4700, 4701, 4702 | Services installed (WT-ENDPOINT-013) and scheduled tasks created, deleted, enabled, disabled or updated, with the task XML: persistence | Security System Extension, Other Object Access Events |
+| `windows-security.accounts` | 4720, 4722, 4723, 4724, 4725, 4726, 4728, 4729, 4732, 4733, 4738, 4740, 4756, 4757, 4767, 4781, 4765, 4766, 4794 | Accounts created, enabled, disabled, deleted, changed, renamed; password changes and resets; members added to and removed from global, local and universal security groups (new local administrators, and ones that were only there for a moment); lockouts and unlocks; SID history added to an account and the Directory Services Restore Mode password set (domain controllers) | User Account Management, Security Group Management |
+| `windows-security.groups` | 4727, 4730, 4731, 4734, 4735, 4737, 4754, 4755, 4758, 4764 | Global, local and universal security groups created, changed and deleted, and the type of a group changed | Security Group Management |
+| `windows-security.policy` | 1102, 1104, 4704, 4705, 4713, 4715, 4717, 4718, 4719, 4739, 4904, 4905, 4906, 4912, 4946, 4947, 4948, 4949, 4950 | Security log cleared (WT-ENDPOINT-015) or full, audit policy changed (all always written), domain and Kerberos policy changed, logon rights such as "log on as a service" and other user rights granted or removed, security event sources registered or removed, Windows Firewall rules added, changed or deleted, its settings changed or reset | Audit Policy Change, Authentication Policy Change, MPSSVC Rule-Level Policy Change; 4704 and 4705 need Authorization Policy Change, which is [not recommended](../../presets/windows/recommended-audit-policy.md#windows-security-every-windows-host) because of its volume |
+| `windows-security.trusts` | 4706, 4707, 4716, 4865, 4866, 4867 | Trusts with other domains and forests created, changed and removed (domain controllers) | Authentication Policy Change |
+| `windows-security.services` | 4610, 4614, 4622, 4697, 4698, 4699, 4700, 4701, 4702 | Services installed (WT-ENDPOINT-013) and scheduled tasks created, deleted, enabled, disabled or updated, with the task XML; authentication, password notification and security packages loaded by LSA (a few at each start of Windows): persistence and password theft | Security System Extension, Other Object Access Events |
 
 ### windows-security-objects (opt-in)
 
@@ -167,14 +169,15 @@ without which the events are not written (see the recommended policy).
 
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
-| `windows-security-dc.directory` | 4662, 5136, 5137 | Operations on directory objects (DCSync replication rights use, reads of sensitive attributes), directory objects modified (group membership, GPO and ACL changes) and created | Directory Service Access, Directory Service Changes, plus SACLs on the directory objects of interest |
+| `windows-security-dc.directory` | 4662, 5136, 5137, 5138, 5139, 5141 | Operations on directory objects (DCSync replication rights use, reads of sensitive attributes), directory objects modified (group membership, GPO and ACL changes), created, undeleted, moved and deleted | Directory Service Access, Directory Service Changes, plus SACLs on the directory objects of interest |
+| `windows-security-dc.computers` | 4741, 4742, 4743 | Computer accounts created (by someone who may not usually join computers), changed (delegation, service names; also each computer's password change, every 30 days by default) and deleted | Computer Account Management |
 
 ### windows-system
 
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
-| `windows-system.core` | 7045, 7040, 104, 6005, 6006, 6008, 1074 | Service installed (WT-ENDPOINT-013), service start type changed (disabling security services), any log cleared (WT-ENDPOINT-015), event log service started and stopped, unexpected shutdowns, who requested a shutdown or restart | nothing |
-| `windows-system.service-stopped` | 7036, only when a security service stops | Windows Event Log, Microsoft Defender Antivirus (and its network inspection), Defender for Endpoint, Windows Defender Firewall, Security Center, Sysmon or the Wedgetail agent itself stopping | nothing. Matches the English service display names and the word `stopped`; on other display languages copy the rule with the local text. |
+| `windows-system.core` | 7045, 7040, 104, 6005, 6006, 6008, 1074, 7031, 7034 | Service installed (WT-ENDPOINT-013), service start type changed (disabling security services), any log cleared (WT-ENDPOINT-015), event log service started and stopped, unexpected shutdowns, who requested a shutdown or restart, services that crashed or were killed | nothing |
+| `windows-system.service-stopped` | 7036, only when a security service stops | Windows Event Log, Microsoft Defender Antivirus (and its network inspection), Defender for Endpoint, Windows Defender Firewall, Security Center, Sysmon or the Wedgetail agent itself stopping | nothing. Matches the English service display names, also those of Windows Server 2016 and 2019, and the word `stopped`; on other display languages copy the rule with the local text. |
 
 ### windows-powershell
 
@@ -196,7 +199,8 @@ Clipboard changes (24) are left out for privacy.
 
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
-| `windows-defender.operational` | 1006, 1007, 1008, 1013, 1015, 1116, 1117, 1118, 1119, 1121, 1127, 3002, 5001, 5004, 5007, 5008, 5010, 5012, 5013 | Malware and suspicious behaviour detected, actions taken and failed, detection history deleted, blocked by attack surface reduction or controlled folder access, real-time protection disabled or failed, configuration changed (exclusions added), scanning disabled, a change blocked by tamper protection | nothing |
+| `windows-defender.operational` | 1006, 1007, 1008, 1009, 1013, 1015, 1116, 1117, 1118, 1119, 3002, 5001, 5004, 5007, 5008, 5010, 5012, 5013 | Malware and suspicious behaviour detected, actions taken and failed, items put back from quarantine, detection history deleted, real-time protection disabled or failed, configuration changed (exclusions added), scanning disabled, a change blocked by tamper protection | nothing |
+| `windows-defender.blocked` | 1121, 1123, 1126, 1127 | Blocked by an attack surface reduction rule, controlled folder access or network protection. What they would have blocked in audit mode (1122, 1124, 1125, 1128) is left out, as it can be a lot. | The matching Defender feature in block mode |
 
 ### windows-operational
 
@@ -214,13 +218,13 @@ Clipboard changes (24) are left out for privacy.
 | Rule id | Channel | Event ids | Detection value | Needs |
 | --- | --- | --- | --- | --- |
 | `windows-app-control.applocker-exe` | `Microsoft-Windows-AppLocker/EXE and DLL` | 8003, 8004 | Executables and DLLs that would be (audit) or were blocked (WT-ENDPOINT-007) | An AppLocker policy |
-| `windows-app-control.applocker-script` | `Microsoft-Windows-AppLocker/MSI and Script` | 8006, 8007 | MSI and scripts that would be or were blocked (WT-ENDPOINT-008) | An AppLocker policy |
+| `windows-app-control.applocker-script` | `Microsoft-Windows-AppLocker/MSI and Script` | 8006, 8007, 8028, 8029, 8036, 8039, 8040 | MSI and scripts that would be or were blocked by AppLocker (WT-ENDPOINT-008), and scripts, COM objects and packaged apps by App Control | An AppLocker or App Control policy |
 | `windows-app-control.applocker-packaged-execution` | `Microsoft-Windows-AppLocker/Packaged app-Execution` | 8021, 8022 | Packaged apps that would be or were blocked (WT-ENDPOINT-009) | An AppLocker policy |
 | `windows-app-control.applocker-packaged-deployment` | `Microsoft-Windows-AppLocker/Packaged app-Deployment` | 8024, 8025 | Packaged app installs that would be or were blocked | An AppLocker policy |
-| `windows-app-control.code-integrity` | `Microsoft-Windows-CodeIntegrity/Operational` | 3033, 3034, 3076, 3077 | Images failing signing requirements, App Control for Business (WDAC) audit and block events (WT-ENDPOINT-010 to 012) | An App Control policy for 3076/3077 |
+| `windows-app-control.code-integrity` | `Microsoft-Windows-CodeIntegrity/Operational` | 3004, 3033, 3034, 3076, 3077, 3099 | Images and drivers failing signing requirements, App Control for Business (WDAC) audit and block events (WT-ENDPOINT-010 to 012), App Control policies loaded | An App Control policy for 3076/3077 |
 
-Audit mode (8003, 8006, 8021, 8024, 3034, 3076) and enforced blocks (8004, 8007, 8022, 8025,
-3033, 3077) are both on by default. Allowed executions are in the opt-in preset below.
+Audit mode (8003, 8006, 8021, 8024, 8028, 8039, 3034, 3076) and enforced blocks (8004, 8007, 8022,
+8025, 8029, 8036, 8040, 3033, 3077) are both on by default. Allowed executions are in the opt-in preset below.
 
 ### windows-app-control-allowed (opt-in, high volume)
 
@@ -350,7 +354,7 @@ disable_rules = ["windows-security.logon"]
 id = "site-windows-logon"
 type = "wineventlog"
 channel = "Security"
-event_ids = [4625, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779]
+event_ids = [4625, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779, 4649, 4964]
 ```
 
 PowerShell 7 logs to `PowerShellCore/Operational`; collect it with your own rule

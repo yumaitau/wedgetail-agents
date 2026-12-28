@@ -1,9 +1,19 @@
 # Preset windows-security-dc (opt-in, for domain controllers): directory service access and
-# changes. 4662 needs SACLs on the directory objects of interest and can be very noisy.
+# changes, and computer accounts.
 schema_version = 1
 
+# Directory objects read, changed, created, undeleted, moved and deleted. All of them need SACLs on
+# the objects of interest. 4662 can be very noisy.
 [[rule]]
 id = "windows-security-dc.directory"
 type = "wineventlog"
 channel = "Security"
-event_ids = [4662, 5136, 5137]
+event_ids = [4662, 5136, 5137, 5138, 5139, 5141]
+
+# Computer accounts created, changed (service names, delegation, and the password every 30 days)
+# and deleted.
+[[rule]]
+id = "windows-security-dc.computers"
+type = "wineventlog"
+channel = "Security"
+event_ids = [4741, 4742, 4743]

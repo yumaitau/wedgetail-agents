@@ -46,7 +46,8 @@ sudo dnf install ./wedgetail-agent-<v>.<arch>.rpm  # RHEL, Rocky, Alma
 - If you installed the recommended audit rules, copy
   [`presets/linux/audit.rules`](../presets/linux/audit.rules) again and load it (the commands are
   at its top). The old file stops loading at the first rule a host cannot have, for example on a
-  host without `/etc/ssh`, which leaves out the program execution rules at its end.
+  host without `/etc/ssh`, which leaves out the program execution rules at its end. The new one also
+  watches more places that start programs, and the configuration of syslog and of the agent.
 
 ## Windows
 
@@ -133,7 +134,25 @@ sudo wedgetail-agent enrol --force < token.txt
   [Windows](presets/windows.md#changing-a-preset).
 - New rule `linux-core.services`: systemd's messages when a firewall, auditd, syslog or another
   security service is started, stopped or killed.
+- New rules `windows-security.groups` and `windows-security.trusts`, and, in the preset for domain
+  controllers, `windows-security-dc.computers`: security groups, domain trusts and computer accounts
+  that are created, changed or deleted.
+- New Windows events in the rules there were: SID history added to an account, the restore mode
+  password of a domain controller set, logon and user rights granted, a full Security log, more
+  changes of audit, Kerberos and firewall settings, packages loaded by LSA, and directory objects
+  moved, undeleted and deleted. Services that crashed or were killed, scripts, COM objects and packaged
+  apps blocked by App Control, and App Control policies loaded.
+- New rule `windows-defender.blocked`: what attack surface reduction, controlled folder access and
+  network protection blocked.
+- `windows-system.service-stopped` knows the names that Defender and the firewall have on Windows Server
+  2016 and 2019.
+- The preset `linux-containers` has new rules for CRI-O, Podman, k3s and RKE2, and reads the API server
+  audit logs of the last two.
+- The end of a longer apt run, and entries with a comment, have fields now (`end_date`, `error`,
+  `comment`, `disappeared`), not a `parse_error`.
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), package changes from dnf 5, and from Sysmon and Defender what was left out so far, such as
-  WMI persistence, tampering with either of them, and what Defender's attack surface rules blocked.
+  WMI persistence, tampering with either of them, and items put back from quarantine.
+- In the agent's own log, further lines of a message are indented and control characters are written as
+  escapes.
 - Windows 11 is reported as Windows 11, and the addresses in the heartbeat follow the host.

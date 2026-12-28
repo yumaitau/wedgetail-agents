@@ -42,6 +42,14 @@
 -w /sbin/auditd -p x -k audittools
 -w /usr/sbin/augenrules -p x -k audittools
 
+## --- Logging and this agent -----------------------------------------------------------------
+## Load the rules after the agent is installed: the watch of a directory that is not there yet
+## does not cover what is put in it later.
+-w /etc/rsyslog.conf -p wa -k logging
+-w /etc/rsyslog.d/ -p wa -k logging
+-w /etc/syslog-ng/ -p wa -k logging
+-w /etc/wedgetail-agent/ -p wa -k wedgetail-agent
+
 ## --- Accounts and groups (identity) --------------------------------------------------------
 -w /etc/passwd -p wa -k identity
 -w /etc/shadow -p wa -k identity
@@ -60,6 +68,7 @@
 ## --- Privilege: sudoers, PAM, login configuration ------------------------------------------
 -w /etc/sudoers -p wa -k actions
 -w /etc/sudoers.d/ -p wa -k actions
+-w /etc/polkit-1/ -p wa -k actions
 -w /etc/pam.d/ -p wa -k pam
 -w /etc/security/ -p wa -k pam
 -w /etc/login.defs -p wa -k login
@@ -82,14 +91,32 @@
 -w /etc/cron.weekly/ -p wa -k cron
 -w /etc/cron.monthly/ -p wa -k cron
 -w /var/spool/cron/ -p wa -k cron
--w /etc/systemd/system/ -p wa -k systemd
+-w /etc/anacrontab -p wa -k cron
+-w /etc/at.allow -p wa -k cron
+-w /etc/at.deny -p wa -k cron
+-w /var/spool/at/ -p wa -k cron
+-w /etc/systemd/ -p wa -k systemd
 -w /usr/lib/systemd/system/ -p wa -k systemd
+-w /etc/init.d/ -p wa -k init
+-w /etc/rc.d/ -p wa -k init
+-w /etc/rc.local -p wa -k init
+-w /etc/udev/ -p wa -k udev
 -w /etc/ld.so.preload -p wa -k libpath
+-w /etc/ld.so.conf -p wa -k libpath
+-w /etc/ld.so.conf.d/ -p wa -k libpath
+-w /etc/environment -p wa -k shell_profiles
+-w /etc/profile -p wa -k shell_profiles
+-w /etc/profile.d/ -p wa -k shell_profiles
+-w /etc/bash.bashrc -p wa -k shell_profiles
+-w /etc/bashrc -p wa -k shell_profiles
 
 ## --- Kernel modules -------------------------------------------------------------------------
 -w /sbin/insmod -p x -k modules
 -w /sbin/rmmod -p x -k modules
 -w /sbin/modprobe -p x -k modules
+-w /etc/modprobe.d/ -p wa -k modules
+-w /etc/modules -p wa -k modules
+-w /etc/modules-load.d/ -p wa -k modules
 -a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k modules
 -a always,exit -F arch=b32 -S init_module,finit_module,delete_module -k modules
 

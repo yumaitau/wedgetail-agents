@@ -6,12 +6,13 @@
 schema_version = 1
 
 # Logons, logoffs, explicit credentials, special privileges, NTLM and Kerberos (4768, 4769
-# and 4771 are only written on domain controllers), RDP reconnect and disconnect.
+# and 4771 are only written on domain controllers), RDP reconnect and disconnect, replayed
+# Kerberos requests (4649) and logons of a member of a group on the Special Groups list (4964).
 [[rule]]
 id = "windows-security.logon"
 type = "wineventlog"
 channel = "Security"
-event_ids = [4624, 4625, 4634, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779]
+event_ids = [4624, 4625, 4634, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779, 4649, 4964]
 
 # Process creation (with the command line when "Include command line in process creation
 # events" is on) and termination.
@@ -22,24 +23,44 @@ channel = "Security"
 event_ids = [4688, 4689]
 
 # Local and domain accounts created, changed, renamed and deleted, members added to and removed
-# from security groups, lockouts and unlocks.
+# from security groups, lockouts and unlocks. SID history added to an account (4765, 4766 when it
+# failed) and the Directory Services Restore Mode password set (4794): both on domain controllers.
 [[rule]]
 id = "windows-security.accounts"
 type = "wineventlog"
 channel = "Security"
-event_ids = [4720, 4722, 4723, 4724, 4725, 4726, 4728, 4729, 4732, 4733, 4738, 4740, 4756, 4757, 4767, 4781]
+event_ids = [4720, 4722, 4723, 4724, 4725, 4726, 4728, 4729, 4732, 4733, 4738, 4740, 4756, 4757, 4767, 4781, 4765, 4766, 4794]
 
-# Tampering: log cleared, audit policy and domain policy changes, security event sources,
-# firewall rule changes.
+# Security groups themselves: global (4727, 4737, 4730), local (4731, 4735, 4734) and universal
+# (4754, 4755, 4758) ones created, changed and deleted, and a group's type or scope changed (4764).
+[[rule]]
+id = "windows-security.groups"
+type = "wineventlog"
+channel = "Security"
+event_ids = [4727, 4730, 4731, 4734, 4735, 4737, 4754, 4755, 4758, 4764]
+
+# Tampering: log cleared or full (1104: nothing more is audited when it may not be overwritten),
+# audit policy (4715, 4719, 4906, 4912), domain and Kerberos policy (4739, 4713) changes, security
+# event sources, firewall rules and settings changed or reset. Logon rights granted and removed
+# (4717, 4718), and other user rights (4704, 4705).
 [[rule]]
 id = "windows-security.policy"
 type = "wineventlog"
 channel = "Security"
-event_ids = [1102, 4719, 4739, 4904, 4905, 4946, 4947, 4948]
+event_ids = [1102, 1104, 4704, 4705, 4713, 4715, 4717, 4718, 4719, 4739, 4904, 4905, 4906, 4912, 4946, 4947, 4948, 4949, 4950]
+
+# Trusts with other domains and forests created, changed and removed: written on domain controllers.
+[[rule]]
+id = "windows-security.trusts"
+type = "wineventlog"
+channel = "Security"
+event_ids = [4706, 4707, 4716, 4865, 4866, 4867]
 
 # Services installed and scheduled tasks created, deleted, enabled, disabled or updated.
+# Authentication, password notification and security packages loaded by LSA (4610, 4614, 4622): a
+# few at each start of Windows, and a way to stay on a host and read passwords.
 [[rule]]
 id = "windows-security.services"
 type = "wineventlog"
 channel = "Security"
-event_ids = [4697, 4698, 4699, 4700, 4701, 4702]
+event_ids = [4610, 4614, 4622, 4697, 4698, 4699, 4700, 4701, 4702]

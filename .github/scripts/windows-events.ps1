@@ -51,6 +51,9 @@ $consumer = New-CimInstance @in -ClassName CommandLineEventConsumer -Property @{
 $binding = New-CimInstance @in -ClassName __FilterToConsumerBinding -Property @{ Filter = [ref]$filter; Consumer = [ref]$consumer }
 Start-Sleep -Seconds 2
 $binding, $consumer, $filter | Remove-CimInstance
+# Not stopped but killed. Windows starts it again. Not every image runs it.
+$spooler = (Get-CimInstance Win32_Service -Filter "Name='Spooler'").ProcessId
+if ($spooler) { Stop-Process -Id $spooler -Force } else { Write-Host 'no print spooler here' }
 # Not every session may use BITS.
 $bits = $true
 try {
@@ -83,6 +86,7 @@ $expected = @(
     @('PowerShell started', 'windows-powershell.classic', 400, 'big.ps1')
 )
 if ($defender) { $expected += , @('a Defender exclusion', 'windows-defender.operational', 5007, "$run-excluded") }
+if ($spooler) { $expected += , @('a service that was killed', 'windows-system.core', $null, '"param1":"Print Spooler"') }
 if ($bits) { $expected += , @('a BITS transfer', 'windows-operational.bits', 59, "$run-bits") }
 
 function Collected {
@@ -112,7 +116,11 @@ function WaitForAll($expected, $words) {
     }
     $events
 }
-$events = WaitForAll $expected $run, 'big.ps1'
+$events = WaitForAll $expected $run, 'big.ps1', 'Print Spooler'
+# Windows refuses filters that are too long.
+$status = Get-Content "$data\state\status.json" -Raw | ConvertFrom-Json
+$stopped = $status.collectors | Where-Object { $_.rule_id -eq 'windows-system.service-stopped' }
+if ($stopped.state -ne 'running') { throw "the rule for stopped services is $($stopped.state): $($stopped.last_error)" }
 # As someone would who wants to go unseen. The subscription lives through it.
 wevtutil sl $tasks /e:false
 wevtutil sl $tasks /e:true

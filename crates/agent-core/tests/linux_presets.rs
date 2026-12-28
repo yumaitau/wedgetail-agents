@@ -87,6 +87,9 @@ const CASES: &[(&str, Option<Files>)] = &[
     ("linux-containers.docker", None),
     ("linux-containers.containerd", None),
     ("linux-containers.kubelet", None),
+    ("linux-containers.crio", None),
+    ("linux-containers.k3s", None),
+    ("linux-containers.podman", None),
     (
         "linux-containers.k8s-audit",
         Some(&[("k8s-audit.log", "/var/log/kubernetes/audit/audit.log")]),
@@ -195,6 +198,38 @@ fn file_events(rule: &Rule, fixture: &str, host_path: &str) -> Vec<RawEvent> {
         }
     }
     events
+}
+
+/// apt writes the end of an entry when it is done. By then the start has been sent.
+#[test]
+fn the_end_of_an_apt_entry_is_parsed_on_its_own() {
+    let rule = linux_rules()
+        .into_iter()
+        .find(|r| r.id == "linux-core.apt")
+        .map(|r| Rule { enabled: true, ..r })
+        .expect("rule");
+    let template = EventTemplate::from_rule(&rule);
+    let mut processor = RuleProcessor::new(std::slice::from_ref(&rule)).expect("rule pipeline");
+    let mut parse = |body: &str| {
+        let event = template.event(READ_TS_US, Some(body.to_owned()), serde_json::Map::new());
+        match processor.process(event) {
+            Verdict::Keep(ev) => ev,
+            other => panic!("{other:?}"),
+        }
+    };
+    let ev = parse(
+        "Error: Sub-process dpkg returned an error code (1)\nEnd-Date: 2026-10-21  08:22:31\n",
+    );
+    assert_eq!(
+        ev.fields["error"],
+        "Sub-process dpkg returned an error code (1)"
+    );
+    assert_eq!(ev.fields["end_date"], "2026-10-21  08:22:31");
+    let ev = parse(
+        "Start-Date: 2026-10-21  08:22:30\nCommandline: apt-get purge -y nmap\nPurge: nmap:amd64 (7.94)",
+    );
+    assert_eq!(ev.fields["purge"], "nmap:amd64 (7.94)");
+    assert_eq!(parse("something else").attrs["parse_error"], "regex");
 }
 
 #[test]

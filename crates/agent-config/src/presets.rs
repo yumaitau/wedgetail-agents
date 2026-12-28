@@ -266,6 +266,18 @@ pub static RULE_CHECKS: &[RuleCheck] = &[
         rule_id: "linux-containers.kubelet",
         check: linux::checks::journal,
     },
+    RuleCheck {
+        rule_id: "linux-containers.crio",
+        check: linux::checks::journal,
+    },
+    RuleCheck {
+        rule_id: "linux-containers.k3s",
+        check: linux::checks::journal,
+    },
+    RuleCheck {
+        rule_id: "linux-containers.podman",
+        check: linux::checks::journal,
+    },
 ];
 
 /// Whether `rule_id` passes its [`RULE_CHECKS`] entry (true when it has none).

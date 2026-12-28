@@ -180,11 +180,12 @@ id = "linux-core.apt"
 type = "file"
 source_type = "linux.package"
 paths = ["/var/log/apt/history.log"]
-# One entry runs from Start-Date to End-Date.
+# One entry runs from Start-Date to End-Date. apt writes the end of it when it is done, which for all
+# but short runs is too late for one event: the rest (Disappeared, Error, End-Date) is another.
 multiline = { pattern = '^Start-Date: ', negate = true, match = "after", max_lines = 64 }
 max_line_bytes = 98304
 parser = "regex"
-regex = '(?s)^Start-Date: (?P<start_date>[^\n]*)(?:\nCommandline: (?P<command_line>[^\n]*))?(?:\nRequested-By: (?P<requested_by>[^\n]*))?(?:\nInstall: (?P<install>[^\n]*))?(?:\nReinstall: (?P<reinstall>[^\n]*))?(?:\nUpgrade: (?P<upgrade>[^\n]*))?(?:\nDowngrade: (?P<downgrade>[^\n]*))?(?:\nRemove: (?P<remove>[^\n]*))?(?:\nPurge: (?P<purge>[^\n]*))?(?:\nError: (?P<error>[^\n]*))?(?:\nEnd-Date: (?P<end_date>[^\n]*))?\s*$'
+regex = '(?s)^(?:Start-Date: (?P<start_date>[^\n]*))?(?:(?:^|\n)Commandline: (?P<command_line>[^\n]*))?(?:(?:^|\n)Requested-By: (?P<requested_by>[^\n]*))?(?:(?:^|\n)Comment: (?P<comment>[^\n]*))?(?:(?:^|\n)Install: (?P<install>[^\n]*))?(?:(?:^|\n)Reinstall: (?P<reinstall>[^\n]*))?(?:(?:^|\n)Upgrade: (?P<upgrade>[^\n]*))?(?:(?:^|\n)Downgrade: (?P<downgrade>[^\n]*))?(?:(?:^|\n)Remove: (?P<remove>[^\n]*))?(?:(?:^|\n)Purge: (?P<purge>[^\n]*))?(?:(?:^|\n)Disappeared: (?P<disappeared>[^\n]*))?(?:(?:^|\n)Error: (?P<error>[^\n]*))?(?:(?:^|\n)End-Date: (?P<end_date>[^\n]*))?\s*$'
 
 [[rule]]
 id = "linux-core.dnf"

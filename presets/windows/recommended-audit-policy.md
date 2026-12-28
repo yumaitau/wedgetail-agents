@@ -27,19 +27,25 @@ language. "S" is Success, "F" is Failure.
 | Logon/Logoff | Logon | `{0CCE9215-69AE-11D9-BED3-505054503030}` | S and F | 4624, 4625, 4648 |
 | Logon/Logoff | Logoff | `{0CCE9216-69AE-11D9-BED3-505054503030}` | S | 4634, 4647 |
 | Logon/Logoff | Account Lockout | `{0CCE9217-69AE-11D9-BED3-505054503030}` | F | 4625 |
-| Logon/Logoff | Special Logon | `{0CCE921B-69AE-11D9-BED3-505054503030}` | S | 4672 |
-| Logon/Logoff | Other Logon/Logoff Events | `{0CCE921C-69AE-11D9-BED3-505054503030}` | S and F | 4778, 4779 |
+| Logon/Logoff | Special Logon | `{0CCE921B-69AE-11D9-BED3-505054503030}` | S | 4672, 4964 |
+| Logon/Logoff | Other Logon/Logoff Events | `{0CCE921C-69AE-11D9-BED3-505054503030}` | S and F | 4649, 4778, 4779 |
 | Detailed Tracking | Process Creation | `{0CCE922B-69AE-11D9-BED3-505054503030}` | S | 4688 |
 | Detailed Tracking | Process Termination | `{0CCE922C-69AE-11D9-BED3-505054503030}` | S | 4689 |
-| Account Management | User Account Management | `{0CCE9235-69AE-11D9-BED3-505054503030}` | S and F | 4720, 4722 to 4726, 4738, 4740, 4767, 4781 |
-| Account Management | Security Group Management | `{0CCE9237-69AE-11D9-BED3-505054503030}` | S | 4728, 4729, 4732, 4733, 4756, 4757 |
+| Account Management | User Account Management | `{0CCE9235-69AE-11D9-BED3-505054503030}` | S and F | 4720, 4722 to 4726, 4738, 4740, 4765 to 4767, 4781, 4794 |
+| Account Management | Security Group Management | `{0CCE9237-69AE-11D9-BED3-505054503030}` | S | 4727 to 4735, 4737, 4754 to 4758, 4764 |
 | Policy Change | Audit Policy Change | `{0CCE922F-69AE-11D9-BED3-505054503030}` | S and F | 4719, 4904, 4905 |
-| Policy Change | Authentication Policy Change | `{0CCE9230-69AE-11D9-BED3-505054503030}` | S | 4739 |
-| Policy Change | MPSSVC Rule-Level Policy Change | `{0CCE9232-69AE-11D9-BED3-505054503030}` | S and F | 4946, 4947, 4948 |
-| System | Security System Extension | `{0CCE9211-69AE-11D9-BED3-505054503030}` | S | 4697 |
+| Policy Change | Authentication Policy Change | `{0CCE9230-69AE-11D9-BED3-505054503030}` | S | 4706, 4707, 4713, 4716 to 4718, 4739, 4865 to 4867 |
+| Policy Change | MPSSVC Rule-Level Policy Change | `{0CCE9232-69AE-11D9-BED3-505054503030}` | S and F | 4946 to 4950 |
+| System | Security System Extension | `{0CCE9211-69AE-11D9-BED3-505054503030}` | S | 4610, 4614, 4622, 4697 |
 | Object Access | Other Object Access Events | `{0CCE9227-69AE-11D9-BED3-505054503030}` | S and F | 4698 to 4702 |
 
-1102 (Security log cleared) is always written; it needs no policy.
+1102 (Security log cleared), 1104 (Security log full), 4715, 4719, 4906 and 4912 (audit policy
+changed) are always written; they need no policy.
+
+4704 and 4705 (user rights assigned and removed) are collected if Windows writes them. Their
+subcategory, Authorization Policy Change (`{0CCE9231-69AE-11D9-BED3-505054503030}`), is not in the
+table and `status` does not ask for it, as Microsoft rates its volume medium to high: it can also
+write 4703 each time a program adjusts its privileges, which would fill the Security log sooner.
 
 ### `windows-security-dc` (domain controllers)
 
@@ -48,11 +54,12 @@ language. "S" is Success, "F" is Failure.
 | Account Logon | Kerberos Authentication Service | `{0CCE9242-69AE-11D9-BED3-505054503030}` | S and F | 4768, 4771 |
 | Account Logon | Kerberos Service Ticket Operations | `{0CCE9240-69AE-11D9-BED3-505054503030}` | S and F | 4769 |
 | DS Access | Directory Service Access | `{0CCE923B-69AE-11D9-BED3-505054503030}` | S and F | 4662 |
-| DS Access | Directory Service Changes | `{0CCE923C-69AE-11D9-BED3-505054503030}` | S | 5136, 5137 |
+| DS Access | Directory Service Changes | `{0CCE923C-69AE-11D9-BED3-505054503030}` | S | 5136 to 5139, 5141 |
+| Account Management | Computer Account Management | `{0CCE9236-69AE-11D9-BED3-505054503030}` | S | 4741 to 4743 |
 
 4768, 4769 and 4771 are collected by `windows-security.logon` on every host but are only
 written on domain controllers, so `status` reports the Kerberos subcategories only where
-`windows-security-dc` is loaded. 4662 and 5136 also need auditing entries (SACLs) on the
+`windows-security-dc` is loaded. 4662, 5136 to 5139 and 5141 also need auditing entries (SACLs) on the
 directory objects you care about, for example the domain root for replication rights
 (DCSync) and AdminSDHolder, privileged groups and Group Policy objects for changes.
 
