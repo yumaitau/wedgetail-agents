@@ -474,7 +474,8 @@ is refused unless:
   really live elsewhere, name the real location in `paths`;
 - it is not inside one of the agent's own directories: `state_dir` (credential, disk buffer,
   checkpoints), the configuration directory (`agent.toml`, `rules.d`) and, on macOS, the
-  keychains (`/Library/Keychains`) and the agent log directory (`/Library/Logs/Wedgetail`);
+  keychains (`/Library/Keychains`) and the agent log directory (`/Library/Logs/Wedgetail`),
+  also by their paths on the data volume (`/System/Volumes/Data/Library/...`);
 - it is a regular file (not a directory, device or pipe).
 
 The file that was opened is checked as well, in case something else was put in its place in the
