@@ -272,7 +272,9 @@ allowed events are not collected: App Control does not log allowed files by defa
   the bookmark, so events written while the agent was stopped are sent once and nothing is
   sent twice. With no bookmark (first start, a new rule, or a stale/mismatched bookmark after a
   channel change) a subscription starts at new events only; history is not back-filled. That
-  starting point is saved straight away, so a restart does not miss a rule's first event.
+  starting point is saved straight away, so a restart does not miss a rule's first event. If the
+  bookmarked event is gone when the agent starts, because the log was cleared, rolled over or made
+  anew, the rule reads all that is in the log.
 - **Shape.** The rendered event XML (`EvtRenderEventXml`) becomes `fields`: `System` (numbers
   for `EventID`, `Version`, `Level`, `Task`, `Opcode`, `EventRecordID`; attributes as objects
   such as `Provider.Name` and `TimeCreated.SystemTime`), `EventData` (named `Data` elements as

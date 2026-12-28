@@ -6,6 +6,9 @@
 //! that position is saved at once, so a rule's first event is not missed if it comes while the
 //! agent restarts.
 //!
+//! If the bookmarked event is gone, because the log was cleared, rolled over or made anew, all
+//! that is in the log came after it, and is read from the oldest event on.
+//!
 //! The bookmark only moves past an event once everything read up to it has been handed to the
 //! pipeline: while PowerShell script block parts are held for reassembly it stays before
 //! them, so a restart reads them again rather than losing them.
@@ -19,15 +22,16 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::EventLog::{
     EVT_HANDLE, EVT_RENDER_FLAGS, EvtClose, EvtCreateBookmark, EvtNext, EvtQuery,
     EvtQueryChannelPath, EvtRender, EvtRenderBookmark, EvtRenderEventXml, EvtSeek,
-    EvtSeekRelativeToLast, EvtSubscribe, EvtSubscribeStartAfterBookmark,
-    EvtSubscribeToFutureEvents, EvtUpdateBookmark,
+    EvtSeekRelativeToFirst, EvtSeekRelativeToLast, EvtSubscribe, EvtSubscribeStartAfterBookmark,
+    EvtSubscribeStartAtOldestRecord, EvtSubscribeToFutureEvents, EvtUpdateBookmark,
 };
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::wineventlog::script_block::ScriptBlocks;
 use crate::wineventlog::{
-    MAX_EVENT_XML_BYTES, bookmark_matches_query, is_structured_query, reads_only, to_event,
+    MAX_EVENT_XML_BYTES, bookmark_matches_query, bookmark_record_id, is_structured_query,
+    reads_only, to_event,
 };
 use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES};
 
@@ -36,8 +40,11 @@ const NEXT_BATCH: usize = 64;
 /// How often in a row an event that Windows cannot render stops the rule, in case the cause
 /// passes, before it is skipped. Never skipping it would hold up everything after it for good.
 const UNREADABLE_TRIES: u32 = 3;
-/// Longest wait for the newest event of a channel, in milliseconds.
-const NEWEST_TIMEOUT_MS: u32 = 5_000;
+/// Longest wait for the oldest or newest event of a channel, in milliseconds.
+const EDGE_TIMEOUT_MS: u32 = 5_000;
+
+/// Longest bookmark XML, in bytes of UTF-16.
+const MAX_BOOKMARK_BYTES: usize = 64 * 1024;
 
 /// An Event Log API handle, closed on drop.
 struct EvtHandle(EVT_HANDLE);
@@ -61,6 +68,19 @@ impl Drop for SignalEvent {
         // exactly once.
         let _ = unsafe { CloseHandle(self.0) };
     }
+}
+
+/// Which events a subscription starts with.
+enum Start {
+    After(EvtHandle),
+    Oldest,
+    Future,
+}
+
+#[derive(Clone, Copy)]
+enum Edge {
+    Oldest,
+    Newest,
 }
 
 /// Field order matters: the subscription is closed before the signal event it uses.
@@ -94,8 +114,8 @@ impl Subscription {
         }?))
     }
 
-    /// A bookmark at the newest event in `channel`; `None` if it has no events.
-    fn newest(channel: &str) -> windows::core::Result<Option<EvtHandle>> {
+    /// A bookmark at the oldest or newest event in `channel`; `None` if it has no events.
+    fn at(edge: Edge, channel: &str) -> windows::core::Result<Option<EvtHandle>> {
         // SAFETY: the channel and query are valid NUL-terminated wide strings for the call.
         let results = EvtHandle(unsafe {
             EvtQuery(
@@ -106,13 +126,17 @@ impl Subscription {
             )
         }?);
         // Forward with a seek: a bookmark from a reversed query would point backwards.
+        let from = match edge {
+            Edge::Oldest => EvtSeekRelativeToFirst,
+            Edge::Newest => EvtSeekRelativeToLast,
+        };
         // SAFETY: the result set handle is open.
-        unsafe { EvtSeek(results.0, 0, None, None, EvtSeekRelativeToLast.0) }?;
+        unsafe { EvtSeek(results.0, 0, None, None, from.0) }?;
         let mut raw = [0isize; 1];
         let mut returned = 0u32;
         // SAFETY: `raw` is a writable array of one event handle slot and `returned` a valid out
         // pointer.
-        match unsafe { EvtNext(results.0, &mut raw, NEWEST_TIMEOUT_MS, 0, &mut returned) } {
+        match unsafe { EvtNext(results.0, &mut raw, EDGE_TIMEOUT_MS, 0, &mut returned) } {
             Ok(()) if returned == 1 => {}
             Ok(()) => return Ok(None),
             Err(e) if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() => return Ok(None),
@@ -126,24 +150,41 @@ impl Subscription {
         Ok(Some(bookmark))
     }
 
-    fn open(
-        channel: &str,
-        query: &str,
-        saved_bookmark: Option<EvtHandle>,
-    ) -> windows::core::Result<Self> {
+    /// Whether the event with this record number is still in `channel`, as far as can be told.
+    fn has_record(channel: &str, record: u64) -> bool {
+        let id = |edge| {
+            let bookmark = Self::at(edge, channel)?;
+            let xml = bookmark.map(|b| render_bounded(b.0, EvtRenderBookmark, MAX_BOOKMARK_BYTES));
+            Ok(xml.transpose()?.flatten())
+        };
+        let range: windows::core::Result<_> =
+            id(Edge::Oldest).and_then(|a| Ok((a, id(Edge::Newest)?)));
+        match range {
+            Ok((Some(oldest), Some(newest))) => {
+                match (bookmark_record_id(&oldest), bookmark_record_id(&newest)) {
+                    (Some(oldest), Some(newest)) => (oldest..=newest).contains(&record),
+                    _ => true,
+                }
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        }
+    }
+
+    fn open(channel: &str, query: &str, start: Start) -> windows::core::Result<Self> {
         // SAFETY: no security attributes or name; manual-reset, initially signalled event.
         let signal = SignalEvent(unsafe { CreateEventW(None, true, true, PCWSTR::null()) }?);
-        let (bookmark, start_after, flags) = match saved_bookmark {
-            Some(bm) => {
+        // SAFETY: a null string asks for a new, empty bookmark.
+        let empty = || {
+            Ok::<_, windows::core::Error>(EvtHandle(unsafe { EvtCreateBookmark(PCWSTR::null()) }?))
+        };
+        let (bookmark, start_after, flags) = match start {
+            Start::After(bm) => {
                 let raw = bm.0;
                 (bm, Some(raw), EvtSubscribeStartAfterBookmark.0)
             }
-            None => (
-                // SAFETY: a null string asks for a new, empty bookmark.
-                EvtHandle(unsafe { EvtCreateBookmark(PCWSTR::null()) }?),
-                None,
-                EvtSubscribeToFutureEvents.0,
-            ),
+            Start::Oldest => (empty()?, None, EvtSubscribeStartAtOldestRecord.0),
+            Start::Future => (empty()?, None, EvtSubscribeToFutureEvents.0),
         };
         // A structured query (<QueryList>) names its channels; EvtSubscribe then takes none.
         let channel = HSTRING::from(channel);
@@ -277,8 +318,8 @@ impl Subscription {
         if !self.moved {
             return Ok(None);
         }
-        let xml =
-            render_bounded(self.bookmark.0, EvtRenderBookmark, 64 * 1024)?.ok_or_else(|| {
+        let xml = render_bounded(self.bookmark.0, EvtRenderBookmark, MAX_BOOKMARK_BYTES)?
+            .ok_or_else(|| {
                 windows::core::Error::from_hresult(ERROR_INSUFFICIENT_BUFFER.to_hresult())
             })?;
         self.moved = false;
@@ -391,13 +432,31 @@ impl Collector for EventLog {
             },
             None => None,
         };
-        // Any failure here (an empty log, no access) leaves the subscription to start at future
-        // events, or to report the problem itself.
-        let newest = (saved_bookmark.is_none() && reads_only(&self.channel, &self.query))
-            .then(|| Subscription::newest(&self.channel).ok().flatten())
-            .flatten();
-        let first_start = newest.is_some();
-        let mut sub = Subscription::open(&self.channel, &self.query, saved_bookmark.or(newest))
+        // A position in one channel is all that can be checked or made up.
+        let one_channel = reads_only(&self.channel, &self.query);
+        let record = self.bookmark_xml.as_deref().and_then(bookmark_record_id);
+        // Any failure to find the newest event (an empty log, no access) leaves the subscription
+        // to start at future events, or to report the problem itself.
+        let start = match (saved_bookmark, record) {
+            (Some(_), Some(record))
+                if one_channel && !Subscription::has_record(&self.channel, record) =>
+            {
+                log::info!(
+                    "{}: event {record}, the last one read, is no longer in {}: it was cleared, rolled over or made anew; reading what is in it",
+                    self.template.rule_id,
+                    self.channel
+                );
+                Start::Oldest
+            }
+            (Some(bookmark), _) => Start::After(bookmark),
+            (None, _) if one_channel => {
+                let newest = Subscription::at(Edge::Newest, &self.channel);
+                newest.ok().flatten().map_or(Start::Future, Start::After)
+            }
+            (None, _) => Start::Future,
+        };
+        let first_start = self.bookmark_xml.is_none() && matches!(start, Start::After(_));
+        let mut sub = Subscription::open(&self.channel, &self.query, start)
             .map_err(|e| win_err(&format!("subscribe to {}", self.channel), e))?;
         // Save it with the first poll.
         sub.moved = first_start;
@@ -458,7 +517,7 @@ mod tests {
 
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_EVT_CHANNEL_NOT_FOUND};
 
-    use super::{EventLog, Subscription};
+    use super::{EventLog, Start, Subscription};
     use crate::wineventlog::{MAX_IDS_PER_SELECT, build_xpath, is_structured_query};
     use crate::{Checkpoint, Collector, EventTemplate};
 
@@ -567,7 +626,7 @@ mod tests {
         // Evidence for the per-Select limit: the same ids as one expression.
         let ors: Vec<String> = ids.iter().map(|id| format!("EventID={id}")).collect();
         let single = format!("*[System[({})]]", ors.join(" or "));
-        match Subscription::open("Application", &single, None) {
+        match Subscription::open("Application", &single, Start::Future) {
             Ok(_) => eprintln!("a single {}-term XPath was accepted here", ids.len()),
             Err(e) => eprintln!("a single {}-term XPath was refused: {e}", ids.len()),
         }
@@ -611,7 +670,7 @@ mod tests {
         for rule in &config.rules {
             let channel = rule.channel.as_deref().expect("channel");
             let query = build_xpath(channel, &rule.event_ids, rule.xpath.as_deref());
-            match Subscription::open(channel, &query, None) {
+            match Subscription::open(channel, &query, Start::Future) {
                 Ok(_) => eprintln!("{}: {channel}: subscribed", rule.id),
                 Err(e) if e.code() == ERROR_EVT_CHANNEL_NOT_FOUND.to_hresult() => {
                     eprintln!("{}: {channel}: channel not on this host", rule.id);
@@ -626,6 +685,76 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    fn powershell(command: &str) -> bool {
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", command])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// What is in a log that was cleared or made anew while the agent was stopped is all new,
+    /// whatever its record numbers.
+    #[test]
+    fn a_log_cleared_or_made_anew_while_stopped_is_read_from_its_start() {
+        let log = format!("WedgetailTest{}", std::process::id());
+        let source = format!("{log}Source");
+        let make = format!("New-EventLog -LogName {log} -Source {source} -ErrorAction Stop");
+        let remove = format!("Remove-EventLog -LogName {log} -ErrorAction Stop");
+        let write = |text: &str| {
+            assert!(powershell(&format!(
+                "Write-EventLog -LogName {log} -Source {source} -EventId 1 -Message '{text}' -ErrorAction Stop"
+            )));
+        };
+        if !powershell(&make) {
+            eprintln!("New-EventLog failed (not an administrator?); skipping");
+            return;
+        }
+        let template = EventTemplate::new("w", "windows.eventlog", None, &BTreeMap::new());
+        let read = |cp: Option<Checkpoint>, want: usize| {
+            let mut c = EventLog::new(template.clone(), log.clone(), "*".into());
+            c.start(cp.clone()).expect("subscribe");
+            let (mut got, mut last) = (Vec::new(), cp);
+            // Longer than it takes to get them, to see any that should not come.
+            let deadline = Instant::now() + Duration::from_secs(if want == 0 { 1 } else { 6 });
+            while Instant::now() < deadline {
+                let batch = c.poll(100, Duration::from_millis(500)).expect("poll");
+                for e in &batch.events {
+                    got.push(
+                        e.fields["EventData"]["Data"][0]
+                            .as_str()
+                            .unwrap_or("?")
+                            .to_owned(),
+                    );
+                }
+                last = batch.checkpoint.or(last);
+            }
+            (got, last)
+        };
+        write("before the rule");
+        let (got, cp) = read(None, 0);
+        assert!(got.is_empty(), "{got:?}");
+        for text in ["one", "two", "three"] {
+            write(text);
+        }
+        let (got, cp) = read(cp, 3);
+        assert_eq!(got, ["one", "two", "three"]);
+
+        assert!(powershell(&format!(
+            "Clear-EventLog -LogName {log} -ErrorAction Stop"
+        )));
+        write("after clearing");
+        let (got, cp) = read(cp, 1);
+        assert_eq!(got, ["after clearing"], "{cp:?}");
+
+        // Its record numbers start again.
+        assert!(powershell(&remove) && powershell(&make));
+        write("in a new log");
+        let (got, cp) = read(cp, 1);
+        let removed = powershell(&remove);
+        assert_eq!(got, ["in a new log"], "{cp:?}");
+        assert!(removed);
     }
 
     #[test]
