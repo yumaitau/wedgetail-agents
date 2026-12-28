@@ -4,7 +4,7 @@
 //! - `<id>.seg` segment files (16 hex digit ids), each a run of framed records:
 //!   `u32 length (LE) | u32 CRC-32 (LE) | payload` where the payload is one NDJSON line.
 //! - `meta.json`: a random nonce for this buffer, the ack cursor (first unacknowledged record)
-//!   and the in-flight batch, if any. Written to a temporary file, fsynced and renamed.
+//!   and the in-flight batch, if any, with a checksum. Written to a temporary file, fsynced and renamed.
 //!
 //! Guarantees:
 //! - [`DiskBuffer::append`] returns only after the records are fsynced. If it fails, none of
@@ -59,6 +59,13 @@ struct Meta {
     nonce: String,
     cursor: Position,
     inflight: Option<Inflight>,
+}
+
+/// The CRC-32 of the rest of `meta.json`, as [`Meta`] is written without it. Not there in one written
+/// by 0.1.0.
+#[derive(Deserialize)]
+struct MetaCrc {
+    crc: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -559,8 +566,7 @@ impl DiskBuffer {
     }
 
     fn save_meta(&self) -> io::Result<()> {
-        let bytes = serde_json::to_vec(&self.meta).map_err(io::Error::other)?;
-        write_atomic(&self.dir, META, &bytes)
+        write_atomic(&self.dir, META, &self.meta.to_bytes()?)
     }
 
     /// Save the metadata, or keep it in memory for now if the disk is full.
@@ -908,6 +914,16 @@ impl Meta {
             inflight: None,
         }
     }
+
+    fn crc(&self) -> io::Result<u32> {
+        Ok(crc32fast::hash(&serde_json::to_vec(self)?))
+    }
+
+    fn to_bytes(&self) -> io::Result<Vec<u8>> {
+        let mut value = serde_json::to_value(self)?;
+        value["crc"] = self.crc()?.into();
+        Ok(serde_json::to_vec(&value)?)
+    }
 }
 
 /// `meta.json`, or `None` if there is none.
@@ -925,7 +941,14 @@ fn read_meta(file: File) -> io::Result<Meta> {
     if bytes.len() as u64 > MAX_META_BYTES {
         return Err(io::Error::other("too large"));
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    let meta: Meta = serde_json::from_slice(&bytes)?;
+    // A few wrong bits may leave it readable. In the position they would skip events, and in the nonce
+    // give every batch an id that the server refuses.
+    let MetaCrc { crc } = serde_json::from_slice(&bytes)?;
+    if crc.is_some_and(|crc| meta.crc().ok() != Some(crc)) {
+        return Err(io::Error::other("its checksum is wrong"));
+    }
+    Ok(meta)
 }
 
 /// Try `read` a few times: another program, such as a virus scanner, may have the file open.

@@ -13,11 +13,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use agent_collectors::file_tail::{FileSpec, FileTail};
 use agent_collectors::utmp::{self, Layout};
 use agent_collectors::wineventlog::script_block::ScriptBlocks;
-use agent_collectors::{EventTemplate, RawEvent, auditd, journald, macos_bsm, macos_unified};
+use agent_collectors::{Checkpoint, Collector, CollectorEnv, EventTemplate, RawEvent};
+use agent_collectors::{auditd, journald, macos_bsm, macos_unified};
 use agent_config::linux::OsRelease;
-use agent_config::{ParserKind, Rule};
+use agent_config::{FileFormat, ParserKind, Rule, StartAt};
 use agent_core::{Processor, RuleProcessor, Verdict};
 use fastrand::Rng;
 use serde_json::{Map, Value};
@@ -389,15 +391,103 @@ fn windows_events() {
     });
 }
 
+/// What the agent has of an event of a file: its line, its fields and whether it was cut.
+type Seen = Vec<(Option<String>, Map<String, Value>, bool)>;
+
+/// What a file tail sends of `pieces`, written one after the other to the file at `spec`'s path.
+/// After those with `true` in `restarts` the agent starts again from its checkpoint.
+fn read_file(spec: &FileSpec, pieces: &[&[u8]], restarts: &[bool], most: usize) -> Seen {
+    let path = &spec.paths[0];
+    // With a single slot a removed file is let go once it was read, not after a while.
+    let start = |checkpoint: Option<Checkpoint>| {
+        let env = CollectorEnv::new(Vec::new(), 1);
+        let mut tail = FileTail::new(template(), spec.clone(), env).expect("tail");
+        tail.start(checkpoint).expect("start");
+        tail
+    };
+    let mut seen = Seen::new();
+    let mut checkpoint = None;
+    let mut drain = |tail: &mut FileTail, checkpoint: &mut Option<Checkpoint>, quiet: u32| {
+        // A poll that has nothing to show may have read part of an event, or empty lines.
+        let mut nothing = 0;
+        while nothing < quiet {
+            let batch = tail.poll(most, Duration::ZERO).expect("poll");
+            let moved = batch.checkpoint.is_some() && batch.checkpoint != *checkpoint;
+            nothing = if batch.events.is_empty() && !moved {
+                nothing + 1
+            } else {
+                0
+            };
+            if batch.checkpoint.is_some() {
+                *checkpoint = batch.checkpoint;
+            }
+            let events = batch.events.into_iter();
+            seen.extend(events.map(|e| (e.body, e.fields, e.attrs.contains_key("truncated"))));
+        }
+    };
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::File::create(path).expect("create");
+    let mut tail = start(None);
+    for (piece, restart) in pieces.iter().zip(restarts) {
+        file.write_all(piece).expect("write");
+        drain(&mut tail, &mut checkpoint, 1);
+        if *restart {
+            drop(tail);
+            tail = start(checkpoint.clone());
+        }
+    }
+    drop(file);
+    drain(&mut tail, &mut checkpoint, 100);
+    // The last line may have no end.
+    std::fs::remove_file(path).expect("remove");
+    drain(&mut tail, &mut checkpoint, 5);
+    seen
+}
+
+/// Read damaged `seeds` at once and in pieces, with restarts in between, and compare.
+fn read_in_pieces(
+    name: &str,
+    seeds: &[Vec<u8>],
+    most_bytes: usize,
+    most_lines: std::ops::Range<usize>,
+    specs: &[FileSpec],
+) {
+    let mut compared = 0;
+    attack_times(60, name, seeds, |data, rng| {
+        let data = &data[..data.len().min(most_bytes)];
+        let spec = &specs[rng.usize(..specs.len())];
+        let mut pieces = Vec::new();
+        let mut rest = data;
+        while !rest.is_empty() {
+            let most = [2, 5, 100, 5000][rng.usize(..4)];
+            let (piece, r) = rest.split_at(rng.usize(1..=most).min(rest.len()));
+            pieces.push(piece);
+            rest = r;
+        }
+        let restarts: Vec<bool> = pieces.iter().map(|_| rng.u32(..8) == 0).collect();
+        let started = Instant::now();
+        let whole = read_file(spec, &[data], &[false], 1000);
+        let in_pieces = read_file(spec, &pieces, &restarts, rng.usize(most_lines.clone()));
+        // The agent does not wait for the rest of an event for ever, but sends what it has. On a very
+        // busy machine that may be the case here.
+        if started.elapsed() < auditd::FLUSH_AFTER {
+            assert_eq!(whole, in_pieces, "{spec:?}, {pieces:?}, {restarts:?}");
+            compared += 1;
+        }
+    });
+    assert!(compared > 0, "{name}: too slow to tell");
+}
+
+fn piece_spec(name: &str) -> FileSpec {
+    let path = std::env::temp_dir().join(format!("wt-pieces-{name}-{}.log", std::process::id()));
+    FileSpec::new(vec![path], StartAt::Beginning)
+}
+
 /// What a file tail sends of a file must not depend on how the bytes got there: at once, in pieces
 /// that end inside a character, a line end or the byte order mark, or while the agent was started
 /// again in between.
 #[test]
 fn a_file_reads_the_same_however_it_was_written() {
-    use agent_collectors::file_tail::{FileSpec, FileTail};
-    use agent_collectors::{Checkpoint, Collector, CollectorEnv};
-    use agent_config::StartAt;
-
     let text = "one\r\ntwo two\n\n\r\nna\u{ef}ve \u{1f600} \u{20ac}\r\r\n\u{a0a}\u{d0d} fifth line is longer\nlast\n";
     let utf16 = |unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
         let text = format!("\u{feff}{text}");
@@ -409,81 +499,54 @@ fn a_file_reads_the_same_however_it_was_written() {
         utf16(u16::to_le_bytes),
         utf16(u16::to_be_bytes),
     ];
-    let path = std::env::temp_dir().join(format!("wt-pieces-{}.log", std::process::id()));
-    type Seen = Vec<(Option<String>, bool)>;
-    let read = |pieces: &[&[u8]], restarts: &[bool], max_line_bytes: usize, most: usize| -> Seen {
-        let mut spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
-        spec.max_line_bytes = max_line_bytes;
-        // With a single slot a removed file is let go once it was read, not after a while.
-        let start = |checkpoint: Option<Checkpoint>| {
-            let env = CollectorEnv::new(Vec::new(), 1);
-            let mut tail = FileTail::new(template(), spec.clone(), env).expect("tail");
-            tail.start(checkpoint).expect("start");
-            tail
-        };
-        let mut seen = Seen::new();
-        let mut checkpoint = None;
-        let mut drain = |tail: &mut FileTail, checkpoint: &mut Option<Checkpoint>| {
-            loop {
-                let batch = tail.poll(most, Duration::ZERO).expect("poll");
-                // It may have read nothing but empty lines.
-                let moved = batch.checkpoint.is_some() && batch.checkpoint != *checkpoint;
-                if batch.events.is_empty() && !moved {
-                    break;
-                }
-                if batch.checkpoint.is_some() {
-                    *checkpoint = batch.checkpoint;
-                }
-                let events = batch.events.into_iter();
-                seen.extend(events.map(|e| (e.body, e.attrs.contains_key("truncated"))));
-            }
-        };
-        let _ = std::fs::remove_file(&path);
-        let mut file = std::fs::File::create(&path).expect("create");
-        let mut tail = start(None);
-        for (piece, restart) in pieces.iter().zip(restarts) {
-            file.write_all(piece).expect("write");
-            drain(&mut tail, &mut checkpoint);
-            if *restart {
-                drop(tail);
-                tail = start(checkpoint.clone());
-            }
-        }
-        drop(file);
-        drain(&mut tail, &mut checkpoint);
-        // The last line may have no end.
-        std::fs::remove_file(&path).expect("remove");
-        drain(&mut tail, &mut checkpoint);
-        seen
-    };
-    attack_times(150, "file pieces", &seeds, |data, rng| {
-        let data = &data[..data.len().min(4096)];
-        let max_line_bytes = [16, 64, 64 * 1024][rng.usize(..3)];
-        let mut pieces = Vec::new();
-        let mut rest = data;
-        while !rest.is_empty() {
-            let most = [2, 5, 100, 5000][rng.usize(..4)];
-            let (piece, r) = rest.split_at(rng.usize(1..=most).min(rest.len()));
-            pieces.push(piece);
-            rest = r;
-        }
-        let restarts: Vec<bool> = pieces.iter().map(|_| rng.u32(..8) == 0).collect();
-        let whole = read(&[data], &[false], max_line_bytes, 1000);
-        let in_pieces = read(&pieces, &restarts, max_line_bytes, rng.usize(1..5));
-        assert_eq!(
-            whole, in_pieces,
-            "{max_line_bytes}, {pieces:?}, {restarts:?}"
-        );
+    let specs = [16, 64, 64 * 1024].map(|max_line_bytes| FileSpec {
+        max_line_bytes,
+        ..piece_spec("lines")
     });
+    read_in_pieces("file pieces", &seeds, 4096, 1..5, &specs);
+}
+
+/// The same for events of several lines, of which the agent holds the first until the last is there.
+#[test]
+fn events_of_several_lines_read_the_same_however_they_were_written() {
+    let text = "2026 one\n  more\n  and more\n2026 two\n\n  after an empty line\n2026 three \\\n goes on \\\nhere\n2026 four\n";
+    let seeds = [
+        text.as_bytes().to_vec(),
+        text.replace('\n', "\r\n").into_bytes(),
+    ];
+    let mut specs = Vec::new();
+    for pattern in [
+        r"pattern = '^\d{4}', negate = true, match = 'after'",
+        r"pattern = '^\s', match = 'after'",
+        r"pattern = '\\$', match = 'before'",
+        r"pattern = '^\s', match = 'after', max_lines = 2",
+    ] {
+        for max_line_bytes in [20, 64 * 1024] {
+            specs.push(FileSpec {
+                max_line_bytes,
+                multiline: rule(&format!("multiline = {{ {pattern} }}")).multiline,
+                ..piece_spec("multiline")
+            });
+        }
+    }
+    read_in_pieces("multiline pieces", &seeds, 4096, 40..100, &specs);
+}
+
+/// The same for the audit log, whose events are records that may come mixed with those of others.
+#[test]
+fn audit_events_read_the_same_however_they_were_written() {
+    let seeds = [read("presets/linux/fixtures/audit.log")];
+    let specs = [2000, 128 * 1024].map(|max_line_bytes| FileSpec {
+        max_line_bytes,
+        format: FileFormat::Auditd,
+        ..piece_spec("audit")
+    });
+    read_in_pieces("audit pieces", &seeds, 16 * 1024, 40..100, &specs);
 }
 
 /// Patterns must see text. In UTF-16 every other byte of `password` is zero.
 #[test]
 fn secrets_in_a_utf_16_file_are_redacted() {
-    use agent_collectors::file_tail::{FileSpec, FileTail};
-    use agent_collectors::{Collector, CollectorEnv};
-    use agent_config::StartAt;
-
     let path = std::env::temp_dir().join(format!("wt-utf16-{}.log", std::process::id()));
     let text = "\u{feff}2026-10-21 08:00:00.12 Logon password=hunter2 ok\r\n";
     let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();

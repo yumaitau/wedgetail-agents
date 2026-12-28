@@ -979,6 +979,151 @@ mod tests {
         }
     }
 
+    /// Change the file at `path` as a failing disk or a power cut may.
+    fn damage(rng: &mut fastrand::Rng, path: &std::path::Path) -> String {
+        let mut data = std::fs::read(path).expect("read");
+        let at = rng.usize(..data.len());
+        let end = (at + rng.usize(1..64)).min(data.len());
+        let how = rng.u32(..8);
+        match how {
+            0..=2 => data[at] ^= 1 << rng.u32(..8),
+            3 => data[at..end].fill(0),
+            4 => data[at..end].fill(0xff),
+            5 => data.truncate(at),
+            6 => drop(data.drain(at..end)),
+            _ => {
+                // A number in `meta.json`, or a few bytes elsewhere.
+                let text = String::from_utf8_lossy(&data).into_owned();
+                let digits = numbers(&text);
+                match digits.get(rng.usize(..digits.len().max(1))) {
+                    Some(range) if path.ends_with("meta.json") => {
+                        let new = ["0", "1", "7", "65536", "18446744073709551615"];
+                        data.splice(range.clone(), new[rng.usize(..5)].bytes());
+                    }
+                    _ => data[at] = rng.u8(..),
+                }
+            }
+        }
+        std::fs::write(path, &data).expect("write");
+        format!("{how} at {at} of {}", path.display())
+    }
+
+    /// Where the numbers in `text` are that stand after a colon.
+    fn numbers(text: &str) -> Vec<std::ops::Range<usize>> {
+        let mut out = Vec::new();
+        for (i, _) in text.match_indices(':') {
+            let digits = text[i + 1..].bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 {
+                out.push(i + 1..i + 1 + digits);
+            }
+        }
+        out
+    }
+
+    /// Whatever became of its files, the buffer opens, what was not damaged is sent, and so is
+    /// what comes after: the host must not go silent. `DAMAGED_BUFFER_RUNS` sets how often.
+    #[test]
+    fn a_damaged_buffer_is_sent_as_far_as_it_can_be_read() {
+        let runs = std::env::var("DAMAGED_BUFFER_RUNS").map_or(60, |n| n.parse().expect("number"));
+        // Most of the time is spent waiting for the disk.
+        thread::scope(|s| {
+            for worker in 0..8 {
+                s.spawn(move || (worker..runs).step_by(8).for_each(damaged_buffer));
+            }
+        });
+    }
+
+    fn damaged_buffer(seed: u64) {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        // As the server does with an id that it would not have been sent.
+        let server = Server::with_handler(|req| {
+            let id = &req.headers["x-wedgetail-batch-id"];
+            let good = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+            if id.is_empty() || id.len() > 64 || !id.bytes().all(good) {
+                return Some((400, vec![], r#"{"error":"Invalid batch id."}"#.into()));
+            }
+            ok_reply(req.lines.len())
+        });
+        let dir = TempDir::new(&format!("ship-damaged-{seed}"));
+        let open = || DiskBuffer::open(&dir.0, 1 << 20);
+        let mut line = |name: String| format!("{name} {}", "x".repeat(rng.usize(..30_000)));
+        let before: Vec<String> = (0..12).map(|n| line(format!("before {n}"))).collect();
+        let after: Vec<String> = (0..3).map(|n| line(format!("after {n}"))).collect();
+        let mut buffer = open().expect("open");
+        buffer.append(&before).expect("append");
+        // Some were sent, and mostly a batch is on its way.
+        let sent = rng.usize(..5);
+        for (count, ack) in [(sent, true), (rng.usize(..4), false)] {
+            if count > 0 {
+                let peeked = buffer.peek(count, u64::MAX).expect("peek");
+                let id = buffer.begin(peeked.start, count, peeked.ends[count - 1]);
+                if ack {
+                    buffer.ack(&id.expect("begin").expect("id")).expect("ack");
+                }
+            }
+        }
+        drop(buffer);
+        let mut files: Vec<_> = std::fs::read_dir(&dir.0)
+            .expect("dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        files.sort();
+        let meta = files.iter().position(|p| p.ends_with("meta.json"));
+        let hit = if rng.bool() {
+            meta.expect("meta.json")
+        } else {
+            rng.usize(..files.len())
+        };
+        // Before anything is sent: which records are in files that stay as they are.
+        let whole: Vec<String> = files
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| *i != hit && !p.ends_with("meta.json"))
+            .map(|(_, p)| String::from_utf8_lossy(&std::fs::read(p).expect("read")).into_owned())
+            .collect();
+        let what = format!("seed {seed}: {}", damage(&mut rng, &files[hit]));
+
+        let mut buffer = open().unwrap_or_else(|e| panic!("{what}: {e}"));
+        buffer
+            .append(&after)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let buffer = Mutex::new(buffer);
+        let mut s = shipper(&server.url, 5);
+        let stop = Stop::new();
+        let mut turns = 0;
+        while lock(&buffer).pending_summary().records > 0 && turns < 100 {
+            let _ = s.ship_once(&buffer, &stop);
+            turns += 1;
+        }
+        assert!(turns < 100, "{what}: does not come to an end");
+        let got: std::collections::HashSet<String> = server
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r.headers["x-wedgetail-batch-id"]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .flat_map(|r| r.lines)
+            .collect();
+        for line in &got {
+            assert!(
+                before.contains(line) || after.contains(line),
+                "{what}: garbage was sent"
+            );
+        }
+        for line in &after {
+            assert!(got.contains(line), "{what}: {} was not sent", &line[..8]);
+        }
+        for (n, line) in before.iter().enumerate().skip(sent) {
+            let is_whole = whole.iter().any(|file| file.contains(line.as_str()));
+            assert!(
+                !is_whole || got.contains(line),
+                "{what}: before {n} was not sent"
+            );
+        }
+    }
+
     #[test]
     fn honours_retry_after_on_429_and_keeps_the_batch_id() {
         let server = Server::start(vec![

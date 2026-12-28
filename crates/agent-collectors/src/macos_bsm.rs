@@ -819,6 +819,7 @@ mod collector {
                 files,
                 rotated: Vec::new(),
                 paths: None,
+                audit_events: Vec::new(),
             })
         }
     }

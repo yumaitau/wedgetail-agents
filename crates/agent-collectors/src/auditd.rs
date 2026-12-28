@@ -21,7 +21,10 @@
 
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::hash::Fnv;
 
 /// How long an incomplete event waits for more records.
 pub const FLUSH_AFTER: Duration = Duration::from_secs(2);
@@ -29,6 +32,10 @@ pub const FLUSH_AFTER: Duration = Duration::from_secs(2);
 pub const MAX_RECORDS: usize = 128;
 /// Most events being assembled at once.
 pub const MAX_PENDING: usize = 256;
+/// Most events remembered as sent (see [`Sent`]). Beyond that the oldest open event is finished early.
+pub const MAX_SENT: usize = 256;
+/// Most record lines of one event remembered.
+const MAX_LINES: usize = 1024;
 /// Most fields kept from one record.
 const MAX_FIELDS: usize = 256;
 
@@ -365,7 +372,28 @@ struct Group {
     truncated: bool,
     /// File offset of the group's first record line.
     start: u64,
+    /// What it will be as [`Sent`].
+    lines: Sent,
     last: Instant,
+}
+
+/// An event that was sent although an older one was not finished yet. Reading goes on at the start of
+/// that one after a restart, so the records of this one that come after it are read again. They are
+/// known by what they hold and where they are, in the file or a copy of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Sent {
+    /// File offset of its last record line.
+    pub end: u64,
+    /// See [`line_id`].
+    pub lines: Vec<u64>,
+}
+
+/// A line and its offset in the file, as a hash.
+fn line_id(line: &[u8], start: u64) -> u64 {
+    let mut hash = Fnv::default();
+    hash.write(&start.to_le_bytes());
+    hash.write(line);
+    hash.0
 }
 
 impl Group {
@@ -415,6 +443,11 @@ impl Group {
 pub struct Assembler {
     max_bytes: usize,
     pending: Vec<Group>,
+    sent: Vec<Sent>,
+    /// What was sent before a restart, and has not been passed yet.
+    sent_before: Vec<Sent>,
+    /// File offset of the latest line.
+    at: u64,
 }
 
 impl Assembler {
@@ -423,6 +456,39 @@ impl Assembler {
         Self {
             max_bytes,
             pending: Vec::new(),
+            sent: Vec::new(),
+            sent_before: Vec::new(),
+            at: 0,
+        }
+    }
+
+    /// Go on after a restart with what [`sent`](Self::sent) was, here or in another file.
+    pub fn with_sent(mut self, sent: Vec<Sent>) -> Self {
+        self.sent_before = sent;
+        self
+    }
+
+    /// The events that would be read again, in part or whole, from [`pending_start`](Self::pending_start).
+    pub fn sent(&self) -> impl Iterator<Item = &Sent> {
+        let read_from = self.read_from();
+        let before = self.sent_before.iter();
+        before.filter(move |s| s.end >= read_from).chain(&self.sent)
+    }
+
+    /// Where reading goes on after a restart.
+    fn read_from(&self) -> u64 {
+        self.pending_start().unwrap_or(self.at.saturating_add(1))
+    }
+
+    /// Send the open event at `idx`.
+    fn finish(&mut self, idx: usize, out: &mut Vec<Event>) {
+        let group = self.pending.remove(idx);
+        self.sent.push(group.lines.clone());
+        out.push(group.finish());
+        let read_from = self.read_from();
+        self.sent.retain(|s| s.end >= read_from);
+        if self.sent.len() > MAX_SENT && !self.pending.is_empty() {
+            self.finish(0, out);
         }
     }
 
@@ -447,13 +513,22 @@ impl Assembler {
             }
             return;
         };
+        self.at = start;
+        if !self.sent_before.is_empty() {
+            let read_from = self.pending_start().unwrap_or(start);
+            self.sent_before.retain(|s| s.end >= read_from);
+            let id = line_id(line, start);
+            if self.sent_before.iter().any(|s| s.lines.contains(&id)) {
+                return;
+            }
+        }
         let (idx, is_new) = match self.pending.iter().position(|g| g.stamp == record.stamp) {
             Some(i) => (i, false),
             // The end of an event already sent (read again after a restart).
             None if record.kind == "EOE" => return,
             None => {
                 if self.pending.len() >= MAX_PENDING {
-                    out.push(self.pending.remove(0).finish());
+                    self.finish(0, out);
                 }
                 self.pending.push(Group {
                     stamp: record.stamp.clone(),
@@ -465,6 +540,7 @@ impl Assembler {
                     bytes: 0,
                     truncated: false,
                     start,
+                    lines: Sent::default(),
                     last: now,
                 });
                 (self.pending.len() - 1, true)
@@ -472,9 +548,13 @@ impl Assembler {
         };
         let group = &mut self.pending[idx];
         group.last = now;
+        group.lines.end = start;
+        if group.lines.lines.len() < MAX_LINES {
+            group.lines.lines.push(line_id(line, start));
+        }
         group.truncated |= truncated;
         if record.kind == "EOE" {
-            out.push(self.pending.remove(idx).finish());
+            self.finish(idx, out);
             return;
         }
         if group.records.len() >= MAX_RECORDS
@@ -492,7 +572,7 @@ impl Assembler {
         let single =
             record.user_space || record.kind.starts_with("DAEMON_") || record.kind == "ANOM_ABEND";
         if single && is_new {
-            out.push(self.pending.remove(idx).finish());
+            self.finish(idx, out);
         }
     }
 
@@ -501,7 +581,7 @@ impl Assembler {
         let mut i = 0;
         while i < self.pending.len() {
             if now.saturating_duration_since(self.pending[i].last) >= FLUSH_AFTER {
-                out.push(self.pending.remove(i).finish());
+                self.finish(i, out);
             } else {
                 i += 1;
             }
@@ -511,6 +591,9 @@ impl Assembler {
     /// Finish every pending event (the file was rotated away or truncated).
     pub fn flush_all(&mut self, out: &mut Vec<Event>) {
         out.extend(self.pending.drain(..).map(Group::finish));
+        self.sent.clear();
+        self.sent_before.clear();
+        self.at = 0;
     }
 }
 
@@ -759,6 +842,77 @@ mod tests {
             json!([{"type": "SYSCALL", "syscall": "59"}, {"type": "PATH", "item": "0", "name": "/bin/ls"}])
         );
         assert_eq!(a.pending_start(), None);
+    }
+
+    /// Reading goes on at the oldest open event after a restart. What comes after it and was sent must
+    /// not be sent again, nor the rest of an event that began before it.
+    #[test]
+    fn a_restart_repeats_no_event_that_was_sent() {
+        let lines = [
+            "type=SYSCALL msg=audit(10.000:1): syscall=1",
+            "type=SYSCALL msg=audit(10.001:2): syscall=2",
+            "type=PATH msg=audit(10.000:1): item=0",
+            "type=EOE msg=audit(10.000:1): ",
+            "type=USER_AUTH msg=audit(10.002:3): pid=5 msg='op=x res=success'",
+            "type=PATH msg=audit(10.001:2): item=0",
+            "type=EOE msg=audit(10.001:2): ",
+            "type=USER_AUTH msg=audit(10.003:4): pid=5 msg='op=x res=success'",
+        ];
+        let offset = |i: usize| i as u64 * 100;
+        let now = Instant::now();
+        let serials = |events: &[Event]| -> Vec<Value> {
+            events.iter().map(|e| e.fields["serial"].clone()).collect()
+        };
+        for stop in 0..=lines.len() {
+            let mut out = Vec::new();
+            let mut a = Assembler::new(1024);
+            for (i, line) in lines[..stop].iter().enumerate() {
+                a.push(line.as_bytes(), false, offset(i), now, &mut out);
+            }
+            let from = a.pending_start().map_or(stop, |start| start as usize / 100);
+            let mut b = Assembler::new(1024).with_sent(a.sent().cloned().collect());
+            for (i, line) in lines.iter().enumerate().skip(from) {
+                b.push(line.as_bytes(), false, offset(i), now, &mut out);
+                // And once more after each line.
+                let from = b
+                    .pending_start()
+                    .map_or(i + 1, |start| start as usize / 100);
+                let mut c = Assembler::new(1024).with_sent(b.sent().cloned().collect());
+                for (i, line) in lines[..=i].iter().enumerate().skip(from) {
+                    c.push(line.as_bytes(), false, offset(i), now, &mut out);
+                }
+                b = c;
+            }
+            assert_eq!(serials(&out), [1, 3, 2, 4], "stopped after {stop}");
+            for (event, records) in out.iter().zip([2, 1, 2, 1]) {
+                let got = event.fields["records"].as_array().expect("records").len();
+                assert_eq!(got, records, "stopped after {stop}: {event:?}");
+            }
+            assert_eq!(b.sent().count(), 0, "stopped after {stop}");
+        }
+    }
+
+    /// An event whose end never comes must not make the list of those sent since grow for ever.
+    #[test]
+    fn events_remembered_as_sent_are_bounded() {
+        let mut a = Assembler::new(1024);
+        let mut out = Vec::new();
+        let now = Instant::now();
+        a.push(
+            b"type=SECCOMP msg=audit(1.0:0): sig=0",
+            false,
+            0,
+            now,
+            &mut out,
+        );
+        for n in 1..=2 * MAX_SENT as u64 {
+            let line = format!("type=USER_AUTH msg=audit(1.0:{n}): pid=5 msg='op=x'");
+            a.push(line.as_bytes(), false, n, now, &mut out);
+            assert!(a.sent().count() <= MAX_SENT);
+        }
+        assert_eq!(out.len(), 2 * MAX_SENT + 1);
+        assert_eq!(a.pending_start(), None);
+        assert_eq!(a.sent().count(), 0);
     }
 
     #[test]

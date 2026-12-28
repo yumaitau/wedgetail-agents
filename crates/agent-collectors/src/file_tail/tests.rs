@@ -843,6 +843,7 @@ fn utmp_rotation_and_resume_preserve_record_alignment() {
         files,
         rotated: Vec::new(),
         paths: None,
+        audit_events: Vec::new(),
     }))
     .expect("restart");
     let batch = t2.poll(100, Duration::ZERO).expect("poll aligned");
@@ -1246,6 +1247,7 @@ fn a_new_device_number_after_a_reboot_does_not_resend_the_file() {
         files,
         rotated: Vec::new(),
         paths: None,
+        audit_events: Vec::new(),
     }))
     .expect("restart");
     assert_eq!(bodies(&mut t), ["three"]);
@@ -1941,12 +1943,55 @@ fn any_order_of_writes_rotations_and_restarts_sends_each_line_once() {
     // Most of the time is spent waiting for files that are gone.
     thread::scope(|s| {
         for worker in 0..8 {
-            s.spawn(move || (worker..runs).step_by(8).for_each(rotate_in_any_order));
+            s.spawn(move || {
+                for seed in (worker..runs).step_by(8) {
+                    rotate_in_any_order(seed, Kind::Lines);
+                }
+            });
         }
     });
 }
 
-fn rotate_in_any_order(seed: u64) {
+/// The same for events of several lines. A rotation or the time may part them.
+#[test]
+fn any_order_of_writes_rotations_and_restarts_sends_each_line_of_an_event_once() {
+    let runs: u64 = std::env::var("ROTATION_RUNS").map_or(24, |n| n.parse().expect("a number"));
+    thread::scope(|s| {
+        for worker in 0..8 {
+            s.spawn(move || {
+                for seed in (worker..runs).step_by(8) {
+                    rotate_in_any_order(seed, Kind::Multiline);
+                }
+            });
+        }
+    });
+}
+
+/// The same for the audit log, whose events are several records, mixed with those of others. A
+/// rotation or the time may part them, but each record is sent, and only once.
+#[test]
+fn any_order_of_writes_rotations_and_restarts_sends_each_audit_record_once() {
+    let runs: u64 = std::env::var("ROTATION_RUNS").map_or(24, |n| n.parse().expect("a number"));
+    thread::scope(|s| {
+        for worker in 0..8 {
+            s.spawn(move || {
+                for seed in (worker..runs).step_by(8) {
+                    rotate_in_any_order(seed, Kind::Audit);
+                }
+            });
+        }
+    });
+}
+
+/// What is written in [`rotate_in_any_order`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Lines,
+    Multiline,
+    Audit,
+}
+
+fn rotate_in_any_order(seed: u64, kind: Kind) {
     // xorshift: the same runs every time.
     let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed + 1);
     let mut roll = |n: u64| {
@@ -1955,7 +2000,7 @@ fn rotate_in_any_order(seed: u64) {
         state ^= state << 17;
         state % n
     };
-    let dir = Dir::new(&format!("any-order-{seed}"));
+    let dir = Dir::new(&format!("any-order-{kind:?}-{seed}"));
     let path = dir.0.join("app.log");
     append(&path, "");
     let pattern = if roll(2) == 0 { "app.log" } else { "app.log*" };
@@ -1965,7 +2010,37 @@ fn rotate_in_any_order(seed: u64) {
         StartAt::End
     };
     let slots = [1, 2, 8][usize::try_from(roll(3)).expect("small")];
-    let spec = FileSpec::new(vec![dir.0.join(pattern)], start_at);
+    let mut spec = FileSpec::new(vec![dir.0.join(pattern)], start_at);
+    match kind {
+        Kind::Lines => {}
+        Kind::Multiline => {
+            spec.multiline = Some(MultilineConfig {
+                pattern: "^event".into(),
+                negate: true,
+                match_: agent_config::MultilineMatch::After,
+                max_lines: 500,
+            });
+        }
+        Kind::Audit => spec.format = FileFormat::Auditd,
+    }
+    // Audit events that are not written to their end, and how many of their records are. `records`
+    // are the parts of events that were written, `items` those in what was sent.
+    let mut open: Vec<(u32, u32)> = Vec::new();
+    let mut records = Vec::new();
+    let items = |batch: Batch| -> Vec<String> {
+        let mut out = Vec::new();
+        for event in batch.events {
+            if let Some(body) = event.body {
+                let parts = body.lines().map(|l| l.trim_start_matches("event "));
+                out.extend(parts.map(|l| l.trim().to_owned()));
+                continue;
+            }
+            for record in event.fields["records"].as_array().expect("records") {
+                out.push(record["item"].as_str().expect("item").to_owned());
+            }
+        }
+        out
+    };
     let mut t = frugal(spec.clone(), &CollectorEnv::new(Vec::new(), slots));
     t.start(None).expect("start");
     let mut cp = t.poll(100, Duration::ZERO).expect("poll").checkpoint;
@@ -1978,6 +2053,42 @@ fn rotate_in_any_order(seed: u64) {
     let mut begun = false;
     for _ in 0..40 {
         match roll(8) {
+            0..=2 if kind == Kind::Multiline => {
+                for _ in 0..=roll(9) {
+                    let (serial, n) = open.pop().unwrap_or_default();
+                    let new = n == 0 || roll(3) == 0;
+                    let (serial, n) = if new { (serial + 1, 0) } else { (serial, n) };
+                    let item = format!("{serial}.{n}");
+                    let start = if new { "event " } else { "  " };
+                    append(&path, &format!("{start}{item}\n"));
+                    records.push(item);
+                    open.push((serial, n + 1));
+                }
+                history += "write ";
+            }
+            0..=2 if kind == Kind::Audit => {
+                for _ in 0..=roll(9) {
+                    if open.is_empty() || roll(3) == 0 {
+                        open.push((written, 0));
+                        written += 1;
+                    }
+                    let at = usize::try_from(roll(open.len() as u64)).expect("small");
+                    let (serial, n) = &mut open[at];
+                    if *n == 3 {
+                        append(&path, &format!("type=EOE msg=audit(10.000:{serial}): \n"));
+                        open.remove(at);
+                    } else {
+                        let item = format!("{serial}.{n}");
+                        append(
+                            &path,
+                            &format!("type=PATH msg=audit(10.000:{serial}): item={item}\n"),
+                        );
+                        records.push(item);
+                        *n += 1;
+                    }
+                }
+                history += "write ";
+            }
             0..=2 => {
                 for _ in 0..=roll(6) {
                     append(&path, &format!("line {written}\n"));
@@ -1987,16 +2098,22 @@ fn rotate_in_any_order(seed: u64) {
             }
             3 | 4 if rotated == 0 || (!running && rotated < 3) => {
                 let nth = |n: u32| dir.0.join(format!("app.log.{n}"));
+                // Apart, so that the times of the files differ: Linux may count them in steps of
+                // some milliseconds.
+                thread::sleep(Duration::from_millis(15));
                 // The oldest is deleted, and a new file may get its inode number, as on ext4,
                 // unless the agent has it open. NTFS never does that.
-                let oldest = path_id(&nth(4)).expect("id").map(|(id, _)| id);
+                // An event may wait for seconds for its end, and files are not deleted that soon after
+                // they were written.
+                let keep = if kind == Kind::Lines { 4 } else { 40 };
+                let oldest = path_id(&nth(keep)).expect("id").map(|(id, _)| id);
                 let is_open = running && t.harvesters.iter().any(|h| Some(h.id) == oldest);
                 let freed = dir.0.join("freed");
-                let reused = std::fs::rename(nth(4), &freed).is_ok()
+                let reused = std::fs::rename(nth(keep), &freed).is_ok()
                     && !is_open
                     && roll(3) > 0
                     && cfg!(unix);
-                for n in (1..4).rev() {
+                for n in (1..keep).rev() {
                     let _ = std::fs::rename(nth(n), nth(n + 1));
                 }
                 let create = |new: &Path, text: &str| {
@@ -2036,13 +2153,26 @@ fn rotate_in_any_order(seed: u64) {
                 }
                 for _ in 0..6 {
                     let batch = t.poll(100, Duration::ZERO).expect("poll");
-                    got.extend(batch.events.into_iter().filter_map(|e| e.body));
-                    cp = batch.checkpoint;
+                    cp.clone_from(&batch.checkpoint);
+                    if kind != Kind::Lines {
+                        got.extend(items(batch));
+                    } else {
+                        got.extend(batch.events.into_iter().filter_map(|e| e.body));
+                    }
                 }
                 rotated = 0;
                 begun = std::fs::metadata(&path).expect("metadata").len() > 0;
                 history += "poll ";
                 let mut sorted = got.clone();
+                if kind != Kind::Lines {
+                    sorted.sort();
+                    let twice = sorted.windows(2).find(|w| w[0] == w[1]);
+                    assert_eq!(
+                        twice, None,
+                        "seed {seed}, {pattern}, {slots} slots: {history}"
+                    );
+                    continue;
+                }
                 sorted.sort_by_key(|l| l[5..].parse::<u32>().unwrap_or(u32::MAX));
                 let want: Vec<String> = (0..written).map(|n| format!("line {n}")).collect();
                 assert_eq!(
@@ -2052,6 +2182,27 @@ fn rotate_in_any_order(seed: u64) {
             }
         }
     }
+    if kind == Kind::Lines {
+        return;
+    }
+    if !running {
+        t = frugal(spec, &CollectorEnv::new(Vec::new(), slots));
+        t.start(cp).expect("restart");
+    }
+    // Those that were never finished are sent after a while.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let quiet = Instant::now() + multiline::FLUSH_AFTER * 3 / 2;
+    while Instant::now() < quiet || (got.len() < records.len() && Instant::now() < deadline) {
+        got.extend(items(
+            t.poll(100, Duration::from_millis(100)).expect("poll"),
+        ));
+    }
+    got.sort();
+    records.sort();
+    assert_eq!(
+        got, records,
+        "seed {seed}, {pattern}, {start_at:?}, {slots} slots: {history}"
+    );
 }
 
 /// `start_at = "end"` is for what was there before the rule: a file that is created while the
