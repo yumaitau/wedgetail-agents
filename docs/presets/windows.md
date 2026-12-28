@@ -122,7 +122,8 @@ lists the recommended settings with their Microsoft and ASD sources.
   `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit\ProcessCreationIncludeCmdLine_Enabled`);
 - channels used by enabled rules that do not exist on the host or are disabled (for example
   Task Scheduler history). Once a channel is enabled the agent notices within a few seconds and
-  reads what was logged since.
+  reads what was logged since. One that is switched off while the agent runs, as an attacker may
+  do, is shown as `error` in `status` and in the heartbeat until it is on again.
 
 `status --json` has the same in a `windows` object:
 

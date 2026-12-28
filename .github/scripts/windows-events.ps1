@@ -122,6 +122,23 @@ Start-Sleep -Seconds 20
 $toggled = @(Collected | Where-Object { $_.Contains("$run-toggled") -and $_.Contains('"rule_id":"windows-operational.task-scheduler"') })
 Write-Host "after switching the channel off and on at once: $($toggled.Count) events"
 if (-not $toggled) { throw 'nothing was collected after switching the channel off and on at once' }
+# Left off, it is reported until it is on again.
+function WaitForState($state) {
+    $deadline = (Get-Date).AddSeconds(60)
+    do {
+        Start-Sleep -Seconds 2
+        # It may be replaced while it is read.
+        try { $status = Get-Content "$data\state\status.json" -Raw | ConvertFrom-Json } catch { continue }
+        $rule = $status.collectors | Where-Object { $_.rule_id -eq 'windows-operational.task-scheduler' }
+        if ($rule.state -eq $state) { Write-Host "the rule is $state (last error: $($rule.last_error))"; return $rule }
+    } while ((Get-Date) -lt $deadline)
+    throw "the rule of the channel is $($rule.state), not $state"
+}
+wevtutil sl $tasks /e:false
+$rule = WaitForState 'error'
+if ($rule.last_error -notlike '*was switched off*') { throw "another error: $($rule.last_error)" }
+wevtutil sl $tasks /e:true
+WaitForState 'running' | Out-Null
 $script = @(Find $events $expected[9])
 if ($script.Count -ne 1 -or -not $script[0].Contains("$run-script-start") -or -not $script[0].Contains('"script_block_parts"')) {
     throw "the script did not arrive once, whole and put together from its parts ($($script.Count) events)"

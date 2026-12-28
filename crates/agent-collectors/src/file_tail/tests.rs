@@ -1985,11 +1985,14 @@ fn rotate_in_any_order(seed: u64) {
             3 | 4 if rotated == 0 || (!running && rotated < 3) => {
                 let nth = |n: u32| dir.0.join(format!("app.log.{n}"));
                 // The oldest is deleted, and a new file may get its inode number, as on ext4,
-                // unless the agent has it open.
+                // unless the agent has it open. NTFS never does that.
                 let oldest = path_id(&nth(4)).expect("id").map(|(id, _)| id);
                 let is_open = running && t.harvesters.iter().any(|h| Some(h.id) == oldest);
                 let freed = dir.0.join("freed");
-                let reused = std::fs::rename(nth(4), &freed).is_ok() && !is_open && roll(3) > 0;
+                let reused = std::fs::rename(nth(4), &freed).is_ok()
+                    && !is_open
+                    && roll(3) > 0
+                    && cfg!(unix);
                 for n in (1..4).rev() {
                     let _ = std::fs::rename(nth(n), nth(n + 1));
                 }
