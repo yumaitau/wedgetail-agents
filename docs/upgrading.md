@@ -98,6 +98,11 @@ sudo wedgetail-agent enrol --force < token.txt
 - Your `agent.toml` is not changed, and three of the example rules in the one 0.1.0 came with read
   what the presets read as well: `ssh`, `win-rdp` and `mac-ssh`. If you switched one of them on,
   delete it: its events are sent twice.
+- Two examples in the guides for 0.1.0 left out more than they said. If you copied
+  `site-gatekeeper` or `site-gatekeeper-blocks` for macOS and switched `macos-core.gatekeeper` off,
+  that host reports no XProtect malware detections. `site-windows-logon` lacks 4647 and the Kerberos
+  events. Copy them again from [macOS](presets/macos.md#tuning) and
+  [Windows](presets/windows.md#changing-a-preset).
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), and package changes from dnf 5.
 - Windows 11 is reported as Windows 11, and the addresses in the heartbeat follow the host.
