@@ -835,6 +835,7 @@ fn utmp_rotation_and_resume_preserve_record_alignment() {
             ino: id.1,
             offset: 384 + 100,
             mark: None,
+            modified: None,
         },
     );
     let mut t2 = tail_spec(spec, CollectorEnv::default());
@@ -1756,7 +1757,12 @@ fn lines_left_in_the_copy_of_a_file_truncated_while_stopped_are_read_first() {
             append(&path, "old 3\nold 4\n");
             std::fs::copy(&path, dir.0.join("app.log.1")).expect("copy");
             // Neither an earlier copy nor something else with a like name.
-            append(&dir.0.join("app.log.2"), "older 1\nolder 2\nolder 3\n");
+            let earlier = File::create(dir.0.join("app.log.2")).expect("create");
+            (&earlier)
+                .write_all(b"older 1\nolder 2\nolder 3\n")
+                .expect("write");
+            let yesterday = SystemTime::now() - Duration::from_secs(86_400);
+            earlier.set_modified(yesterday).expect("set time");
             append(&dir.0.join("app.log.gz"), "old 1\nold 2\nnot text\n");
             if pattern.contains('*') {
                 std::fs::remove_file(dir.0.join("app.log.2")).expect("remove");
@@ -1882,6 +1888,48 @@ fn a_copy_that_is_kept_is_followed_from_its_end() {
     assert_eq!(bodies(&mut t), ["added"]);
 }
 
+/// The one that was being read is `.3`, or was deleted since. `.2` and `.1` came and went.
+#[test]
+fn files_that_came_and_went_while_stopped_are_read_in_order() {
+    for (deleted, slots) in [(false, 8), (true, 8), (false, 1), (true, 1)] {
+        let dir = Dir::new("came-and-went");
+        let path = dir.0.join("cron");
+        let nth = |n: u32| dir.0.join(format!("cron.{n}"));
+        append(&nth(1), "read long ago\n");
+        append(&path, "one\n");
+        let spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
+        let cp = read_and_stop(&spec);
+        std::fs::rename(nth(1), nth(4)).expect("rename");
+        append(&path, "two\n");
+        for text in ["three\n", "four\n", "five\n"] {
+            // Apart, so that their times differ.
+            thread::sleep(Duration::from_millis(5));
+            for n in (1..3).rev() {
+                let _ = std::fs::rename(nth(n), nth(n + 1));
+            }
+            std::fs::rename(&path, nth(1)).expect("rename");
+            append(&path, text);
+        }
+        if deleted {
+            std::fs::remove_file(nth(3)).expect("remove");
+        }
+        // Not rotations of it, and one that cannot be read as it is.
+        for other in ["cron.log", "cron2", "cron.1.gz", "cron-apt.1"] {
+            append(&dir.0.join(other), "something else\n");
+        }
+        let mut t = frugal(spec, &CollectorEnv::new(Vec::new(), slots));
+        t.start(Some(cp)).expect("restart");
+        let mut got: Vec<String> = (0..12).flat_map(|_| bodies(&mut t)).collect();
+        let mut want = vec!["two", "three", "four", "five"];
+        want.drain(..usize::from(deleted));
+        if slots == 1 {
+            got.sort();
+            want.sort_unstable();
+        }
+        assert_eq!(got, want, "deleted: {deleted}, {slots} slots");
+    }
+}
+
 /// Writes, both kinds of rotation and restarts in any order: every line is sent, and only once.
 /// `ROTATION_RUNS` sets how many orders are tried.
 #[test]
@@ -1920,8 +1968,8 @@ fn rotate_in_any_order(seed: u64) {
     let mut cp = t.poll(100, Duration::ZERO).expect("poll").checkpoint;
     let mut running = true;
     let (mut written, mut got, mut history) = (0, Vec::new(), String::new());
-    // One rotation at a time may be waiting to be read.
-    let mut rotated = false;
+    // How many rotations are waiting to be read: one at a time, unless the agent is stopped.
+    let mut rotated = 0;
     // Whether anything in the file now at `path` was read: without that, there is nothing to
     // know a copy by, and a plain path leaves it out.
     let mut begun = false;
@@ -1934,7 +1982,7 @@ fn rotate_in_any_order(seed: u64) {
                 }
                 history += "write ";
             }
-            3 | 4 if !rotated => {
+            3 | 4 if rotated == 0 || (!running && rotated < 3) => {
                 let nth = |n: u32| dir.0.join(format!("app.log.{n}"));
                 // The oldest is deleted, and a new file may get its inode number, as on ext4,
                 // unless the agent has it open.
@@ -1954,7 +2002,7 @@ fn rotate_in_any_order(seed: u64) {
                         append(new, text);
                     }
                 };
-                if roll(2) == 0 || (pattern == "app.log" && !begun) {
+                if roll(2) == 0 || (pattern == "app.log" && running && !begun) {
                     std::fs::rename(&path, nth(1)).expect("rename");
                     create(&path, "");
                     history += "rename ";
@@ -1966,7 +2014,7 @@ fn rotate_in_any_order(seed: u64) {
                 if reused {
                     history += "(reused) ";
                 }
-                rotated = true;
+                rotated += 1;
                 begun = false;
             }
             5 if running => {
@@ -1985,7 +2033,7 @@ fn rotate_in_any_order(seed: u64) {
                     got.extend(batch.events.into_iter().filter_map(|e| e.body));
                     cp = batch.checkpoint;
                 }
-                rotated = false;
+                rotated = 0;
                 begun = std::fs::metadata(&path).expect("metadata").len() > 0;
                 history += "poll ";
                 let mut sorted = got.clone();
@@ -2031,4 +2079,28 @@ fn a_file_created_while_stopped_is_read_from_its_start() {
     let mut t = tail_spec(wider, CollectorEnv::default());
     t.start(cp).expect("restart");
     assert!(bodies(&mut t).is_empty());
+}
+
+#[test]
+fn rotations_are_told_from_other_logs_by_their_names() {
+    for name in [
+        "cron.1",
+        "cron-20261228",
+        "cron-20261228-1798412345",
+        "cron.2026-12-28",
+    ] {
+        assert!(is_rotation_of("cron", name), "{name}");
+    }
+    for name in [
+        "cron",
+        "cron.",
+        "cron2",
+        "cron.log",
+        "cron.log.1",
+        "cron-apt.1",
+        "cron.1.gz",
+        "acron.1",
+    ] {
+        assert!(!is_rotation_of("cron", name), "{name}");
+    }
 }

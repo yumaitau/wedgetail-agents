@@ -165,6 +165,10 @@ pub struct FilePosition {
     /// Not there in checkpoints written by 0.1.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<u64>,
+    /// When the file was last changed then, in microseconds: rotated files that are newer were
+    /// not read yet. Not there in checkpoints written by 0.1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
 }
 
 impl FilePosition {
@@ -174,6 +178,7 @@ impl FilePosition {
             ino,
             offset,
             mark: None,
+            modified: None,
         }
     }
 

@@ -86,6 +86,8 @@ sudo wedgetail-agent enrol --force < token.txt
   is left out: `body` is null and `attrs.body_removed` is set.
 - A log file that was truncated, or replaced, while the agent was stopped is read from its start even
   if it has grown past where the agent was up to.
+- If a log was rotated more than once while the agent was stopped, the files in between are read too,
+  unless they are compressed. This starts with the second start of the new version.
 - With logrotate's `copytruncate`, lines written just before the truncation are read from the copy.
   A glob that matches the copy (`app.log*`) no longer sends the whole of it again.
 - A log file that is created while the agent is stopped, such as a new day's, is read from its start.
