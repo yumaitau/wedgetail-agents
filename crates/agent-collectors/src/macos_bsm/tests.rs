@@ -532,7 +532,7 @@ mod os_tests {
         let template = EventTemplate::new("macos-audit.trail", "macos.bsm", None, &BTreeMap::new());
         let new = || {
             BsmTrail::with_paths(template.clone(), preset(), dir.clone(), events.clone())
-                .without_run_interval()
+                .with_run_interval(Duration::ZERO)
         };
         // No checkpoint: starts at the end, so the two existing records are not sent.
         let mut c = new();
@@ -608,7 +608,7 @@ mod os_tests {
         let template = EventTemplate::new("macos-audit.trail", "macos.bsm", None, &BTreeMap::new());
         let new = || {
             BsmTrail::with_paths(template.clone(), preset(), dir.clone(), events.clone())
-                .without_run_interval()
+                .with_run_interval(Duration::ZERO)
         };
         let mut c = new();
         c.start(None).expect("start");
@@ -687,23 +687,22 @@ mod os_tests {
         assert!(runs() <= most, "{} runs, at most {most}", runs());
         assert!(most < 60, "too slow to tell");
 
-        // A backlog is not held up: 300 records, 10 at a time.
+        // A backlog is not held up: 300 records, 10 at a time. Held up, each run but the first would
+        // wait for an hour, which tells however slow the machine is.
+        c = c.with_run_interval(Duration::from_secs(3600));
         let before = started.elapsed();
         for _ in 0..30 {
             append(&trail, &records(2..3).repeat(10));
         }
         let mut got = 0;
-        while got < 300 && started.elapsed() - before < Duration::from_secs(20) {
+        while got < 300 && started.elapsed() - before < Duration::from_secs(120) {
             got += c
                 .poll(10, Duration::from_millis(200))
                 .expect("poll")
                 .events
                 .len();
         }
-        let took = started.elapsed() - before;
         assert_eq!(got, 300);
-        // Held up, 30 runs would take at least 15 seconds.
-        assert!(took < Duration::from_secs(14), "{took:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -721,7 +720,7 @@ mod os_tests {
         let template = EventTemplate::new("macos-audit.trail", "macos.bsm", None, &BTreeMap::new());
         let mut c = BsmTrail::with_paths(template.clone(), preset(), dir.clone(), events.clone())
             .with_praudit(dir.join("missing-praudit"))
-            .without_run_interval();
+            .with_run_interval(Duration::ZERO);
         c.start(None).expect("start");
         append(&first, &records(2..4));
         // praudit cannot be spawned: error returned and the trail offset must not advance.
