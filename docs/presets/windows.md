@@ -25,6 +25,7 @@ Contents:
 | `windows-security` | yes | `Security` |
 | `windows-security-objects` | no (opt-in, noisy) | `Security` |
 | `windows-security-dc` | no (opt-in, for domain controllers) | `Security` |
+| `windows-security-ca` | when a certification authority (Active Directory Certificate Services) is set up | `Security` |
 | `windows-system` | yes | `System` |
 | `windows-powershell` | yes | `Microsoft-Windows-PowerShell/Operational`, `Windows PowerShell` |
 | `windows-powershell-core` | when the channel of PowerShell 7 exists | `PowerShellCore/Operational` |
@@ -37,7 +38,8 @@ Contents:
 
 Detection for `windows-powershell-core`, `windows-openssh`, `windows-sysmon` and `windows-defender` is a registry lookup under
 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels`; it runs when the agent
-starts or reloads, and once a minute, so Sysmon is picked up if it is installed later. The agent never installs or configures Sysmon or Defender.
+starts or reloads, and once a minute, so Sysmon is picked up if it is installed later. For `windows-security-ca` it is the value `Active` under
+`HKLM\SYSTEM\CurrentControlSet\Services\CertSvc\Configuration`. The agent never installs or configures Sysmon or Defender.
 
 ```toml
 [agent]
@@ -161,6 +163,8 @@ without which the events are not written (see the recommended policy).
 | `windows-security.trusts` | 4706, 4707, 4716, 4865, 4866, 4867 | Trusts with other domains and forests created, changed and removed (domain controllers) | Authentication Policy Change |
 | `windows-security.services` | 4610, 4614, 4622, 4697, 4698, 4699, 4700, 4701, 4702 | Services installed (WT-ENDPOINT-013) and scheduled tasks created, deleted, enabled, disabled or updated, with the task XML; authentication, password notification and security packages loaded by LSA (a few at each start of Windows): persistence and password theft | Security System Extension, Other Object Access Events |
 
+| `windows-security.time` | 4616, unless LOCAL SERVICE did it | The clock changed by something other than the Windows Time service, with the program and user: a way to put events at a wrong time. The guest tools of some hypervisors do it too | nothing |
+
 ### windows-security-objects (opt-in)
 
 | Rule id | Event ids | Detection value | Needs |
@@ -173,6 +177,13 @@ without which the events are not written (see the recommended policy).
 | --- | --- | --- | --- |
 | `windows-security-dc.directory` | 4662, 5136, 5137, 5138, 5139, 5141 | Operations on directory objects (DCSync replication rights use, reads of sensitive attributes), directory objects modified (group membership, GPO and ACL changes), created, undeleted, moved and deleted | Directory Service Access, Directory Service Changes, plus SACLs on the directory objects of interest |
 | `windows-security-dc.computers` | 4741, 4742, 4743 | Computer accounts created (by someone who may not usually join computers), changed (delegation, service names; also each computer's password change, every 30 days by default) and deleted | Computer Account Management |
+
+### windows-security-ca (certification authorities)
+
+| Rule id | Event ids | Detection value | Needs |
+| --- | --- | --- | --- |
+| `windows-security-ca.requests` | 4870, 4873, 4874, 4886, 4887, 4888 | Certificates requested, issued, refused and revoked, with who asked, the template and the names asked for: a certificate in the name of someone else lets its holder log in as them (ESC1 and others). Extensions or attributes of a pending request changed | Certification Services, and the [audit filter of the CA](../../presets/windows/recommended-audit-policy.md#windows-security-ca-certification-authorities) |
+| `windows-security-ca.settings` | 4876, 4882, 4883, 4885, 4890, 4891, 4892, 4896, 4897, 4898, 4899, 4900 | The CA backed up (maybe with its private key), an archived key retrieved, its permissions, audit filter, certificate managers or configuration changed, rows deleted from its database, certificate templates loaded or changed | the same |
 
 ### windows-system
 
@@ -387,7 +398,7 @@ event_ids = [4625, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779, 4649, 4
 - In CI, on Windows Server 2022 and 2025 with the MSI installed: a local account that is
   created, added to a group, removed from it, renamed and deleted is collected from Security, and
   so are a failed logon, a program with its command line, a new service, scheduled task, firewall
-  rule and WMI subscription, a BITS transfer, a long script as one event, and a Defender exclusion.
+  rule and WMI subscription, the clock put forward by a second, a BITS transfer, a long script as one event, and a Defender exclusion.
 - On the same runners, by hand (`.github/scripts/windows-e2e.ps1`): the service runs as LocalService in Event Log Readers
   with every default preset collector running, Security included; `status` reports audit
   policy gaps and the 4688 command line setting; events generated for each preset (failed
@@ -395,5 +406,6 @@ event_ids = [4625, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779, 4649, 4
   install, scheduled task, a script block long enough to be split, firewall rule, log clears)
   arrive at a mock ingest endpoint in the WEF shape; and across a service restart events
   written while it was stopped arrive once, with no event sent twice.
-- Not yet tested: Windows Server 2019, Windows 11, domain controllers, Sysmon, and the Athena
+- Not yet tested: Windows Server 2019, Windows 11, domain controllers, certification
+  authorities (the samples follow Microsoft's documentation), Sysmon, and the Athena
   and endpoint rule checks in a real Wedgetail install.

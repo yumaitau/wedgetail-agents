@@ -39,7 +39,7 @@ language. "S" is Success, "F" is Failure.
 | System | Security System Extension | `{0CCE9211-69AE-11D9-BED3-505054503030}` | S | 4610, 4614, 4622, 4697 |
 | Object Access | Other Object Access Events | `{0CCE9227-69AE-11D9-BED3-505054503030}` | S and F | 4698 to 4702 |
 
-1102 (Security log cleared), 1104 (Security log full), 4715, 4719, 4906 and 4912 (audit policy
+1102 (Security log cleared), 1104 (Security log full), 4616 (clock changed), 4715, 4719, 4906 and 4912 (audit policy
 changed) are always written; they need no policy.
 
 4704 and 4705 (user rights assigned and removed) are collected if Windows writes them. Their
@@ -62,6 +62,17 @@ written on domain controllers, so `status` reports the Kerberos subcategories on
 `windows-security-dc` is loaded. 4662, 5136 to 5139 and 5141 also need auditing entries (SACLs) on the
 directory objects you care about, for example the domain root for replication rights
 (DCSync) and AdminSDHolder, privileged groups and Group Policy objects for changes.
+
+### `windows-security-ca` (certification authorities)
+
+| Category | Subcategory | GUID | Setting | Events |
+| --- | --- | --- | --- | --- |
+| Object Access | Certification Services | `{0CCE9221-69AE-11D9-BED3-505054503030}` | S and F | 4870, 4873, 4874, 4876, 4882, 4883, 4885 to 4888, 4890 to 4892, 4896 to 4900 |
+
+The CA also has a filter of its own, which is off by default: `status` does not check it. Switch on what you
+want audited on the *Auditing* tab of the CA's properties (`certsrv.msc`), or all of it with
+`certutil -setreg CA\AuditFilter 127`, and restart its service. With *Start and stop Active Directory
+Certificate Services* a CA with a large database takes longer to start; no rule needs it.
 
 ### `windows-security-objects` (opt-in)
 
@@ -102,6 +113,11 @@ auditpol /get /category:* /r
 - Microsoft, *Audit Policy Recommendations* (baseline and stronger recommendations per
   subcategory):
   https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/plan/security-best-practices/audit-policy-recommendations
+- Microsoft, *Secure, delegate, and audit AD CS administration* (events to monitor on a certification
+  authority and its audit filter):
+  https://learn.microsoft.com/en-us/windows-server/identity/ad-cs/secure-delegate-audit-certification-authority
+- Microsoft, *4616(S): The system time was changed*:
+  https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4616
 - Microsoft, *Command line process auditing*:
   https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/component-updates/command-line-process-auditing
 - Microsoft, *about_Logging_Windows* (script block and module logging):

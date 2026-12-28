@@ -20,7 +20,7 @@ WEB-01,System,File System,{0CCE921D-69AE-11D9-BED3-505054503030},Success and Fai
 WEB-01,System,Registry,{0CCE921E-69AE-11D9-BED3-505054503030},Success and Failure,
 WEB-01,System,Kernel Object,{0CCE921F-69AE-11D9-BED3-505054503030},No Auditing,
 WEB-01,System,SAM,{0CCE9220-69AE-11D9-BED3-505054503030},No Auditing,
-WEB-01,System,Certification Services,{0CCE9221-69AE-11D9-BED3-505054503030},No Auditing,
+WEB-01,System,Certification Services,{0CCE9221-69AE-11D9-BED3-505054503030},Success and Failure,
 WEB-01,System,Application Generated,{0CCE9222-69AE-11D9-BED3-505054503030},No Auditing,
 WEB-01,System,Handle Manipulation,{0CCE9223-69AE-11D9-BED3-505054503030},No Auditing,
 WEB-01,System,File Share,{0CCE9224-69AE-11D9-BED3-505054503030},Success and Failure,

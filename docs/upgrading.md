@@ -154,6 +154,11 @@ sudo wedgetail-agent enrol --force < token.txt
   changes of audit, Kerberos and firewall settings, packages loaded by LSA, and directory objects
   moved, undeleted and deleted. Services that crashed or were killed, scripts, COM objects and packaged
   apps blocked by App Control, and App Control policies loaded.
+- New preset `windows-security-ca`, selected by `"auto"` on a certification authority (Active Directory
+  Certificate Services): certificates requested and issued, and changes of the CA and its templates. It
+  needs an audit policy and the CA's audit filter; see [the recommended
+  policy](../presets/windows/recommended-audit-policy.md).
+- New rule `windows-security.time`: the clock changed by something other than the Windows Time service.
 - New rule `windows-defender.blocked`: what attack surface reduction, controlled folder access and
   network protection blocked.
 - `windows-system.service-stopped` knows the names that Defender and the firewall have on Windows Server

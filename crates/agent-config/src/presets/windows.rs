@@ -32,6 +32,15 @@ pub fn channel_state(channel: &str) -> ChannelState {
     }
 }
 
+/// Whether a certification authority is set up here, not only its role installed: `Active` is the name
+/// of the one in use.
+pub fn has_certification_authority() -> bool {
+    windows_registry::LOCAL_MACHINE
+        .open(r"SYSTEM\CurrentControlSet\Services\CertSvc\Configuration")
+        .and_then(|key| key.get_string("Active"))
+        .is_ok_and(|name| !name.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,5 +61,7 @@ mod tests {
             ChannelState::Missing
         );
         assert_eq!(channel_state("Wedgetail Missing"), ChannelState::Missing);
+        // No machine that builds the agent is one.
+        assert!(!has_certification_authority());
     }
 }

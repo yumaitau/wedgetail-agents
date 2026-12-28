@@ -47,6 +47,7 @@ const SF: Setting = Setting {
 const SECURITY: &[&str] = &["windows-security"];
 const OBJECTS: &[&str] = &["windows-security-objects"];
 const DC: &[&str] = &["windows-security-dc"];
+const CA: &[&str] = &["windows-security-ca"];
 
 /// The subcategories in `presets/windows/recommended-audit-policy.md`.
 pub static RECOMMENDED: &[Recommendation] = &[
@@ -217,6 +218,13 @@ pub static RECOMMENDED: &[Recommendation] = &[
         S,
         DC,
         "4741-4743",
+    ),
+    rec(
+        "{0CCE9221-69AE-11D9-BED3-505054503030}",
+        "Certification Services",
+        SF,
+        CA,
+        "4870, 4873, 4874, 4876, 4882, 4883, 4885-4888, 4890-4892, 4896-4900",
     ),
 ];
 
@@ -561,7 +569,7 @@ mod tests {
         let not_recommended = [4704, 4705];
 
         let mut collected = BTreeSet::new();
-        for preset in [SECURITY, OBJECTS, DC].concat() {
+        for preset in [SECURITY, OBJECTS, DC, CA].concat() {
             let main = format!(
                 "[agent]\nendpoint = \"https://ingest.example.com\"\npresets = [{preset:?}]\n"
             );
@@ -676,6 +684,7 @@ mod tests {
                 "windows-security",
                 "windows-security-objects",
                 "windows-security-dc",
+                "windows-security-ca",
             ]),
         );
         assert_eq!(off_names(&w), Vec::<String>::new());

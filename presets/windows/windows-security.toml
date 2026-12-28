@@ -64,3 +64,11 @@ id = "windows-security.services"
 type = "wineventlog"
 channel = "Security"
 event_ids = [4610, 4614, 4622, 4697, 4698, 4699, 4700, 4701, 4702]
+
+# The clock changed by something other than the Windows Time service, which runs as LOCAL SERVICE: it
+# puts events at a wrong time. Always written, whatever the audit policy is.
+[[rule]]
+id = "windows-security.time"
+type = "wineventlog"
+channel = "Security"
+xpath = "*[System[(EventID=4616)] and EventData[Data[@Name='SubjectUserSid']!='S-1-5-19']]"

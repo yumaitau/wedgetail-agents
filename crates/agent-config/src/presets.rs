@@ -98,6 +98,12 @@ pub static BUILTIN: &[Preset] = &[
         toml: include_str!("../../../presets/windows/windows-security-dc.toml"),
     },
     Preset {
+        id: "windows-security-ca",
+        os: "windows",
+        auto: Auto::Detect(detect::windows_certification_authority),
+        toml: include_str!("../../../presets/windows/windows-security-ca.toml"),
+    },
+    Preset {
         id: "windows-system",
         os: "windows",
         auto: Auto::Default,
@@ -308,6 +314,14 @@ pub fn has_rule_check(rule_id: &str) -> bool {
 /// Detection functions for [`Auto::Detect`] presets. Each one exists on every OS (the registry
 /// is the same everywhere) and returns false off its own OS.
 mod detect {
+    /// Active Directory Certificate Services has a certification authority on this host.
+    pub(super) fn windows_certification_authority() -> bool {
+        #[cfg(windows)]
+        return super::windows::has_certification_authority();
+        #[cfg(not(windows))]
+        false
+    }
+
     /// The channel of PowerShell 7 is registered.
     pub(super) fn windows_powershell_core() -> bool {
         windows_channel("PowerShellCore/Operational")
