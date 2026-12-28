@@ -562,7 +562,7 @@ mod os_tests {
             files,
             rotated: Vec::new(),
             paths: None,
-            audit_sent: Vec::new(),
+            audit_events: Vec::new(),
         }))
         .expect("restart");
         let (ids, checkpoint) = drain(&mut c);

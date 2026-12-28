@@ -203,9 +203,9 @@ pub enum Checkpoint {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paths: Option<u64>,
         /// Events of audit logs that were sent, but part of which is read again from the position
-        /// of their file: its `dev` and `ino`, the event, and where its last record is.
+        /// of their file.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        audit_sent: Vec<(u64, u64, String, u64)>,
+        audit_events: Vec<crate::auditd::Sent>,
     },
     Journald {
         cursor: String,

@@ -105,6 +105,7 @@ sudo wedgetail-agent enrol --force < token.txt
   longer misses its first event after a reboot if the journal is kept in memory.
 - On Linux, a rule that reads the files of auditd, rsyslog or another syslog service is shown as
   `error` while that service is stopped, as nothing would arrive.
+- With `multiline`, the lines of the last event before a `copytruncate` are no longer sent twice.
 - An event of the Linux audit log that was sent just before a restart or reload is no longer sent a
   second time, in part or whole.
 - A long argument of a program in the Linux audit log, such as a script given to `sh -c`, arrives whole

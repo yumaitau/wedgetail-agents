@@ -342,7 +342,7 @@ pub struct FileTail {
     /// Saved positions in files that were already rotated away.
     saved_rotated: Vec<(PathBuf, FilePosition)>,
     /// See [`Checkpoint::File`].
-    saved_sent: Vec<(u64, u64, String, u64)>,
+    saved_sent: Vec<auditd::Sent>,
     /// Whether the rule had the same paths, and read all they match, when `saved` was saved.
     same_paths: bool,
     /// See [`Checkpoint::File`].
@@ -570,8 +570,11 @@ struct Harvester {
     id: FileId,
     /// After the last complete line: the checkpoint offset without multiline.
     offset: u64,
-    /// The latest position asked for, so its mark is only worked out when it has moved.
+    /// The position after all that was read, when it was last asked for. What was in the file before it
+    /// tells whether it is still the same, and where to go on in a copy of it.
     known: Option<FilePosition>,
+    /// Where to resume, if that is not `known` but the start of an event that is not finished.
+    resume_at: Option<FilePosition>,
     /// When the file was last changed, as of the latest look at it.
     modified: Option<SystemTime>,
     /// Where reading was when the file was truncated.
@@ -763,16 +766,23 @@ impl FileTail {
             files,
             rotated,
             paths: self.warned.is_empty().then_some(self.paths_hash),
-            audit_sent: self
-                .harvesters
-                .iter()
-                .filter_map(|h| Some((h.id, h.audit.as_ref()?)))
-                .flat_map(|((dev, ino), a)| {
-                    let sent = a.sent().iter();
-                    sent.map(move |s| (dev, ino, s.stamp.clone(), s.end))
-                })
-                .collect(),
+            audit_events: self.audit_sent(),
         }
+    }
+
+    /// See [`Checkpoint::File`].
+    fn audit_sent(&self) -> Vec<auditd::Sent> {
+        let open = self.harvesters.iter().filter_map(|h| h.audit.as_ref());
+        // Files that wait for a slot may not have been read since the start.
+        let waiting = self.saved_sent.iter().filter(|_| !self.parked.is_empty());
+        let mut all: Vec<_> = open
+            .flat_map(auditd::Assembler::sent)
+            .chain(waiting)
+            .cloned()
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 
     fn excluded(&self, path: &Path) -> bool {
@@ -1273,13 +1283,8 @@ impl FileTail {
         let mut h = Harvester::from_open(file, id, path, offset, slot, assembler);
         match self.format {
             FileFormat::Auditd => {
-                let of_this = self.saved_sent.iter().filter(|s| (s.0, s.1) == h.id);
-                let sent = of_this.map(|(_, _, stamp, end)| auditd::Sent {
-                    stamp: stamp.clone(),
-                    end: *end,
-                });
                 let assembler = auditd::Assembler::new(self.max_line_bytes);
-                h.audit = Some(assembler.with_sent(sent.collect()));
+                h.audit = Some(assembler.with_sent(self.saved_sent.clone()));
             }
             FileFormat::Utmp => h.record_size = Some(self.utmp_layout.utmp_size()),
             FileFormat::Lines | FileFormat::Lastlog => {}
@@ -1697,6 +1702,7 @@ impl Harvester {
             file,
             offset,
             known: None,
+            resume_at: None,
             modified: None,
             rewritten: None,
             read_pos: offset,
@@ -1742,17 +1748,27 @@ impl Harvester {
 
     /// Where to resume.
     fn position(&mut self) -> FilePosition {
+        let read_to = self.position_at(self.offset, self.known);
+        self.known = Some(read_to);
         let offset = self.checkpoint_offset();
-        if let Some(known) = self.known.filter(|k| k.offset == offset) {
-            return known;
+        if offset == self.offset {
+            self.resume_at = None;
+            return read_to;
         }
-        let pos = FilePosition {
-            mark: mark(&self.file, offset),
-            modified: modified_us(&self.file),
-            ..FilePosition::at(self.id, offset)
-        };
-        self.known = Some(pos);
+        let pos = self.position_at(offset, self.resume_at);
+        self.resume_at = Some(pos);
         pos
+    }
+
+    /// `offset` with its mark, which is only worked out if it is not the `latest` one.
+    fn position_at(&self, offset: u64, latest: Option<FilePosition>) -> FilePosition {
+        latest
+            .filter(|pos| pos.offset == offset)
+            .unwrap_or_else(|| FilePosition {
+                mark: mark(&self.file, offset),
+                modified: modified_us(&self.file),
+                ..FilePosition::at(self.id, offset)
+            })
     }
 
     /// Find out how the file is written. `None` if it is too short to tell.
@@ -1968,7 +1984,9 @@ impl Harvester {
             }
             self.file.seek(SeekFrom::Start(0))?;
             self.offset = 0;
+            // What was held has just been sent, so a copy is read from after that.
             self.rewritten = self.known.take().filter(|pos| pos.mark.is_some());
+            self.resume_at = None;
             self.read_pos = 0;
             self.encoding_before = self.encoding.take().or(self.encoding_before);
         }
@@ -2054,9 +2072,9 @@ impl Collector for FileTail {
                 files,
                 rotated,
                 paths,
-                audit_sent,
+                audit_events,
             }) => {
-                self.saved_sent = audit_sent;
+                self.saved_sent = audit_events;
                 (files, rotated, paths == Some(self.paths_hash))
             }
             _ => (BTreeMap::new(), Vec::new(), false),
