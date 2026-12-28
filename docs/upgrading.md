@@ -122,7 +122,7 @@ sudo wedgetail-agent enrol --force < token.txt
   is running` until the service is stopped.
 - A `4xx` reply that is not JSON, such as a proxy's or firewall's error page, no longer makes the
   agent drop the batch. It keeps the events and tries again, and `status` shows the reason.
-- A damaged file in the disk buffer no longer keeps the agent from starting. The log says
+- A damaged file in the disk buffer no longer keeps the agent from starting, or from sending. The log says
   which, and events may be sent twice or, if they were in that file, be lost.
 - **SSH logins to Macs were not collected before.** `sshd` logs them at a level that
   `macos-core.auth` did not ask for. They have a rule of their own now, `macos-core.sshd`, which also
