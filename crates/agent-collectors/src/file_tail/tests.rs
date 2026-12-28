@@ -2098,6 +2098,9 @@ fn rotate_in_any_order(seed: u64, kind: Kind) {
             }
             3 | 4 if rotated == 0 || (!running && rotated < 3) => {
                 let nth = |n: u32| dir.0.join(format!("app.log.{n}"));
+                // Apart, so that the times of the files differ: Linux may count them in steps of
+                // some milliseconds.
+                thread::sleep(Duration::from_millis(15));
                 // The oldest is deleted, and a new file may get its inode number, as on ext4,
                 // unless the agent has it open. NTFS never does that.
                 // An event may wait for seconds for its end, and files are not deleted that soon after
