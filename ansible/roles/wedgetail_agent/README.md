@@ -79,7 +79,8 @@ Remove it (revoke the host in the console first if you purge, which deletes its 
 2. **Configuration.** Writes `/etc/wedgetail-agent/agent.toml` (root:wedgetail-agent, 0640)
    from the variables below, and one `rules.d/<name>.toml` per entry in
    `wedgetail_agent_rules_d`, then runs `wedgetail-agent check-config`. A change reloads the
-   service (SIGHUP; an invalid file is refused by the agent and the running one kept).
+   service (SIGHUP). If the check fails the play does too, and the files are put back as they were, so
+   that the agent also starts again after a reboot.
 3. **Enrolment.** Only when `wedgetail_agent_enrol_token` is set and
    `/var/lib/wedgetail-agent/enrolment.json` does not exist (or
    `wedgetail_agent_enrol_force` is true). Runs `wedgetail-agent enrol --token-stdin` with the
@@ -157,7 +158,7 @@ to `/etc/systemd/system/wedgetail-agent.service.d/`.
 CI runs `ansible-lint` (production profile), and `.github/scripts/ansible-role.sh` on Ubuntu 24.04
 (x86_64 and aarch64). That refuses a package with another checksum or signer, installs the published
 0.1.0 with its checksum and Sigstore signature, upgrades it to the package just built although the old
-configuration is one that this refuses, repeats each with `changed=0`, reloads the agent for a changed setting, and purges it.
+configuration is one that this refuses, repeats each with `changed=0`, reloads the agent for a changed setting, puts the files back after an invalid one, and purges it.
 `.github/scripts/ansible-role-rhel.sh` does the same with the .rpm on RHEL 9, over SSH, without the
 signature. `.github/scripts/ansible-e2e.sh`
 is run by hand, as it needs a server. It runs `tests/test.yml` against an Ubuntu 24.04 host with a locally built

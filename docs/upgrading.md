@@ -172,6 +172,8 @@ sudo wedgetail-agent enrol --force < token.txt
   the agent. The packages recommend `ca-certificates`.
 - The agent writes to the disk at most five times a second, not once or more for each rule that has
   something. A slow disk is no longer kept busy by a trickle of events.
+- The Ansible role puts the files back as they were if the agent refuses the new configuration. They were
+  left there before, and the agent would not have started again.
 - In the agent's own log, further lines of a message are indented and control characters are written as
   escapes.
 - A full batch gets through on a slow link too. It was given up after two minutes before, and sent again
