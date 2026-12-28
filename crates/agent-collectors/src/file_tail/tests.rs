@@ -1681,17 +1681,20 @@ fn a_file_written_anew_while_stopped_is_read_from_its_start_even_if_longer() {
 /// The same while every slot is taken: it is only opened, and so recognised, later.
 #[test]
 fn a_file_written_anew_while_stopped_is_read_from_its_start_once_there_is_a_slot() {
-    let dir = Dir::new("anew-no-slot");
-    let (a, b) = (dir.0.join("a.log"), dir.0.join("b.log"));
-    append(&a, "a\n");
-    append(&b, "old 1\nold 2\n");
-    let spec = FileSpec::new(vec![dir.0.join("*.log")], StartAt::Beginning);
-    let cp = read_and_stop(&spec);
-    rewrite(&b, &(FIVE.join("\n") + "\n"));
-    let mut t = frugal(spec, &CollectorEnv::new(Vec::new(), 1));
-    t.start(Some(cp)).expect("restart");
-    let got: Vec<String> = (0..6).flat_map(|_| bodies(&mut t)).collect();
-    assert_eq!(got, FIVE);
+    // Longer than it was, and as long.
+    for new in [&FIVE[..], &FIVE[..2]] {
+        let dir = Dir::new("anew-no-slot");
+        let (a, b) = (dir.0.join("a.log"), dir.0.join("b.log"));
+        append(&a, "a\n");
+        append(&b, "old 1\nold 2\n");
+        let spec = FileSpec::new(vec![dir.0.join("*.log")], StartAt::Beginning);
+        let cp = read_and_stop(&spec);
+        rewrite(&b, &(new.join("\n") + "\n"));
+        let mut t = frugal(spec, &CollectorEnv::new(Vec::new(), 1));
+        t.start(Some(cp)).expect("restart");
+        let got: Vec<String> = (0..6).flat_map(|_| bodies(&mut t)).collect();
+        assert_eq!(got, new);
+    }
 }
 
 /// A file that was let go, and one that later has its identity.
@@ -1933,17 +1936,35 @@ fn rotate_in_any_order(seed: u64) {
             }
             3 | 4 if !rotated => {
                 let nth = |n: u32| dir.0.join(format!("app.log.{n}"));
+                // The oldest is deleted, and a new file may get its inode number, as on ext4,
+                // unless the agent has it open.
+                let oldest = path_id(&nth(4)).expect("id").map(|(id, _)| id);
+                let is_open = running && t.harvesters.iter().any(|h| Some(h.id) == oldest);
+                let freed = dir.0.join("freed");
+                let reused = std::fs::rename(nth(4), &freed).is_ok() && !is_open && roll(3) > 0;
                 for n in (1..4).rev() {
                     let _ = std::fs::rename(nth(n), nth(n + 1));
                 }
+                let create = |new: &Path, text: &str| {
+                    if reused {
+                        std::fs::rename(&freed, new).expect("reuse");
+                        rewrite(new, text);
+                    } else {
+                        let _ = std::fs::remove_file(&freed);
+                        append(new, text);
+                    }
+                };
                 if roll(2) == 0 || (pattern == "app.log" && !begun) {
                     std::fs::rename(&path, nth(1)).expect("rename");
-                    append(&path, "");
+                    create(&path, "");
                     history += "rename ";
                 } else {
-                    std::fs::copy(&path, nth(1)).expect("copy");
+                    create(&nth(1), &std::fs::read_to_string(&path).expect("read"));
                     rewrite(&path, "");
                     history += "copytruncate ";
+                }
+                if reused {
+                    history += "(reused) ";
                 }
                 rotated = true;
                 begun = false;

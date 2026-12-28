@@ -864,7 +864,7 @@ impl FileTail {
                 }
             }
             let Some(slot) = self.env.open_files.acquire() else {
-                waiting += usize::from(self.wait_for_slot(&path, canonical, id, len));
+                waiting += usize::from(self.wait_for_slot(&path, canonical, &root, id, len));
                 continue;
             };
             let mut file = match open_canonical(&canonical, &root, &self.env.protected) {
@@ -901,13 +901,13 @@ impl FileTail {
                 self.clear_warned(&path);
                 continue;
             }
-            // A file whose place is known is not taken for a copy.
-            let is_new = match self.parked.get(&actual_id) {
-                Some(p) => p.len == 0,
-                None => !self.knows(&path, actual_id),
-            };
             let mut copied = None;
-            if is_new && self.copies_a_followed_file(&path, &file, actual_len) {
+            // A file whose place is known is not taken for a copy.
+            if !self.knows(&path, &file, actual_id, actual_len)
+                && self.copies_a_followed_file(&path, &file, actual_len)
+            {
+                // A deleted file that had the same inode number.
+                self.parked.remove(&actual_id);
                 let since = self.copies.get(&actual_id).copied();
                 let since = since.unwrap_or_else(Instant::now);
                 copies.insert(actual_id, since);
@@ -951,12 +951,26 @@ impl FileTail {
         self.first_scan = false;
     }
 
-    /// Whether a position in this file is known from before.
-    fn knows(&self, path: &Path, id: FileId) -> bool {
+    /// Whether a position in this file is known from before. An inode number is not enough: a new
+    /// file is given that of a deleted one, on ext4 at once. Nor is the start of a file, which
+    /// says nothing about it.
+    fn knows(&self, path: &Path, file: &File, id: FileId, len: u64) -> bool {
         let rotated = self.saved_rotated.iter().map(|(_, pos)| pos);
-        self.retired.positions.contains_key(&id)
-            || self.saved.values().chain(rotated).any(|p| p.id() == id)
-            || (self.first_scan && self.saved.get(path).is_some_and(|p| p.ino == id.1))
+        let at_path = self
+            .saved
+            .get(path)
+            .filter(|p| self.first_scan && p.ino == id.1);
+        self.saved
+            .values()
+            .chain(rotated)
+            .filter(|p| p.id() == id)
+            .chain(self.retired.positions.get(&id))
+            .chain(at_path)
+            .any(|&pos| pos.offset > 0 && pos.offset <= len && holds(file, pos))
+            || self
+                .parked
+                .get(&id)
+                .is_some_and(|p| p.len > 0 && p.continues_in(file, len))
     }
 
     /// Whether `file`, `len` bytes long, is a copy, maybe still being made, of a file that is
@@ -992,7 +1006,14 @@ impl FileTail {
 
     /// Keep the place of a matched file there is no slot for. Returns whether it has something
     /// to read.
-    fn wait_for_slot(&mut self, path: &Path, canonical: PathBuf, id: FileId, len: u64) -> bool {
+    fn wait_for_slot(
+        &mut self,
+        path: &Path,
+        canonical: PathBuf,
+        root: &Path,
+        id: FileId,
+        len: u64,
+    ) -> bool {
         let cap = self.env.open_files.max;
         if !self.parked.contains_key(&id) {
             let Some(slot) = self.env.parked_files.acquire() else {
@@ -1005,7 +1026,14 @@ impl FileTail {
                 );
                 return false;
             };
-            let pos = self.initial_position(path, id, len, None);
+            // Open for a moment, to see whether it is the file it was: by its length alone, a new
+            // one with the same inode number may seem to have nothing new.
+            let file = open_canonical(&canonical, root, &self.env.protected).ok();
+            let file = file.filter(|f| handle_id(f).is_ok_and(|now| now == id));
+            let modified = file
+                .as_ref()
+                .and_then(|f| f.metadata().ok()?.modified().ok());
+            let pos = self.initial_position(path, id, len, file.as_ref());
             self.parked.insert(
                 id,
                 Parked {
@@ -1014,7 +1042,7 @@ impl FileTail {
                     pos,
                     len: pos.offset,
                     tail: Vec::new(),
-                    modified: None,
+                    modified,
                     seen: true,
                     missed: false,
                     waiting_since: None,
@@ -1241,15 +1269,17 @@ impl FileTail {
         starting: bool,
         listings: &mut Listings,
     ) -> Option<(File, FileId, u64)> {
-        let known = |id: FileId| {
-            let followed = self.parked.get(&id).is_some_and(|p| p.len > 0)
-                || self.harvesters.iter().any(|h| h.id == id);
-            self.knows(path, id) || (followed && !starting)
-        };
+        // An open file keeps its inode number.
+        let is_open = |id: FileId| self.harvesters.iter().any(|h| h.id == id);
         self.beside(path, None, listings)
             .iter()
             .filter_map(|p| self.open_beside(p))
-            .filter(|(file, id, len)| *len >= pos.offset && !known(*id) && holds(file, pos))
+            .filter(|(file, id, len)| {
+                *len >= pos.offset
+                    && holds(file, pos)
+                    && (starting || !is_open(*id))
+                    && !self.knows(path, file, *id, *len)
+            })
             .max_by_key(|(file, ..)| file.metadata().and_then(|m| m.modified()).ok())
     }
 
