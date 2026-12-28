@@ -300,7 +300,7 @@ jobs:
           pid=$(systemctl show -p MainPID --value wedgetail-agent)
           sudo dpkg -i dist/*.deb 2>&1 | tee install.log
           grep 'does not accept your configuration' install.log
-          grep 'Bad Id' install.log
+          grep '/etc/wedgetail-agent/agent.toml:1: ' install.log
           test "$(systemctl show -p MainPID --value wedgetail-agent)" = "$pid"
           sudo systemctl stop wedgetail-agent
           sudo dpkg --purge wedgetail-agent
