@@ -23,11 +23,17 @@ if ! { mkdir -p /usr/local/bin && ln -sfn "$BIN" "$LINK"; }; then
     echo "cannot link $LINK; run $BIN instead"
 fi
 
-# (Re)load only once an endpoint is configured; a fresh install waits for configuration.
-launchctl bootout system "$PLIST" 2>/dev/null || true
-if grep -Eq '^[[:space:]]*endpoint[[:space:]]*=' "$CONFIG_DIR/agent.toml"; then
+# (Re)load only once an endpoint is configured; a fresh install waits for configuration. The version
+# that runs goes on if this one would not start.
+if ! grep -Eq '^[[:space:]]*endpoint[[:space:]]*=' "$CONFIG_DIR/agent.toml"; then
+    echo "Set endpoint in $CONFIG_DIR/agent.toml, enrol, then: sudo launchctl bootstrap system $PLIST"
+elif problem=$("$BIN" check-config --config "$CONFIG_DIR/agent.toml" 2>&1); then
+    launchctl bootout system "$PLIST" 2>/dev/null || true
     launchctl bootstrap system "$PLIST"
 else
-    echo "Set endpoint in $CONFIG_DIR/agent.toml, enrol, then: sudo launchctl bootstrap system $PLIST"
+    echo "WARNING: this version of wedgetail-agent does not accept your configuration:"
+    echo "$problem"
+    echo "If a version from before runs, it goes on, but will not start again. Correct this, then:"
+    echo "  sudo launchctl bootout system $PLIST; sudo launchctl bootstrap system $PLIST"
 fi
 exit 0

@@ -24,7 +24,9 @@ enrolled. **Macs have to be enrolled again** (see [macOS](#macos)).
 
 A `state_dir` that is not an absolute path, or has `.` or `..` in it, is no longer accepted. The
 agent does not start with a configuration it refuses: if you set `state_dir`, look at it before you
-upgrade. `wedgetail-agent check-config` names any problem.
+upgrade. `wedgetail-agent check-config` names any problem. On Linux and macOS the package runs it
+first: if it finds one, the old version is left running until you correct it and restart the agent,
+and the output of the installer (on macOS `/var/log/install.log`) says so.
 
 Upgrade one host of each kind first, and look at `wedgetail-agent status`: the agent should be
 `running`, the credential `stored`, and `last sent` recent.
@@ -36,7 +38,7 @@ sudo dpkg -i wedgetail-agent_<v>_<arch>.deb        # Debian, Ubuntu
 sudo dnf install ./wedgetail-agent-<v>.<arch>.rpm  # RHEL, Rocky, Alma
 ```
 
-- The service is restarted if it was running.
+- The service is restarted if it was running and the new version accepts the configuration.
 - The .deb no longer asks about `agent.toml`; the one it ships is
   `/usr/share/wedgetail-agent/agent.toml`. The .rpm leaves the new one next to yours as
   `agent.toml.rpmnew`.

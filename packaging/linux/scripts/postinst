@@ -34,9 +34,18 @@ fi
 
 if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
-    # Restart on upgrade if it was running; a fresh install waits for configuration.
+    # Restart on upgrade if it was running; a fresh install waits for configuration. The version
+    # that runs goes on if this one would not start.
     if systemctl is-active --quiet wedgetail-agent.service; then
-        systemctl restart wedgetail-agent.service || true
+        if problem=$(/usr/bin/wedgetail-agent check-config --config "$CONFIG_DIR/agent.toml" 2>&1); then
+            systemctl restart wedgetail-agent.service || true
+        else
+            echo "WARNING: this version of wedgetail-agent does not accept your configuration:" >&2
+            echo "$problem" >&2
+            echo "The version from before still runs, but will not start again. Correct this, then:" >&2
+            echo "  systemctl restart wedgetail-agent" >&2
+            exit 0
+        fi
     fi
 fi
 

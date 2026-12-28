@@ -296,6 +296,12 @@ jobs:
           sleep 3
           systemctl is-active wedgetail-agent
           sudo journalctl -u wedgetail-agent --no-pager | grep -q 'keeping the running configuration'
+          # An upgrade that would not start with this configuration leaves the running agent alone.
+          pid=$(systemctl show -p MainPID --value wedgetail-agent)
+          sudo dpkg -i dist/*.deb 2>&1 | tee install.log
+          grep 'does not accept your configuration' install.log
+          grep 'Bad Id' install.log
+          test "$(systemctl show -p MainPID --value wedgetail-agent)" = "$pid"
           sudo systemctl stop wedgetail-agent
           sudo dpkg --purge wedgetail-agent
           if id wedgetail-agent 2>/dev/null; then echo "user not removed"; exit 1; fi
@@ -873,6 +879,15 @@ jobs:
           sleep 3
           sudo launchctl print system/au.com.yumait.wedgetail-agent | grep -E 'state = running'
           sudo grep -q 'keeping the running configuration' /Library/Logs/Wedgetail/agent.log
+          # An upgrade that would not start with this configuration leaves the running agent alone.
+          agent_pid() { sudo launchctl print system/au.com.yumait.wedgetail-agent | awk '$1 == "pid" {print $3; exit}'; }
+          pid=$(agent_pid)
+          test -n "$pid"
+          printf 'endpoint = "https://ingest.example.invalid"\n[[rule]]\nid = "Bad Id"\n' \
+            | sudo tee "/Library/Application Support/Wedgetail/agent.toml" >/dev/null
+          sudo installer -pkg dist/wedgetail-agent-universal.pkg -target /
+          test "$(agent_pid)" = "$pid"
+          sudo grep 'does not accept your configuration' /var/log/install.log
           sudo packaging/macos/uninstall.sh --purge
           test ! -e /usr/local/bin/wedgetail-agent -a ! -L /usr/local/bin/wedgetail-agent
           test ! -e "$program"
