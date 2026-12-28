@@ -50,6 +50,8 @@ Wedgetail install over HTTPS. Collect and ship only: no inbound listener, no rem
 section = "admin"
 priority = "optional"
 depends = ""
+# Without the certificate authorities no server is trusted, unless your own is added.
+recommends = "ca-certificates"
 maintainer-scripts = "../../packaging/linux/scripts/"
 # agent.toml is not a conffile: every host edits it, so dpkg would ask about it whenever the one we
 # ship changes, and an unattended upgrade would fail. postinst copies it where there is none.
@@ -79,3 +81,6 @@ assets = [
 [package.metadata.generate-rpm.requires]
 # Static musl binary: only the user tools used by the scriptlets.
 shadow-utils = "*"
+
+[package.metadata.generate-rpm.recommends]
+ca-certificates = "*"

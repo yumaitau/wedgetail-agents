@@ -18,7 +18,7 @@ use crate::credential::{
     CredentialStore, Secret, check_writable, is_host_credential, write_private,
 };
 use crate::host::{self, HostInfo};
-use crate::shipper::http_agent;
+use crate::shipper::{REQUEST_TIMEOUT, http_agent};
 use crate::stop::Stop;
 use crate::telemetry::{AGENT_VERSION, sanitise_text};
 
@@ -186,6 +186,10 @@ impl Client {
         let request = self
             .agent
             .post(format!("{}{path}", self.endpoint))
+            // See `http_agent`.
+            .config()
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .build()
             .header("Authorization", auth.expose())
             .header("Accept", "application/json");
         let result = match json {
