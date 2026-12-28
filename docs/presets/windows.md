@@ -27,13 +27,14 @@ Contents:
 | `windows-security-dc` | no (opt-in, for domain controllers) | `Security` |
 | `windows-system` | yes | `System` |
 | `windows-powershell` | yes | `Microsoft-Windows-PowerShell/Operational`, `Windows PowerShell` |
+| `windows-powershell-core` | when the channel of PowerShell 7 exists | `PowerShellCore/Operational` |
 | `windows-sysmon` | when the Sysmon channel exists | `Microsoft-Windows-Sysmon/Operational` |
 | `windows-defender` | when the Defender channel exists | `Microsoft-Windows-Windows Defender/Operational` |
 | `windows-operational` | yes | Task Scheduler, RDP (RemoteConnectionManager, LocalSessionManager), WMI-Activity, Windows Firewall, BITS |
 | `windows-app-control` | yes | `Microsoft-Windows-AppLocker/*` (4 channels), `Microsoft-Windows-CodeIntegrity/Operational` |
 | `windows-app-control-allowed` | no (opt-in, high volume) | `Microsoft-Windows-AppLocker/*` (4 channels) |
 
-Detection for `windows-sysmon` and `windows-defender` is a registry lookup under
+Detection for `windows-powershell-core`, `windows-sysmon` and `windows-defender` is a registry lookup under
 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels`; it runs when the agent
 starts or reloads, and once a minute, so Sysmon is picked up if it is installed later. The agent never installs or configures Sysmon or Defender.
 
@@ -185,6 +186,12 @@ without which the events are not written (see the recommended policy).
 | --- | --- | --- | --- |
 | `windows-powershell.operational` | 4103, 4104, 4105, 4106 | Module logging (cmdlets and parameters), script block text after de-obfuscation (WT-ENDPOINT-004 to 006: download and execute, AMSI and logging tampering), script block start and stop | "Turn on PowerShell Script Block Logging" (4104; PowerShell also logs suspicious blocks without it), "Turn on Module Logging" (4103), invocation logging (4105/4106) |
 | `windows-powershell.classic` | 400, 600, 800 | Engine started with host application and engine version (PowerShell 2.0 downgrade), providers started, pipeline execution details | nothing (800 needs module logging) |
+
+### windows-powershell-core (when PowerShell 7 is installed)
+
+| Rule id | Event ids | Detection value | Needs |
+| --- | --- | --- | --- |
+| `windows-powershell-core.operational` | 4103, 4104, 4105, 4106 | The same as `windows-powershell.operational`, for `pwsh.exe`, which does not write to the log of Windows PowerShell | The channel registered (`REGISTER_MANIFEST=1` when its MSI is installed, or `RegisterManifest.ps1` in its folder), and the logging policies of PowerShell 7, which are [not those of Windows PowerShell](../../presets/windows/recommended-audit-policy.md#other-settings-the-presets-rely-on) |
 
 ### windows-sysmon (when Sysmon is installed)
 
@@ -356,10 +363,6 @@ type = "wineventlog"
 channel = "Security"
 event_ids = [4625, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779, 4649, 4964]
 ```
-
-PowerShell 7 logs to `PowerShellCore/Operational`; collect it with your own rule
-(`channel = "PowerShellCore/Operational"`, `event_ids = [4103, 4104]`); its script blocks are
-reassembled the same way.
 
 ## What is tested where
 

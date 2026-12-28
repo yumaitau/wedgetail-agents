@@ -934,11 +934,14 @@ sample_rate = 0.000000001
             kills += 1;
         }
         let mut agent = start(kills);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while received.lock().expect("lock").events.len() < written as usize
-            && Instant::now() < deadline
-        {
+        // On a busy machine it takes a while. What is lost stops the count for good.
+        let (mut arrived, mut last) = (0, Instant::now());
+        while arrived < written as usize && last.elapsed() < Duration::from_secs(60) {
             thread::sleep(Duration::from_millis(50));
+            let now = received.lock().expect("lock").events.len();
+            if now > arrived {
+                (arrived, last) = (now, Instant::now());
+            }
         }
         agent.kill().expect("kill");
         agent.wait().expect("wait");

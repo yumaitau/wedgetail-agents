@@ -664,8 +664,8 @@ mod collector {
         }
 
         #[cfg(test)]
-        pub(super) fn without_run_interval(mut self) -> Self {
-            self.run_interval = Duration::ZERO;
+        pub(super) fn with_run_interval(mut self, run_interval: Duration) -> Self {
+            self.run_interval = run_interval;
             self
         }
 

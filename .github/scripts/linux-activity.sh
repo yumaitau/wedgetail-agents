@@ -1,9 +1,14 @@
 #!/bin/bash
-# Edit a crontab, run something from a timer, write to the kernel log, and install and remove a
-# package on this Debian or Ubuntu host, and look for each in the buffer of the agent that runs here
-# with the linux-core preset. For CI.
+# Edit a crontab, run something from a timer, write to the kernel log, install and remove a package,
+# and make a container on this Debian or Ubuntu host with Docker and Podman, and look for each in the
+# buffer of the agent that runs here. For CI: it adds the container preset to the agent's configuration.
 set -euxo pipefail
 token="wt-activity-$RANDOM"
+printf '[agent]\nendpoint = "https://ingest.example.invalid"\npresets = ["auto", "linux-containers"]\n' \
+    | sudo tee /etc/wedgetail-agent/agent.toml
+sudo systemctl reload wedgetail-agent
+sleep 8
+sudo wedgetail-agent status | grep -E 'linux-containers\.podman +running'
 echo "0 0 1 1 * echo $token" | crontab -
 crontab -r
 unit=$(sudo systemd-run --on-active=1 true 2>&1 | grep -oE 'run-[A-Za-z0-9-]+\.timer' | head -n 1)
@@ -15,6 +20,12 @@ sudo systemctl start rsyslog
 sudo systemctl stop syslog.socket rsyslog
 sudo apt-get install -y hello
 sudo apt-get purge -y hello
+sudo systemctl reload docker
+# An image with nothing in it: there is nothing to download, and the container never runs.
+tar -cf - -T /dev/null | sudo podman --events-backend=journald import - "localhost/$token"
+sudo podman --events-backend=journald create --name "$token" "localhost/$token" true
+sudo podman rm "$token"
+sudo podman rmi "localhost/$token"
 python3 - "$token" "$unit" "$(id -un)" <<'PY'
 import json, re, subprocess, sys, time
 token, unit, user = sys.argv[1:]
@@ -36,12 +47,14 @@ wanted = {
     "a package removed, by dpkg": ("linux-core.dpkg", lambda f: (f["action"], f["package"]) in [("remove", "hello"), ("purge", "hello")]),
     "a package installed, by apt": ("linux-core.apt", lambda f: "hello" in f.get("install", "") and "apt-get install -y hello" in f["command_line"]),
     "a package purged, by apt": ("linux-core.apt", lambda f: "hello" in f.get("purge", "") and "apt-get purge -y hello" in f["command_line"]),
+    "Docker reloaded": ("linux-containers.docker", lambda f: "reload" in str(f.get("MESSAGE")).lower()),
+    "a Podman container": ("linux-containers.podman", lambda f: "container create " in str(f.get("MESSAGE")) and token in f["MESSAGE"]),
 }
 started = time.time()
 while True:
     found, bad = {}, []
     for event in events():
-        if not event["rule_id"].startswith("linux-core."):
+        if not event["rule_id"].startswith(("linux-core.", "linux-containers.")):
             continue
         if "parse_error" in event["attrs"]:
             bad.append(event)

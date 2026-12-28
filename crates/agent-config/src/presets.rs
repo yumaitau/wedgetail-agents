@@ -110,6 +110,12 @@ pub static BUILTIN: &[Preset] = &[
         toml: include_str!("../../../presets/windows/windows-powershell.toml"),
     },
     Preset {
+        id: "windows-powershell-core",
+        os: "windows",
+        auto: Auto::Detect(detect::windows_powershell_core),
+        toml: include_str!("../../../presets/windows/windows-powershell-core.toml"),
+    },
+    Preset {
         id: "windows-sysmon",
         os: "windows",
         auto: Auto::Detect(detect::windows_sysmon),
@@ -296,6 +302,11 @@ pub fn has_rule_check(rule_id: &str) -> bool {
 /// Detection functions for [`Auto::Detect`] presets. Each one exists on every OS (the registry
 /// is the same everywhere) and returns false off its own OS.
 mod detect {
+    /// The channel of PowerShell 7 is registered.
+    pub(super) fn windows_powershell_core() -> bool {
+        windows_channel("PowerShellCore/Operational")
+    }
+
     /// The Sysmon channel is registered (Sysmon is installed).
     pub(super) fn windows_sysmon() -> bool {
         windows_channel("Microsoft-Windows-Sysmon/Operational")

@@ -1,0 +1,11 @@
+# Preset windows-powershell-core: PowerShell 7, which has a log of its own. Selected automatically
+# when its channel exists: the installer registers it unless told not to, and RegisterManifest.ps1 in
+# the PowerShell folder does it later. Script block and module logging have policies of their own too;
+# see presets/windows/recommended-audit-policy.md.
+schema_version = 1
+
+[[rule]]
+id = "windows-powershell-core.operational"
+type = "wineventlog"
+channel = "PowerShellCore/Operational"
+event_ids = [4103, 4104, 4105, 4106]

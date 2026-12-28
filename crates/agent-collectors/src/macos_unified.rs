@@ -1005,7 +1005,7 @@ line 3 missed"#
     /// Poll until `want` events, an error or 20 seconds: live events, caught-up ones, the error.
     fn read_all(c: &mut UnifiedLog, want: usize) -> (usize, usize, Option<String>) {
         let (mut live, mut missed) = (0, 0);
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while live + missed < want && Instant::now() < deadline {
             let batch = match c.poll(100, Duration::from_millis(500)) {
                 Ok(batch) => batch,
@@ -1029,7 +1029,8 @@ line 3 missed"#
             r#"dir="${{0%/*}}"
 line() {{ echo '{{"timestamp":"2026-10-21 08:00:00.000000+0000","eventType":"logEvent","machTimestamp":'$1',"eventMessage":"'$2' {pad}"}}'; }}
 if [ "$1" = stream ]; then
-    i=0; while [ $i -lt {lines} ]; do line $i live; i=$((i + 1)); done
+    # Not a loop in the shell, which on a busy machine is slower than the agent reads.
+    awk -v n={lines} -v l="$(line @ live)" 'BEGIN {{ for (i = 0; i < n; i++) {{ s = l; sub(/@/, i, s); print s }} }}'
     touch "$dir/delivered"; exec sleep 60
 fi
 i=0; while [ ! -e "$dir/delivered" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done

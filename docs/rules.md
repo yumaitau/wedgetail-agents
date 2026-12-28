@@ -316,11 +316,11 @@ shape (`System`, `EventData`), and there is no `body`.
 
 ```toml
 [[rule]]
-id = "powershell-7"
+id = "dns-server-audit"
 type = "wineventlog"
-channel = "PowerShellCore/Operational"
-event_ids = [4103, 4104]
-# xpath = "*[System[(EventID=4103 or EventID=4104)]]"
+channel = "Microsoft-Windows-DNSServer/Audit"
+event_ids = [515, 516]
+# xpath = "*[System[(EventID=515 or EventID=516)]]"
 ```
 
 | Field | Type | Default | Valid values and meaning |

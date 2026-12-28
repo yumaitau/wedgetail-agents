@@ -146,6 +146,9 @@ sudo wedgetail-agent enrol --force < token.txt
   network protection blocked.
 - `windows-system.service-stopped` knows the names that Defender and the firewall have on Windows Server
   2016 and 2019.
+- New preset `windows-powershell-core`, selected by `"auto"` where PowerShell 7 has registered its log. If
+  you have a rule of your own for `PowerShellCore/Operational`, as the guide advised, delete it: its
+  events are sent twice.
 - The preset `linux-containers` has new rules for CRI-O, Podman, k3s and RKE2, and reads the API server
   audit logs of the last two.
 - The end of a longer apt run, and entries with a comment, have fields now (`end_date`, `error`,
