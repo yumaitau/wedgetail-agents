@@ -382,8 +382,8 @@ pub struct EventLog {
     unsaved: Option<String>,
     /// The channel was switched off at the latest look.
     was_off: bool,
-    /// It was switched off while the rule was reading it, as someone may do who wants to go
-    /// unseen. One that was off from the start is not a problem: some are off by default.
+    /// It was switched off since the rule first read it, as someone may do who wants to go
+    /// unseen. One that never had an event is not a problem: some are off by default.
     problem: Option<String>,
     next_state_check: Instant,
     /// How often in a row reading stopped at an event Windows could not render.
@@ -406,6 +406,13 @@ impl EventLog {
             unreadable_tries: 0,
         }
     }
+}
+
+/// Say that a channel is switched off, and return it as the rule's problem.
+fn switched_off(rule_id: &str, channel: &str) -> String {
+    let problem = format!("the channel {channel} was switched off: nothing is logged to it");
+    log::warn!("{rule_id}: {problem}");
+    problem
 }
 
 fn win_err(context: &str, e: windows::core::Error) -> CollectorError {
@@ -450,6 +457,9 @@ impl Collector for EventLog {
         // A position in one channel is all that can be checked or made up.
         let one_channel = reads_only(&self.channel, &self.query);
         let record = self.bookmark_xml.as_deref().and_then(bookmark_record_id);
+        if self.was_off && self.problem.is_none() && record.is_some_and(|record| record > 0) {
+            self.problem = Some(switched_off(&self.template.rule_id, &self.channel));
+        }
         let gone = record
             .filter(|&record| one_channel && !Subscription::has_record(&self.channel, record));
         let saved_bookmark = match self.bookmark_xml.as_deref() {
@@ -538,12 +548,7 @@ impl Collector for EventLog {
                     return Ok(Batch::default());
                 }
                 if is_off && !self.was_off {
-                    let problem = format!(
-                        "the channel {} was switched off: nothing is logged to it",
-                        self.channel
-                    );
-                    log::warn!("{}: {problem}", self.template.rule_id);
-                    self.problem = Some(problem);
+                    self.problem = Some(switched_off(&self.template.rule_id, &self.channel));
                 }
                 self.was_off = is_off;
             }

@@ -137,6 +137,12 @@ function WaitForState($state) {
 wevtutil sl $tasks /e:false
 $rule = WaitForState 'error'
 if ($rule.last_error -notlike '*was switched off*') { throw "another error: $($rule.last_error)" }
+# A restart does not hide it.
+Stop-Service WedgetailAgent
+Remove-Item "$data\state\status.json" -Force
+Start-Service WedgetailAgent
+$rule = WaitForState 'error'
+if ($rule.last_error -notlike '*was switched off*') { throw "another error after a restart: $($rule.last_error)" }
 wevtutil sl $tasks /e:true
 WaitForState 'running' | Out-Null
 $script = @(Find $events $expected[9])
