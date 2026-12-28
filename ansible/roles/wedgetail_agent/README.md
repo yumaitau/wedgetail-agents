@@ -157,11 +157,12 @@ to `/etc/systemd/system/wedgetail-agent.service.d/`.
 CI runs `ansible-lint` (production profile), and `.github/scripts/ansible-role.sh` on Ubuntu 24.04
 (x86_64 and aarch64). That refuses a package with another checksum or signer, installs the published
 0.1.0 with its checksum and Sigstore signature, upgrades it to the package just built, repeats each with
-`changed=0`, reloads the agent for a changed setting, and purges it. `.github/scripts/ansible-e2e.sh`
+`changed=0`, reloads the agent for a changed setting, and purges it.
+`.github/scripts/ansible-role-rhel.sh` does the same with the .rpm on RHEL 9, over SSH, without the
+signature. `.github/scripts/ansible-e2e.sh`
 is run by hand, as it needs a server. It runs `tests/test.yml` against an Ubuntu 24.04 host with a locally built
 package: a package with the wrong SHA-256 is refused, then install from a local "release"
 URL, enrolment against the mock ingest endpoint (`.github/scripts/mock-ingest.py`),
 `wedgetail-agent status` and the service checked, two more runs with `changed=0` (release URL and
 controller file), then `state: absent` with purge, twice. Last, the published 0.1.0 is installed
-and enrolled, and upgraded to that package: it stays enrolled and goes on sending. The RHEL (dnf)
-path is not covered by either.
+and enrolled, and upgraded to that package: it stays enrolled and goes on sending.

@@ -398,6 +398,7 @@ jobs:
             exit 1
           }
           docker exec -u ci -w /tmp rhel /scripts/linux-logins.sh journald
+          PATH="$RUNNER_TEMP/ansible/bin:$PATH" .github/scripts/ansible-role-rhel.sh rhel "$RUNNER_TEMP/rpm/new.rpm"
           docker rm -f rhel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
