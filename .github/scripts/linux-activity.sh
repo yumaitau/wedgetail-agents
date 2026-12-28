@@ -7,13 +7,24 @@ token="wt-activity-$RANDOM"
 echo "0 0 1 1 * echo $token" | crontab -
 crontab -r
 unit=$(sudo systemd-run --on-active=1 true 2>&1 | grep -oE 'run-[A-Za-z0-9-]+\.timer' | head -n 1)
-# What a process that crashed looks like.
-echo "$token[1]: segfault at 0 ip 0 sp 0 error 4" | sudo tee /dev/kmsg
+if [ "$(uname -m)" = x86_64 ]; then
+  crash="wtcrash$RANDOM"
+  dir=$(mktemp -d)
+  echo 'int main(void) { *(volatile int *)0 = 1; }' | gcc -x c -o "$dir/$crash" -
+  "$dir/$crash" || true
+  rm -r "$dir"
+  crash="$crash["
+else
+  # The kernel logs no crash by default on ARM. The journal takes what is before the colon for the
+  # name of the program.
+  crash=$token
+  echo "wt: segfault at 0 $crash" | sudo tee /dev/kmsg
+fi
 sudo apt-get install -y hello
 sudo apt-get purge -y hello
-python3 - "$token" "$unit" "$(id -un)" <<'PY'
+python3 - "$crash" "$unit" "$(id -un)" <<'PY'
 import json, subprocess, sys, time
-token, unit, user = sys.argv[1:]
+crash, unit, user = sys.argv[1:]
 def events():
     data = subprocess.run(["sudo", "sh", "-c", "cat /var/lib/wedgetail-agent/buffer/*.seg"], capture_output=True, check=True).stdout.decode("utf-8", "replace")
     decoder, at = json.JSONDecoder(), 0
@@ -26,7 +37,7 @@ def events():
 wanted = {
     "a crontab that was replaced": ("linux-core.cron.journald", lambda f: f"({user}) REPLACE ({user})" in str(f.get("MESSAGE"))),
     "a transient timer": ("linux-core.timers", lambda f: unit in str(f.get("MESSAGE"))),
-    "a crash the kernel logged": ("linux-core.kernel", lambda f: f"{token}[1]: segfault at" in str(f.get("MESSAGE"))),
+    "a crash the kernel logged": ("linux-core.kernel", lambda f: crash in str(f.get("MESSAGE")) and "segfault at " in str(f.get("MESSAGE"))),
     "a package installed, by dpkg": ("linux-core.dpkg", lambda f: (f["action"], f["package"]) == ("install", "hello")),
     "a package removed, by dpkg": ("linux-core.dpkg", lambda f: (f["action"], f["package"]) in [("remove", "hello"), ("purge", "hello")]),
     "a package installed, by apt": ("linux-core.apt", lambda f: "hello" in f.get("install", "") and "apt-get install -y hello" in f["command_line"]),
