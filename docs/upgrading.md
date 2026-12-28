@@ -46,7 +46,8 @@ sudo dnf install ./wedgetail-agent-<v>.<arch>.rpm  # RHEL, Rocky, Alma
 - If you installed the recommended audit rules, copy
   [`presets/linux/audit.rules`](../presets/linux/audit.rules) again and load it (the commands are
   at its top). The old file stops loading at the first rule a host cannot have, for example on a
-  host without `/etc/ssh`, which leaves out the program execution rules at its end.
+  host without `/etc/ssh`, which leaves out the program execution rules at its end. The new one also
+  watches more places that start programs, and the configuration of syslog and of the agent.
 
 ## Windows
 

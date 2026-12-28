@@ -372,8 +372,9 @@ itself.
 - **auditd** with the recommended rule set
   [`presets/linux/audit.rules`](../../presets/linux/audit.rules) (based on the Neo23x0 auditd
   rules and the CIS Benchmarks): program execution, identity and sudoers changes, SSH
-  configuration and `/root/.ssh`, cron and systemd unit changes, kernel module loads,
-  `ptrace`, time changes and mounts. Installing it is your choice and is described at the top
+  configuration and `/root/.ssh`, changes to cron, `at`, systemd units, init scripts, udev rules,
+  shell profiles and library paths, kernel module loads, `ptrace`, time changes, mounts, and changes to
+  the configuration of syslog and of the agent. Installing it is your choice and is described at the top
   of the file. **The execve rules log every program started and can cost several percent of
   CPU on busy hosts**; try it on one host first.
 - **rsyslog** is not needed: the journal variants collect the same authentication and cron
@@ -409,7 +410,7 @@ diff.
 
 CI installs the package on Ubuntu 24.04 (x86_64 and aarch64), loads `audit.rules` there and
 checks that every rule is active, and that a program that was run and a file that was created
-in `/etc/cron.d` arrive through `linux-auditd.audit`.
+in `/etc/cron.d` and `/etc/profile.d` arrive through `linux-auditd.audit`.
 
 On the same hosts it logs in to an `sshd` of its own and is refused once, runs a command with `sudo`,
 and adds and deletes a user, and checks that each arrives once through `linux-core.sshd` and

@@ -144,6 +144,8 @@ jobs:
           sudo /usr/bin/env echo "$token-long$(printf '%020000d' 0)end" >/dev/null
           sudo touch "/etc/cron.d/$token"
           sudo rm "/etc/cron.d/$token"
+          sudo touch "/etc/profile.d/$token"
+          sudo rm "/etc/profile.d/$token"
           sleep 10
           sudo wedgetail-agent status | grep -E 'linux-auditd\.audit +running'
           sudo sh -c 'cat /var/lib/wedgetail-agent/buffer/*.seg' > buffer.bin
@@ -166,7 +168,7 @@ jobs:
                   last = e
           print("audit events with the token, by key:", keys)
           print(json.dumps(last, indent=1))
-          assert keys["exec"] and keys["cron"], "not collected"
+          assert keys["exec"] and keys["cron"] and keys["shell_profiles"], "not collected"
           args = [v for e in events for r in e["fields"].get("records", []) if r["type"] == "EXECVE" for v in r.values()]
           whole = [v for v in args if v == token + "-long" + "0" * 20000 + "end"]
           print("long arguments:", len(whole), "whole, of", sum(v.startswith(token + "-long") for v in args))
