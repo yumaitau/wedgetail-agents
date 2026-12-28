@@ -407,7 +407,7 @@ and adds and deletes a user, and checks that each arrives once through `linux-co
 is checked in a RHEL 9 container with systemd and rsyslog, where only root may read
 `/var/log/secure` and the agent reads the journal, and in an Alpine container with busybox's
 syslogd.
-On Ubuntu it also edits a crontab, starts a transient timer, has the kernel log a crash, and
+On Ubuntu it also edits a crontab, starts a transient timer, writes a crash to the kernel log, and
 installs and removes a package, and checks `linux-core.cron`, `timers`, `kernel`, `dpkg` and `apt`.
 
 ## Not yet measured
