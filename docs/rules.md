@@ -443,7 +443,7 @@ string. Golden-file tests for each parser are in
 | `cef` | `CEF:Version\|Vendor\|Product\|Version\|SignatureID\|Name\|Severity\|Extension`, optionally after a syslog header | `cef_version`, `device_vendor`, `device_product`, `device_version`, `signature_id`, `name`, `severity`, `extensions` (`{"src": "192.0.2.10", ...}`); CEF escapes are undone |
 | `logfmt` | `key=value key2="quoted \"value\"" flag` | one field per key; a bare key is `true` |
 | `regex` | anything the rule's `regex` matches | one field per named capture that took part in the match |
-| `nginx_combined` | nginx `combined` log format | `remote_addr`, `remote_user`, `time_local`, `request`, `method`, `path`, `protocol`, `status`, `body_bytes_sent` (numbers), `http_referer`, `http_user_agent`; extra fields after the user agent are ignored |
+| `nginx_combined` | nginx `combined` log format | `remote_addr`, `remote_user`, `time_local`, `request`, `method`, `path`, `protocol`, `status`, `body_bytes_sent` (numbers), `http_referer`, `http_user_agent`; extra fields after the user agent are ignored. Also reads the `common` format, which ends after the size, and lines that were cut |
 | `apache_combined` | Apache `combined` log format | as `nginx_combined`, plus `ident` |
 
 `logfmt` lines and CEF extensions produce at most 256 fields each.
