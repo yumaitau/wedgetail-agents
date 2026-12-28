@@ -117,7 +117,16 @@ fn damage(rng: &mut Rng, seeds: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Run `target` on damaged `seeds`; a failure shows the input that caused it.
-fn attack(name: &str, seeds: &[Vec<u8>], mut target: impl FnMut(&[u8], &mut Rng)) {
+fn attack(name: &str, seeds: &[Vec<u8>], target: impl FnMut(&[u8], &mut Rng)) {
+    attack_times(CASES, name, seeds, target);
+}
+
+fn attack_times(
+    times: u32,
+    name: &str,
+    seeds: &[Vec<u8>],
+    mut target: impl FnMut(&[u8], &mut Rng),
+) {
     assert!(!seeds.is_empty(), "{name}: no samples");
     let seconds = std::env::var("DAMAGED_INPUT_SECONDS")
         .ok()
@@ -129,7 +138,7 @@ fn attack(name: &str, seeds: &[Vec<u8>], mut target: impl FnMut(&[u8], &mut Rng)
     let started = Instant::now();
     let mut cases = 0;
     let mut slowest = Duration::ZERO;
-    while seconds.map_or(cases < CASES, |s| started.elapsed() < s) {
+    while seconds.map_or(cases < times, |s| started.elapsed() < s) {
         let data = damage(&mut rng, seeds);
         let before = Instant::now();
         let result = catch_unwind(AssertUnwindSafe(|| target(&data, &mut rng)));
@@ -377,6 +386,94 @@ fn windows_events() {
         }
         let _ = wineventlog::bookmark_matches_query(&text, "Security", &text);
         let _ = wineventlog::reads_only("Security", &text);
+    });
+}
+
+/// What a file tail sends of a file must not depend on how the bytes got there: at once, in pieces
+/// that end inside a character, a line end or the byte order mark, or while the agent was started
+/// again in between.
+#[test]
+fn a_file_reads_the_same_however_it_was_written() {
+    use agent_collectors::file_tail::{FileSpec, FileTail};
+    use agent_collectors::{Checkpoint, Collector, CollectorEnv};
+    use agent_config::StartAt;
+
+    let text = "one\r\ntwo two\n\n\r\nna\u{ef}ve \u{1f600} \u{20ac}\r\r\n\u{a0a}\u{d0d} fifth line is longer\nlast\n";
+    let utf16 = |unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
+        let text = format!("\u{feff}{text}");
+        text.encode_utf16().flat_map(unit).collect()
+    };
+    let seeds = [
+        text.as_bytes().to_vec(),
+        format!("\u{feff}{text}").into_bytes(),
+        utf16(u16::to_le_bytes),
+        utf16(u16::to_be_bytes),
+    ];
+    let path = std::env::temp_dir().join(format!("wt-pieces-{}.log", std::process::id()));
+    type Seen = Vec<(Option<String>, bool)>;
+    let read = |pieces: &[&[u8]], restarts: &[bool], max_line_bytes: usize, most: usize| -> Seen {
+        let mut spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
+        spec.max_line_bytes = max_line_bytes;
+        // With a single slot a removed file is let go once it was read, not after a while.
+        let start = |checkpoint: Option<Checkpoint>| {
+            let env = CollectorEnv::new(Vec::new(), 1);
+            let mut tail = FileTail::new(template(), spec.clone(), env).expect("tail");
+            tail.start(checkpoint).expect("start");
+            tail
+        };
+        let mut seen = Seen::new();
+        let mut checkpoint = None;
+        let mut drain = |tail: &mut FileTail, checkpoint: &mut Option<Checkpoint>| {
+            loop {
+                let batch = tail.poll(most, Duration::ZERO).expect("poll");
+                // It may have read nothing but empty lines.
+                let moved = batch.checkpoint.is_some() && batch.checkpoint != *checkpoint;
+                if batch.events.is_empty() && !moved {
+                    break;
+                }
+                if batch.checkpoint.is_some() {
+                    *checkpoint = batch.checkpoint;
+                }
+                let events = batch.events.into_iter();
+                seen.extend(events.map(|e| (e.body, e.attrs.contains_key("truncated"))));
+            }
+        };
+        let _ = std::fs::remove_file(&path);
+        let mut file = std::fs::File::create(&path).expect("create");
+        let mut tail = start(None);
+        for (piece, restart) in pieces.iter().zip(restarts) {
+            file.write_all(piece).expect("write");
+            drain(&mut tail, &mut checkpoint);
+            if *restart {
+                drop(tail);
+                tail = start(checkpoint.clone());
+            }
+        }
+        drop(file);
+        drain(&mut tail, &mut checkpoint);
+        // The last line may have no end.
+        std::fs::remove_file(&path).expect("remove");
+        drain(&mut tail, &mut checkpoint);
+        seen
+    };
+    attack_times(150, "file pieces", &seeds, |data, rng| {
+        let data = &data[..data.len().min(4096)];
+        let max_line_bytes = [16, 64, 64 * 1024][rng.usize(..3)];
+        let mut pieces = Vec::new();
+        let mut rest = data;
+        while !rest.is_empty() {
+            let most = [2, 5, 100, 5000][rng.usize(..4)];
+            let (piece, r) = rest.split_at(rng.usize(1..=most).min(rest.len()));
+            pieces.push(piece);
+            rest = r;
+        }
+        let restarts: Vec<bool> = pieces.iter().map(|_| rng.u32(..8) == 0).collect();
+        let whole = read(&[data], &[false], max_line_bytes, 1000);
+        let in_pieces = read(&pieces, &restarts, max_line_bytes, rng.usize(1..5));
+        assert_eq!(
+            whole, in_pieces,
+            "{max_line_bytes}, {pieces:?}, {restarts:?}"
+        );
     });
 }
 
