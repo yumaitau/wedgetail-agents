@@ -27,6 +27,7 @@ const FILE_TS_US: u64 = 1_792_569_600_000_000;
 const UNIFIED: &[(&str, &str)] = &[
     ("failed-sudo", "macos-core.auth"),
     ("ssh-login", "macos-core.sshd"),
+    ("new-account", "macos-core.accounts"),
     ("screen-sharing", "macos-core.auth"),
     ("login-item", "macos-core.persistence"),
     ("gatekeeper-block", "macos-core.gatekeeper"),
