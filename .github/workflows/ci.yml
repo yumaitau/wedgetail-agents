@@ -295,6 +295,8 @@ jobs:
             rpm -e wedgetail-agent
             test ! -e /usr/bin/wedgetail-agent
           '
+      - name: No line is lost or sent twice when logrotate rotates logs
+        run: .github/scripts/logrotate.sh "target/${{ matrix.target }}/release/wedgetail-agent"
       # No systemd, no package: the static binary, run as root, with busybox's syslogd.
       - name: Logins, sudo and new users are collected (Alpine container)
         run: |
