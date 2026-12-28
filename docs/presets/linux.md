@@ -422,7 +422,9 @@ is checked in a RHEL 9 container with systemd and rsyslog, where only root may r
 `/var/log/secure` and the agent reads the journal, and in an Alpine container with busybox's
 syslogd.
 On Ubuntu it also edits a crontab, starts a transient timer, writes a crash to the kernel log, and
-installs and removes a package, and checks `linux-core.cron`, `timers`, `kernel`, `services`, `dpkg` and `apt`.
+installs and removes a package, and checks `linux-core.cron`, `timers`, `kernel`, `services`, `dpkg` and `apt`. It makes a container with
+Podman and reloads Docker, and checks `linux-containers.podman` and `docker`. The other container
+rules are only tested with samples.
 
 ## Not yet measured
 
