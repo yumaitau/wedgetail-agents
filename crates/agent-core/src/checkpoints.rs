@@ -21,7 +21,7 @@ pub struct CheckpointStore {
 }
 
 impl CheckpointStore {
-    /// Load the store. An unreadable file is logged and treated as empty: collectors then use
+    /// Load the store. An unreadable file or entry is logged and left out: collectors then use
     /// their default start position rather than the agent refusing to start.
     pub fn open(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -37,10 +37,7 @@ impl CheckpointStore {
                     log::warn!("ignoring oversized {FILE} (exceeds {MAX_CHECKPOINTS_BYTES} bytes)");
                     BTreeMap::new()
                 } else {
-                    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                        log::warn!("ignoring unreadable {FILE}: {e}");
-                        BTreeMap::new()
-                    })
+                    parse(&bytes)
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
@@ -81,6 +78,23 @@ impl CheckpointStore {
     }
 }
 
+/// Each entry on its own, so that one that cannot be read costs only its own rule its place.
+fn parse(bytes: &[u8]) -> BTreeMap<String, Checkpoint> {
+    let entries: BTreeMap<String, serde_json::Value> = serde_json::from_slice(bytes)
+        .unwrap_or_else(|e| {
+            log::warn!("ignoring unreadable {FILE}: {e}");
+            BTreeMap::new()
+        });
+    let read = |(rule_id, entry)| match serde_json::from_value(entry) {
+        Ok(checkpoint) => Some((rule_id, checkpoint)),
+        Err(e) => {
+            log::warn!("ignoring the unreadable position of {rule_id} in {FILE}: {e}");
+            None
+        }
+    };
+    entries.into_iter().filter_map(read).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +125,30 @@ mod tests {
             None
         );
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Such as one that a newer version wrote before it was downgraded.
+    #[test]
+    fn an_entry_that_cannot_be_read_does_not_cost_the_others_theirs() {
+        let dir = std::env::temp_dir().join(format!("wt-cp-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join(FILE),
+            r#"{"new": {"kind": "from_the_future", "at": 1}, "odd": 7,
+                "ssh": {"kind": "journald", "cursor": "s=1", "added": true}}"#,
+        )
+        .expect("write");
+        let store = CheckpointStore::open(&dir).expect("open");
+        assert_eq!(store.get("new"), None);
+        assert_eq!(store.get("odd"), None);
+        assert_eq!(
+            store.get("ssh"),
+            Some(Checkpoint::Journald {
+                cursor: "s=1".into()
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
