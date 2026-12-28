@@ -21,6 +21,7 @@ use agent_config::{FileFormat, Rule, RuleKind};
 pub mod auditd;
 mod event;
 pub mod file_tail;
+mod hash;
 pub mod journald;
 pub mod lastlog;
 pub mod lines;

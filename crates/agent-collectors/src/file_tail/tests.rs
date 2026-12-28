@@ -764,15 +764,15 @@ fn vanished_warned_paths_are_pruned_on_scan() {
 #[test]
 fn retired_evicts_oldest_fifo_instead_of_clearing_all() {
     let mut retired = Retired::default();
-    retired.insert((1, 1), 10, 3);
-    retired.insert((1, 2), 20, 3);
-    retired.insert((1, 3), 30, 3);
+    retired.insert(FilePosition::at((1, 1), 10), 3);
+    retired.insert(FilePosition::at((1, 2), 20), 3);
+    retired.insert(FilePosition::at((1, 3), 30), 3);
     // Inserting a 4th entry evicts only the oldest (1, 1) while preserving recent ones.
-    retired.insert((1, 4), 40, 3);
+    retired.insert(FilePosition::at((1, 4), 40), 3);
     assert_eq!(retired.remove(&(1, 1)), None);
-    assert_eq!(retired.remove(&(1, 2)), Some(20));
-    assert_eq!(retired.remove(&(1, 3)), Some(30));
-    assert_eq!(retired.remove(&(1, 4)), Some(40));
+    assert_eq!(retired.remove(&(1, 2)), Some(FilePosition::at((1, 2), 20)));
+    assert_eq!(retired.remove(&(1, 3)), Some(FilePosition::at((1, 3), 30)));
+    assert_eq!(retired.remove(&(1, 4)), Some(FilePosition::at((1, 4), 40)));
 }
 
 #[test]
@@ -834,6 +834,7 @@ fn utmp_rotation_and_resume_preserve_record_alignment() {
             dev: id.0,
             ino: id.1,
             offset: 384 + 100,
+            mark: None,
         },
     );
     let mut t2 = tail_spec(spec, CollectorEnv::default());
@@ -1076,7 +1077,7 @@ fn a_deleted_file_leaves_no_offset_for_a_reused_inode() {
 
     // A new file given the same inode number is a different file: read it all, whether the
     // agent is still running or has restarted since.
-    assert_eq!(t.initial_offset(&path, id, 1000), 0);
+    assert_eq!(t.initial_position(&path, id, 1000, None).offset, 0);
     match batch.checkpoint.expect("checkpoint") {
         Checkpoint::File { files, .. } => assert_eq!(files[&path].offset, 0),
         other => panic!("{other:?}"),
@@ -1632,4 +1633,138 @@ fn utf_16_from_the_end_after_truncation_and_in_long_lines() {
     assert!(bodies(&mut t).is_empty());
     append(&path, "plain\n");
     assert_eq!(bodies(&mut t), ["plain"]);
+}
+
+/// Empties `path` and writes `text`, keeping its identity: copytruncate, or a new file that was
+/// given the inode number of a deleted one.
+fn rewrite(path: &Path, text: &str) {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .expect("open");
+    f.write_all(text.as_bytes()).expect("write");
+}
+
+const FIVE: [&str; 5] = ["new 1", "new 2", "new 3", "new 4", "new 5"];
+
+#[test]
+fn a_file_written_anew_while_stopped_is_read_from_its_start_even_if_longer() {
+    for start_at in [StartAt::Beginning, StartAt::End] {
+        let dir = Dir::new("anew-stopped");
+        let path = dir.0.join("app.log");
+        append(&path, "");
+        let spec = FileSpec::new(vec![path.clone()], start_at);
+        let mut t = tail_spec(spec.clone(), CollectorEnv::default());
+        t.start(None).expect("start");
+        append(&path, "old 1\nold 2\n");
+        let cp = t.poll(100, Duration::ZERO).expect("poll").checkpoint;
+        drop(t);
+        rewrite(&path, &(FIVE.join("\n") + "\n"));
+
+        let mut t = tail_spec(spec.clone(), CollectorEnv::default());
+        t.start(cp).expect("restart");
+        let batch = t.poll(100, Duration::ZERO).expect("poll");
+        let got: Vec<_> = batch.events.into_iter().filter_map(|e| e.body).collect();
+        assert_eq!(got, FIVE, "{start_at:?}");
+
+        // Only added to, it is not read again.
+        append(&path, "new 6\n");
+        let mut t = tail_spec(spec, CollectorEnv::default());
+        t.start(batch.checkpoint).expect("restart");
+        assert_eq!(bodies(&mut t), ["new 6"], "{start_at:?}");
+    }
+}
+
+/// The same while every slot is taken: it is only opened, and so recognised, later.
+#[test]
+fn a_file_written_anew_while_stopped_is_read_from_its_start_once_there_is_a_slot() {
+    let dir = Dir::new("anew-no-slot");
+    let (a, b) = (dir.0.join("a.log"), dir.0.join("b.log"));
+    append(&a, "a\n");
+    append(&b, "old 1\nold 2\n");
+    let spec = FileSpec::new(vec![dir.0.join("*.log")], StartAt::Beginning);
+    let cp = read_and_stop(&spec);
+    rewrite(&b, &(FIVE.join("\n") + "\n"));
+    let mut t = frugal(spec, &CollectorEnv::new(Vec::new(), 1));
+    t.start(Some(cp)).expect("restart");
+    let got: Vec<String> = (0..6).flat_map(|_| bodies(&mut t)).collect();
+    assert_eq!(got, FIVE);
+}
+
+/// A file that was let go, and one that later has its identity.
+#[test]
+fn a_file_let_go_and_written_anew_is_read_from_its_start() {
+    let dir = Dir::new("anew-retired");
+    let (path, away) = (dir.0.join("app.log"), dir.0.join("away"));
+    append(&path, "old 1\nold 2\n");
+    let mut t = tail(&path, StartAt::Beginning);
+    t.start(None).expect("start");
+    assert_eq!(bodies(&mut t), ["old 1", "old 2"]);
+    std::fs::rename(&path, &away).expect("rename");
+    assert!(bodies(&mut t).is_empty());
+    assert!(t.harvesters.is_empty());
+    rewrite(&away, &(FIVE.join("\n") + "\n"));
+    std::fs::rename(&away, &path).expect("rename back");
+    assert_eq!(bodies(&mut t), FIVE);
+}
+
+/// Checkpoints written by 0.1.0 say only how far a file was read.
+#[test]
+fn a_position_without_a_mark_is_resumed() {
+    let dir = Dir::new("no-mark");
+    let path = dir.0.join("app.log");
+    append(&path, "one\ntwo\n");
+    let (dev, ino) = path_id(&path).expect("id").expect("exists").0;
+    let cp = serde_json::json!({
+        "kind": "file",
+        "files": { path.to_str().expect("utf-8"): { "dev": dev, "ino": ino, "offset": 4 } },
+    });
+    let mut t = tail(&path, StartAt::Beginning);
+    t.start(Some(serde_json::from_value(cp).expect("checkpoint")))
+        .expect("start");
+    assert_eq!(bodies(&mut t), ["two"]);
+}
+
+/// logrotate's copytruncate while the agent was stopped: what was written before it is only in
+/// the copy, which is a file never seen before.
+#[test]
+fn lines_left_in_the_copy_of_a_file_truncated_while_stopped_are_read_first() {
+    for (pattern, start_at) in [
+        ("app.log", StartAt::Beginning),
+        ("app.log", StartAt::End),
+        ("app.log*", StartAt::Beginning),
+        ("app.log*", StartAt::End),
+    ] {
+        // Shorter and longer than what was read before.
+        for new in [&FIVE[..1], &FIVE[..]] {
+            let what = format!("{pattern} {start_at:?} {}", new.len());
+            let dir = Dir::new("copytruncate-stopped");
+            let path = dir.0.join("app.log");
+            append(&path, "");
+            let spec = FileSpec::new(vec![dir.0.join(pattern)], start_at);
+            let mut t = tail_spec(spec.clone(), CollectorEnv::default());
+            t.start(None).expect("start");
+            append(&path, "old 1\nold 2\n");
+            let cp = t.poll(100, Duration::ZERO).expect("poll").checkpoint;
+            drop(t);
+            append(&path, "old 3\nold 4\n");
+            std::fs::copy(&path, dir.0.join("app.log.1")).expect("copy");
+            // Neither an earlier copy nor something else with a like name.
+            append(&dir.0.join("app.log.2"), "older 1\nolder 2\nolder 3\n");
+            append(&dir.0.join("app.log.gz"), "old 1\nold 2\nnot text\n");
+            if pattern.contains('*') {
+                std::fs::remove_file(dir.0.join("app.log.2")).expect("remove");
+                std::fs::remove_file(dir.0.join("app.log.gz")).expect("remove");
+            }
+            rewrite(&path, &(new.join("\n") + "\n"));
+
+            let mut t = tail_spec(spec, CollectorEnv::default());
+            t.start(cp).expect("restart");
+            let mut want = vec!["old 3", "old 4"];
+            want.extend(new);
+            assert_eq!(bodies(&mut t), want, "{what}");
+            assert!(bodies(&mut t).is_empty(), "{what}");
+        }
+    }
 }

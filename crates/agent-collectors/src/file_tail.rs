@@ -36,6 +36,7 @@ use agent_config::multiline::{self, Assembled, Assembler, Multiline};
 use agent_config::{FileFormat, MultilineConfig, Rule, StartAt, paths};
 use serde_json::{Map, Value};
 
+use crate::hash::Fnv;
 use crate::open::{open_canonical, open_checked};
 use crate::{
     Batch, Checkpoint, Collector, CollectorError, EventTemplate, FilePosition, MAX_POLL_BYTES,
@@ -269,17 +270,18 @@ fn match_options() -> glob::MatchOptions {
 
 #[derive(Debug, Default)]
 struct Retired {
-    offsets: HashMap<FileId, u64>,
+    positions: HashMap<FileId, FilePosition>,
     order: VecDeque<FileId>,
 }
 
 impl Retired {
-    fn insert(&mut self, id: FileId, offset: u64, cap: usize) {
-        if self.offsets.insert(id, offset).is_none() {
+    fn insert(&mut self, pos: FilePosition, cap: usize) {
+        let id = pos.id();
+        if self.positions.insert(id, pos).is_none() {
             self.order.push_back(id);
-            while self.offsets.len() > cap {
+            while self.positions.len() > cap {
                 if let Some(oldest) = self.order.pop_front() {
-                    self.offsets.remove(&oldest);
+                    self.positions.remove(&oldest);
                 } else {
                     break;
                 }
@@ -287,16 +289,16 @@ impl Retired {
         }
     }
 
-    fn remove(&mut self, id: &FileId) -> Option<u64> {
-        let offset = self.offsets.remove(id)?;
+    fn remove(&mut self, id: &FileId) -> Option<FilePosition> {
+        let known = self.positions.remove(id)?;
         if let Some(pos) = self.order.iter().position(|x| x == id) {
             self.order.remove(pos);
         }
-        Some(offset)
+        Some(known)
     }
 
     fn clear(&mut self) {
-        self.offsets.clear();
+        self.positions.clear();
         self.order.clear();
     }
 }
@@ -322,6 +324,8 @@ pub struct FileTail {
     saved: BTreeMap<PathBuf, FilePosition>,
     /// Saved positions in files that were already rotated away.
     saved_rotated: Vec<(PathBuf, FilePosition)>,
+    /// Saved positions in files that were written anew while the agent was stopped.
+    rewritten: Vec<(PathBuf, FilePosition)>,
     /// Last known positions for plain (non-glob) watched paths so a rotation window or temporary
     /// absence does not erase the path from `checkpoints.json` and cause `start_at = "end"` to
     /// skip a newly created file after a restart.
@@ -346,9 +350,9 @@ struct Parked {
     path: PathBuf,
     /// The file `path` led to, which rotation renames.
     canonical: PathBuf,
-    /// The checkpoint offset.
-    offset: u64,
-    /// The length up to which it has been read: past `offset` if its last line is unfinished.
+    /// The checkpoint position.
+    pos: FilePosition,
+    /// The length up to which it has been read: past `pos` if its last line is unfinished.
     len: u64,
     /// The bytes before `len`; empty if it has not been open.
     tail: Vec<u8>,
@@ -367,17 +371,36 @@ impl Parked {
     /// Whether `file`, now `len` bytes long, has only been added to.
     fn continues_in(&self, file: &File, len: u64) -> bool {
         self.len <= len
+            && holds(file, self.pos)
             && (self.tail.is_empty() || tail(file, self.len).is_ok_and(|now| now == self.tail))
     }
 }
 
-/// The last bytes of `file` before `end`. Moves the file's position.
+/// The last bytes of `file` before `end`. Leaves the file's position as it was.
 fn tail(mut file: &File, end: u64) -> io::Result<Vec<u8>> {
     let from = end.saturating_sub(TAIL_BYTES);
+    let position = file.stream_position()?;
     file.seek(SeekFrom::Start(from))?;
     let mut bytes = Vec::new();
-    file.take(end - from).read_to_end(&mut bytes)?;
+    let read = file.take(end - from).read_to_end(&mut bytes);
+    file.seek(SeekFrom::Start(position))?;
+    if (read? as u64) < end - from {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(bytes)
+}
+
+/// See [`FilePosition::mark`]. `None` at the start of a file, or if it cannot be read.
+fn mark(file: &File, offset: u64) -> Option<u64> {
+    let bytes = tail(file, offset).ok().filter(|b| !b.is_empty())?;
+    let mut hash = Fnv::default();
+    hash.write(&bytes);
+    Some(hash.0)
+}
+
+/// Whether `file` still holds what was read up to `pos`, as far as can be told.
+fn holds(file: &File, pos: FilePosition) -> bool {
+    pos.mark.is_none() || mark(file, pos.offset) == pos.mark
 }
 
 /// One line read from a file, with the offset it starts at.
@@ -484,6 +507,8 @@ struct Harvester {
     id: FileId,
     /// After the last complete line: the checkpoint offset without multiline.
     offset: u64,
+    /// The latest position asked for, so its mark is only worked out when it has moved.
+    known: Option<FilePosition>,
     /// After the last byte consumed (`offset` plus the partial line, including any bytes
     /// discarded from an over-long line).
     read_pos: u64,
@@ -613,6 +638,7 @@ impl FileTail {
             retired: Retired::default(),
             saved: BTreeMap::new(),
             saved_rotated: Vec::new(),
+            rewritten: Vec::new(),
             plain_positions: BTreeMap::new(),
             first_scan: true,
             scan_interval,
@@ -634,29 +660,29 @@ impl FileTail {
             .any(|w| w.glob.is_none() && w.path == path)
     }
 
-    fn checkpoint(&self) -> Checkpoint {
+    fn checkpoint(&mut self) -> Checkpoint {
+        let open: Vec<(bool, PathBuf, FilePosition)> = self
+            .harvesters
+            .iter_mut()
+            .map(|h| (h.seen, h.path.clone(), h.position()))
+            .collect();
+        let parked = self.parked.values();
+        let all: Vec<(bool, PathBuf, FilePosition)> = parked
+            .map(|p| (p.seen, p.path.clone(), p.pos))
+            .chain(open)
+            .collect();
         let mut files = self.plain_positions.clone();
         // Files still matched win when a rotated file shares their path.
         for seen in [false, true] {
-            let parked = self.parked.iter().filter(|(_, p)| p.seen == seen);
-            let open = self.harvesters.iter().filter(|h| h.seen == seen);
-            files.extend(
-                parked
-                    .map(|(&id, p)| (&p.path, id, p.offset))
-                    .chain(open.map(|h| (&h.path, h.id, h.checkpoint_offset())))
-                    .map(|(path, (dev, ino), offset)| {
-                        (path.clone(), FilePosition { dev, ino, offset })
-                    }),
-            );
+            let of_kind = all.iter().filter(|(s, ..)| *s == seen);
+            files.extend(of_kind.map(|(_, path, pos)| (path.clone(), *pos)));
         }
         // A file that is still being finished must not be forgotten for the new one at its path.
-        let parked = self.parked.iter().filter(|(_, p)| !p.seen);
-        let open = self.harvesters.iter().filter(|h| !h.seen);
-        let mut rotated: Vec<(PathBuf, FilePosition)> = parked
-            .map(|(&id, p)| (&p.path, id, p.offset))
-            .chain(open.map(|h| (&h.path, h.id, h.checkpoint_offset())))
-            .filter(|(path, id, _)| files.get(*path).is_some_and(|f| (f.dev, f.ino) != *id))
-            .map(|(path, (dev, ino), offset)| (path.clone(), FilePosition { dev, ino, offset }))
+        let mut rotated: Vec<(PathBuf, FilePosition)> = all
+            .into_iter()
+            .filter(|(seen, ..)| !seen)
+            .map(|(_, path, pos)| (path, pos))
+            .filter(|(path, pos)| files.get(path).is_some_and(|f| f.id() != pos.id()))
             .collect();
         rotated.sort_unstable_by(|(a, x), (b, y)| (a, x.dev, x.ino).cmp(&(b, y.dev, y.ino)));
         Checkpoint::File { files, rotated }
@@ -823,30 +849,23 @@ impl FileTail {
                 self.clear_warned(&path);
                 continue;
             }
-            let offset = match self.parked.get(&actual_id) {
-                Some(p) if p.continues_in(&file, actual_len) => p.offset,
+            let pos = match self.parked.get(&actual_id) {
+                Some(p) if p.continues_in(&file, actual_len) => p.pos,
                 Some(_) => {
                     log::info!("{} was truncated; reading from the start", path.display());
-                    0
+                    FilePosition::at(actual_id, 0)
                 }
-                None => self.initial_offset(&path, actual_id, actual_len),
+                None => self.initial_position(&path, actual_id, actual_len, Some(&file)),
             };
-            if let Err(e) = file.seek(SeekFrom::Start(offset)) {
+            if let Err(e) = file.seek(SeekFrom::Start(pos.offset)) {
                 self.warn_once(&path, &format!("{}: {e}", path.display()));
                 continue;
             }
-            let h = self.harvester(file, actual_id, path.clone(), offset, slot);
+            let h = self.harvester(file, actual_id, path.clone(), pos.offset, slot);
             self.parked.remove(&actual_id);
             self.clear_warned(&path);
             if self.is_plain_watch(&path) {
-                self.plain_positions.insert(
-                    path.clone(),
-                    FilePosition {
-                        dev: actual_id.0,
-                        ino: actual_id.1,
-                        offset,
-                    },
-                );
+                self.plain_positions.insert(path.clone(), pos);
             }
             self.harvesters.push(h);
         }
@@ -874,14 +893,14 @@ impl FileTail {
                 );
                 return false;
             };
-            let offset = self.initial_offset(path, id, len);
+            let pos = self.initial_position(path, id, len, None);
             self.parked.insert(
                 id,
                 Parked {
                     path: path.to_path_buf(),
                     canonical,
-                    offset,
-                    len: offset,
+                    pos,
+                    len: pos.offset,
                     tail: Vec::new(),
                     seen: true,
                     missed: false,
@@ -919,11 +938,7 @@ impl FileTail {
                 Ok(now) => now.is_none_or(|(now, _)| now != id),
                 Err(_) => false,
             })
-            .map(|(&id, p)| {
-                let (dev, ino) = id;
-                let offset = p.offset;
-                (id, FilePosition { dev, ino, offset })
-            })
+            .map(|(&id, p)| (id, p.pos))
             .collect();
         let mut waiting = 0;
         let mut listings = HashMap::new();
@@ -964,7 +979,7 @@ impl FileTail {
             });
             if quiet {
                 self.parked.remove(&id);
-                self.let_go(&path, id, Some(pos.offset));
+                self.let_go(&path, id, Some(pos));
             }
         }
         waiting
@@ -996,13 +1011,13 @@ impl FileTail {
             .harvesters
             .extract_if(.., |h| slots.contains_key(&h.id))
             .collect();
-        for h in idle {
+        for mut h in idle {
             if let Some(slot) = slots.remove(&h.id) {
                 self.parked.insert(
                     h.id,
                     Parked {
                         canonical: h.path.canonicalize().unwrap_or_else(|_| h.path.clone()),
-                        offset: h.offset,
+                        pos: h.position(),
                         len: h.read_pos,
                         tail: tail(&h.file, h.read_pos).unwrap_or_default(),
                         path: h.path,
@@ -1021,9 +1036,9 @@ impl FileTail {
     }
 
     /// Remember where reading a file that is no longer matched ended; `None` if it was deleted.
-    fn let_go(&mut self, path: &Path, id: FileId, offset: Option<u64>) {
-        match offset {
-            Some(offset) => self.retired.insert(id, offset, MAX_RETIRED),
+    fn let_go(&mut self, path: &Path, id: FileId, pos: Option<FilePosition>) {
+        match pos {
+            Some(pos) => self.retired.insert(pos, MAX_RETIRED),
             // A later file with this identity is a new one: read it from the start.
             None => {
                 self.saved.retain(|_, pos| (pos.dev, pos.ino) != id);
@@ -1037,14 +1052,8 @@ impl FileTail {
                 .get(path)
                 .is_none_or(|pos| (pos.dev, pos.ino) == id)
         {
-            self.plain_positions.insert(
-                path.to_path_buf(),
-                FilePosition {
-                    dev: id.0,
-                    ino: id.1,
-                    offset: offset.unwrap_or(0),
-                },
-            );
+            self.plain_positions
+                .insert(path.to_path_buf(), pos.unwrap_or(FilePosition::at(id, 0)));
         }
     }
 
@@ -1092,7 +1101,45 @@ impl FileTail {
         pos: FilePosition,
         listings: &mut Listings,
     ) -> Option<(File, FileId, u64)> {
-        let (dir, name) = (path.parent()?, path.file_name()?.to_string_lossy());
+        self.beside(path, Some(pos.ino), listings)
+            .iter()
+            .find_map(|p| {
+                let (file, id, len) = self.open_beside(p)?;
+                // The device number is not compared: see `initial_position`.
+                let found = id.1 == pos.ino
+                    && len >= pos.offset
+                    && holds(&file, pos)
+                    && !self.harvesters.iter().any(|h| h.id == id);
+                found.then_some((file, id, len))
+            })
+    }
+
+    /// The newest copy of the file that was at `path` when it was read up to `pos`, made before
+    /// that was truncated (copytruncate). It is a file of its own, known by what it holds.
+    fn find_copy(
+        &self,
+        path: &Path,
+        pos: FilePosition,
+        listings: &mut Listings,
+    ) -> Option<(File, FileId, u64)> {
+        let known = |id: FileId| {
+            let rotated = self.saved_rotated.iter().map(|(_, pos)| pos);
+            self.saved.values().chain(rotated).any(|p| p.id() == id)
+        };
+        self.beside(path, None, listings)
+            .iter()
+            .filter_map(|p| self.open_beside(p))
+            .filter(|(file, id, len)| *len >= pos.offset && !known(*id) && holds(file, pos))
+            .max_by_key(|(file, ..)| file.metadata().and_then(|m| m.modified()).ok())
+    }
+
+    /// `path` and the files next to it that are named like it with something added, only those
+    /// that may have the inode number `ino` if there is one.
+    fn beside(&self, path: &Path, ino: Option<u64>, listings: &mut Listings) -> Vec<PathBuf> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Vec::new();
+        };
+        let name = name.to_string_lossy();
         let names = listings.entry(dir.to_path_buf()).or_insert_with(|| {
             std::fs::read_dir(dir)
                 .map(|entries| {
@@ -1107,21 +1154,19 @@ impl FileTail {
         });
         names
             .iter()
-            .filter(|(_, ino)| ino.is_none_or(|ino| ino == pos.ino))
+            .filter(|(_, listed)| ino.is_none() || listed.is_none() || *listed == ino)
             .map(|(n, _)| n)
             .filter(|n| n.starts_with(&*name))
             .filter(|n| !COMPRESSED.iter().any(|c| n.ends_with(c)))
             .map(|n| dir.join(n))
             .filter(|p| !self.excluded(p))
-            .find_map(|p| {
-                let file = open_checked(&p, dir, &self.env.protected).ok()?;
-                let (id, len) = (handle_id(&file).ok()?, file.metadata().ok()?.len());
-                // The device number is not compared: see `initial_offset`.
-                let found = id.1 == pos.ino
-                    && len >= pos.offset
-                    && !self.harvesters.iter().any(|h| h.id == id);
-                found.then_some((file, id, len))
-            })
+            .collect()
+    }
+
+    fn open_beside(&self, path: &Path) -> Option<(File, FileId, u64)> {
+        let file = open_checked(path, path.parent()?, &self.env.protected).ok()?;
+        let (id, len) = (handle_id(&file).ok()?, file.metadata().ok()?.len());
+        Some((file, id, len))
     }
 
     /// Read the rest of a rotated file, and let it go like any other. False if it cannot be read.
@@ -1162,6 +1207,19 @@ impl FileTail {
         }
     }
 
+    /// Read what was written before a file was copied and truncated while the agent was stopped.
+    fn resume_copies(&mut self) {
+        let mut listings = HashMap::new();
+        for (path, pos) in std::mem::take(&mut self.rewritten) {
+            if let Some((file, id, len)) = self.find_copy(&path, pos, &mut listings) {
+                // A glob may match the copy too. Nothing has been read from it yet.
+                self.harvesters.retain(|h| h.id != id);
+                self.parked.remove(&id);
+                self.finish(&path, file, pos, id, len);
+            }
+        }
+    }
+
     /// Resume one saved position. False if its file is not found.
     fn resume_one(&mut self, path: &Path, pos: FilePosition, listings: &mut Listings) -> bool {
         let known =
@@ -1175,17 +1233,22 @@ impl FileTail {
         let Some((file, id, len)) = self.find_rotated(path, pos, listings) else {
             return false;
         };
-        if self.parked.contains_key(&id) {
-            return true;
+        if !self.parked.contains_key(&id) {
+            self.finish(path, file, pos, id, len);
         }
-        let offset = self.align(pos.offset);
+        true
+    }
+
+    /// Read `file`, which was at `path`, from `pos` to its end.
+    fn finish(&mut self, path: &Path, file: File, pos: FilePosition, id: FileId, len: u64) {
+        let pos = self.align(FilePosition::at(id, pos.offset), pos.mark);
         if let Some(slot) = self.env.open_files.acquire() {
             log::info!(
                 "{} was rotated while the agent was stopped; reading the rest of it",
                 path.display()
             );
-            self.resume(file, id, path.to_path_buf(), offset, slot);
-        } else if len > offset
+            self.resume(file, id, path.to_path_buf(), pos.offset, slot);
+        } else if len > pos.offset
             && let Some(slot) = self.env.parked_files.acquire()
         {
             // The next scan looks for a slot.
@@ -1194,8 +1257,8 @@ impl FileTail {
                 Parked {
                     canonical: path.to_path_buf(),
                     path: path.to_path_buf(),
-                    offset,
-                    len: offset,
+                    pos,
+                    len: pos.offset,
                     tail: Vec::new(),
                     seen: false,
                     missed: false,
@@ -1205,47 +1268,63 @@ impl FileTail {
                 },
             );
         }
-        true
     }
 
-    /// Binary records start at a record boundary.
-    fn align(&self, offset: u64) -> u64 {
-        if self.format == FileFormat::Utmp {
-            offset - offset % self.utmp_layout.utmp_size() as u64
-        } else {
-            offset
-        }
+    /// `pos` with its mark, moved back to where a binary record starts.
+    fn align(&self, mut pos: FilePosition, mark: Option<u64>) -> FilePosition {
+        let past = match self.format {
+            FileFormat::Utmp => pos.offset % self.utmp_layout.utmp_size() as u64,
+            _ => 0,
+        };
+        pos.offset -= past;
+        pos.mark = mark.filter(|_| past == 0);
+        pos
     }
 
-    fn initial_offset(&mut self, path: &Path, id: FileId, len: u64) -> u64 {
+    /// Where to start reading a file that is not followed yet. `file` is `None` if it cannot be
+    /// opened now; what it holds is then checked when it is.
+    fn initial_position(
+        &mut self,
+        path: &Path,
+        id: FileId,
+        len: u64,
+        file: Option<&File>,
+    ) -> FilePosition {
+        let start = FilePosition::at(id, 0);
         let retired = self.retired.remove(&id);
-        let resume = |offset: u64| if offset <= len { self.align(offset) } else { 0 };
-        if let Some(offset) = retired {
-            return resume(offset);
-        }
         let rotated = self.saved_rotated.iter().map(|(_, pos)| pos);
-        if let Some(pos) = self
-            .saved
-            .values()
-            .chain(rotated)
-            .find(|p| (p.dev, p.ino) == id)
-        {
-            return resume(pos.offset);
-        }
-        if let Some(pos) = self.saved.get(path) {
+        let known = retired
+            .or_else(|| {
+                let mut saved = self.saved.values().chain(rotated);
+                saved.find(|p| p.id() == id).copied()
+            })
             // The same inode number at the same path is the same file: device numbers can
             // change when the host reboots (btrfs, LVM, several NVMe disks).
-            if self.first_scan && pos.ino == id.1 {
-                return resume(pos.offset);
+            .or_else(|| {
+                let at_path = self.saved.get(path).copied();
+                at_path.filter(|p| self.first_scan && p.ino == id.1)
+            });
+        if let Some(pos) = known {
+            // A shorter file, or one with something else before the offset, was written anew,
+            // or is a new one with the inode number of one that was deleted.
+            if pos.offset > len || file.is_some_and(|f| !holds(f, pos)) {
+                log::info!(
+                    "{} was written anew; reading from the start",
+                    path.display()
+                );
+                if self.first_scan && pos.mark.is_some() {
+                    self.rewritten.push((path.to_path_buf(), pos));
+                }
+                return start;
             }
-            // A different file: rotated while the agent was stopped.
-            return 0;
+            return self.align(FilePosition::at(id, pos.offset), pos.mark);
         }
-        match (self.first_scan, self.start_at) {
-            (true, StartAt::End) => self.align(len),
-            // New since the agent started, or start_at = "beginning".
-            _ => 0,
+        // A different file at a path read before was rotated while the agent was stopped.
+        if self.first_scan && self.start_at == StartAt::End && !self.saved.contains_key(path) {
+            return self.align(FilePosition::at(id, len), None);
         }
+        // New since the agent started, or start_at = "beginning".
+        start
     }
 
     fn to_events(
@@ -1320,6 +1399,7 @@ impl Harvester {
             id,
             file,
             offset,
+            known: None,
             read_pos: offset,
             partial: Vec::new(),
             partial_truncated: false,
@@ -1359,6 +1439,20 @@ impl Harvester {
                     .and_then(auditd::Assembler::pending_start)
             })
             .unwrap_or(self.offset)
+    }
+
+    /// Where to resume.
+    fn position(&mut self) -> FilePosition {
+        let offset = self.checkpoint_offset();
+        if let Some(known) = self.known.filter(|k| k.offset == offset) {
+            return known;
+        }
+        let pos = FilePosition {
+            mark: mark(&self.file, offset),
+            ..FilePosition::at(self.id, offset)
+        };
+        self.known = Some(pos);
+        pos
     }
 
     /// Find out how the file is written. `None` if it is too short to tell.
@@ -1564,6 +1658,7 @@ impl Harvester {
             }
             self.file.seek(SeekFrom::Start(0))?;
             self.offset = 0;
+            self.known = None;
             self.read_pos = 0;
             self.encoding_before = self.encoding.take().or(self.encoding_before);
         }
@@ -1658,8 +1753,10 @@ impl Collector for FileTail {
         self.warned.clear();
         self.warned_overflow = false;
         self.unreadable = None;
+        self.rewritten.clear();
         self.first_scan = true;
         self.scan();
+        self.resume_copies();
         self.resume_rotated();
         self.next_scan = Instant::now() + self.scan_interval;
         Ok(())
@@ -1743,12 +1840,12 @@ impl Collector for FileTail {
                 }
             }
             let closed: Vec<Harvester> = self.harvesters.extract_if(.., |h| h.closed).collect();
-            for h in closed {
+            for mut h in closed {
                 if !h.failed {
                     log::info!("{} was rotated or removed; done with it", h.path.display());
                 }
-                let offset = (!is_deleted(&h.file)).then(|| h.checkpoint_offset());
-                self.let_go(&h.path, h.id, offset);
+                let pos = (!is_deleted(&h.file)).then(|| h.position());
+                self.let_go(&h.path, h.id, pos);
             }
             self.park_idle();
             if self.harvesters.is_empty() {

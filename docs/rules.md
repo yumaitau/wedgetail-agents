@@ -225,17 +225,23 @@ max_line_bytes = 65536
 | `regex` | string | none | Required with, and only allowed with, `parser = "regex"`. At most 4,096 characters, at least one named capture (`(?P<name>...)`); named captures become fields. |
 | `max_line_bytes` | integer | `65536` | 256 to 1,048,576. Longer lines (and multiline events) are cut and marked `attrs.truncated = true`. |
 
-Globs are expanded again every 5 seconds, so new files are picked up. Rotated files are
-followed by identity (inode or Windows file index), not name: a file matched under two names
-is read once, a renamed file is drained before it is let go, and a glob that also matches
-rotated names (`app.log*`) does not read the same lines twice. On Linux and macOS a rotated
-file stays open until it has had no new lines for 30 seconds, because a daemon keeps writing
-to it until logrotate tells it to reopen its log; at the `max_open_files` cap it is let go as
-soon as it is drained. Lines left in a file that was rotated while the agent was stopped are
-read too, as long as it is next to the new one, not compressed, and named like it with
-something added (`app.log.1`, `app.log-20261227`). A rule that names a plain path does not read a
-file that was both created and rotated while the agent was stopped; with a glob (`app.log*`) it
-does. Exclude compressed rotations (`*.gz`)
+Globs are expanded again every 5 seconds, so new files are picked up. Rotated files are followed
+by identity (inode or Windows file index), not name: a file matched under two names is read
+once, a renamed file is drained before it is let go, and a glob that also matches rotated names
+(`app.log*`) does not read the same lines twice. On Linux and macOS a rotated file stays open
+until it has had no new lines for 30 seconds, because a daemon keeps writing to it until
+logrotate tells it to reopen its log; at the `max_open_files` cap it is let go as soon as it is
+drained. Lines left in a file that was rotated while the agent was stopped are read too, as long
+as it is next to the new one, not compressed, and named like it with something added
+(`app.log.1`, `app.log-20261227`).
+
+If the file was copied and truncated instead (copytruncate), the lines left in the copy are
+read, then the file from its start. The agent notices this by a hash of the last 64 bytes it
+read, kept with the position in the checkpoint, so it also notices a new file that was given the
+inode number of a deleted one.
+
+A rule that names a plain path does not read a file that was both created and rotated while the
+agent was stopped; with a glob (`app.log*`) it does. Exclude compressed rotations (`*.gz`)
 anyway: they are not text.
 
 ### `format`

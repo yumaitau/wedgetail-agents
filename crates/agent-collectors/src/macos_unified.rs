@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 
 use agent_config::LogLevel;
 
+use crate::hash::Fnv;
 use crate::{Checkpoint, MAX_LINE_BYTES, time};
 
 /// Window before the newest event in which hashes are kept for de-duplication.
@@ -128,27 +129,6 @@ fn cut(s: &str) -> String {
         end -= 1;
     }
     s[..end].to_owned()
-}
-
-/// FNV-1a: stable across processes, unlike the standard library's randomised hasher.
-struct Fnv(u64);
-
-impl Default for Fnv {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Fnv {
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-        }
-        // Field separator so ("ab","c") and ("a","bc") differ.
-        self.0 ^= 0xff;
-        self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-    }
 }
 
 /// Tracks what has been sent so overlapping reads do not send an event twice.
