@@ -33,6 +33,8 @@ pub const MAX_CATCH_UP_US: u64 = 24 * 3600 * 1_000_000;
 pub const IDLE_CHECKPOINT: Duration = Duration::from_secs(300);
 /// How far behind the present an idle checkpoint stays, for events still on their way.
 const IDLE_LAG_US: u64 = 30_000_000;
+/// How far ahead of the clock events may be. Any further, and the clock was set back.
+const CLOCK_SLACK_US: u64 = 60_000_000;
 /// Cap on remembered hashes, so a burst during catch-up cannot grow memory without bound.
 const MAX_SEEN: usize = 50_000;
 /// Cap on hashes saved in a checkpoint.
@@ -139,6 +141,8 @@ pub struct Dedupe {
     /// Events older than this are dropped while catching up (they were sent before).
     resume_from_us: u64,
     seen: HashMap<u64, u64>,
+    /// What a catch-up finds with a later time was logged, and sent, before the clock was set back.
+    set_back_to_us: Option<u64>,
     /// While a catch-up read is in progress, nothing is pruned.
     pub catching_up: bool,
 }
@@ -170,6 +174,20 @@ impl Dedupe {
         d
     }
 
+    /// If the clock was set back, go on from `now_us`: a catch-up from the time it had before would find
+    /// nothing until that comes. Returns whether it was.
+    pub fn follow_clock(&mut self, now_us: u64) -> bool {
+        let latest = now_us.saturating_add(CLOCK_SLACK_US);
+        if self.watermark_us <= latest {
+            return false;
+        }
+        self.watermark_us = now_us;
+        self.resume_from_us = now_us.saturating_sub(OVERLAP_US);
+        self.seen.retain(|_, ts| *ts <= latest);
+        self.set_back_to_us = Some(now_us);
+        true
+    }
+
     /// Where a catch-up read should start, at most [`MAX_CATCH_UP_US`] ago, or `None` without
     /// a checkpoint.
     pub fn catch_up_from(&self, now_us: u64) -> Option<u64> {
@@ -192,7 +210,11 @@ impl Dedupe {
         if self.seen.contains_key(&entry.hash) {
             return false;
         }
-        if from_catch_up && entry.ts_us < self.resume_from_us {
+        let before_set_back = |now_us: u64| entry.ts_us > now_us.saturating_add(CLOCK_SLACK_US);
+        if from_catch_up
+            && (entry.ts_us < self.resume_from_us
+                || self.set_back_to_us.is_some_and(before_set_back))
+        {
             return false;
         }
         self.watermark_us = self.watermark_us.max(entry.ts_us);
@@ -419,6 +441,12 @@ mod collector {
             self.fell_behind = false;
             self.dedupe = Dedupe::from_checkpoint(checkpoint.as_ref());
             self.started_us = time::now_us();
+            if self.dedupe.follow_clock(self.started_us) {
+                log::warn!(
+                    "{}: the clock was set back; events from while the agent was stopped may be missing",
+                    self.template.rule_id
+                );
+            }
             self.next_idle_checkpoint = Instant::now() + IDLE_CHECKPOINT;
             // Stream first so nothing falls between the end of the catch-up and the stream.
             self.stream = Some(LineProcess::spawn(self.command(&[
@@ -584,6 +612,9 @@ mod collector {
                     .advance_while_idle(time::now_us(), self.started_us);
                 self.next_idle_checkpoint = Instant::now() + IDLE_CHECKPOINT;
             }
+            if !self.dedupe.catching_up {
+                self.dedupe.follow_clock(time::now_us());
+            }
             let first = std::mem::take(&mut self.first_checkpoint);
             let checkpoint =
                 (first || idle || !events.is_empty()).then(|| self.dedupe.checkpoint());
@@ -631,6 +662,42 @@ mod tests {
             restarted.catch_up_from(start + DAY_US + 60_000_000),
             Some(start + DAY_US - IDLE_LAG_US - OVERLAP_US)
         );
+    }
+
+    /// Until the time the clock had before, a restart would not look for what it missed.
+    #[test]
+    fn a_clock_that_was_set_back_does_not_stop_catching_up() {
+        let now = 1_792_569_600_000_000;
+        let entry = |hash: u64, ts_us: u64| UnifiedEntry {
+            ts_us,
+            hash,
+            fields: Map::new(),
+        };
+        let mut d = Dedupe::starting_at(now);
+        assert!(d.accept(&entry(1, now + DAY_US), false));
+        // A clock that is only adjusted is not one that was set back.
+        assert!(!d.follow_clock(now + DAY_US - 1_000_000));
+        // While running: the next checkpoint is right again.
+        let ahead = d.checkpoint();
+        assert!(d.follow_clock(now));
+        assert!(d.accept(&entry(2, now + 1_000_000), false));
+        let mut restarted = Dedupe::from_checkpoint(Some(&d.checkpoint()));
+        assert!(!restarted.follow_clock(now + 3_600_000_000));
+        assert_eq!(
+            restarted.catch_up_from(now + 3_600_000_000),
+            Some(now + 1_000_000 - OVERLAP_US)
+        );
+        // While stopped.
+        let mut restarted = Dedupe::from_checkpoint(Some(&ahead));
+        assert!(restarted.follow_clock(now));
+        restarted.catching_up = true;
+        assert_eq!(restarted.catch_up_from(now), Some(now - OVERLAP_US));
+        assert!(
+            !restarted.accept(&entry(1, now + DAY_US), true),
+            "sent before"
+        );
+        assert!(restarted.accept(&entry(3, now + 2_000_000), true));
+        assert_eq!(restarted.watermark_us, now + 2_000_000);
     }
 
     #[test]
