@@ -227,6 +227,10 @@ pub static RULE_CHECKS: &[RuleCheck] = &[
         check: linux::checks::journal,
     },
     RuleCheck {
+        rule_id: "linux-core.services",
+        check: linux::checks::journal,
+    },
+    RuleCheck {
         rule_id: "linux-core.dpkg",
         check: linux::checks::dpkg,
     },
@@ -270,6 +274,11 @@ pub fn rule_check_passes(rule_id: &str) -> bool {
         .iter()
         .filter(|c| c.rule_id == rule_id)
         .all(|c| (c.check)())
+}
+
+/// Whether the host decides if `rule_id` runs.
+pub fn has_rule_check(rule_id: &str) -> bool {
+    RULE_CHECKS.iter().any(|c| c.rule_id == rule_id)
 }
 
 /// Detection functions for [`Auto::Detect`] presets. Each one exists on every OS (the registry

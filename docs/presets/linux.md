@@ -6,7 +6,7 @@ files ([`presets/linux/`](../../presets/linux)) compiled into the agent, using t
 
 | Preset | Selected by `presets = ["auto"]` | What it collects |
 | --- | --- | --- |
-| `linux-core` | always | authentication (sshd, sudo, su, PAM, logind, polkit, account changes), security-relevant kernel messages, cron and systemd timers, firewall services, package managers, login records |
+| `linux-core` | always | authentication (sshd, sudo, su, PAM, logind, polkit, account changes), security-relevant kernel messages, cron and systemd timers, firewall services, security services that are stopped, package managers, login records |
 | `linux-auditd` | when auditd is running (its pid file names a live `auditd`) or `/var/log/audit/audit.log` can be opened | the audit log, records merged per event |
 | `linux-containers` | only when named: `presets = ["auto", "linux-containers"]` | Docker, containerd and kubelet journals, Kubernetes API server audit log |
 
@@ -43,7 +43,8 @@ distribution's file, `<id>.journald` the systemd journal, and `<id>.messages` bu
 `/var/log/messages` (Alpine). When the configuration is loaded (at start and on every reload)
 the agent reads `/etc/os-release` (`ID`, `ID_LIKE`) and checks which files exist, and
 switches on exactly one variant per source, so a message is never sent twice. The others are
-listed as disabled by `check-config`. A file counts only when the agent's account can open
+listed as disabled by `check-config`, and where they were is forgotten: a variant that is switched on
+again later starts with new messages. A file counts only when the agent's account can open
 it, so the service falls back to the journal for a file it may not read. `sudo
 wedgetail-agent check-config` runs as root and can therefore show the file variant where the
 service uses the journal.
@@ -103,6 +104,7 @@ manager is installed (`/var/lib/dpkg/status`, `/var/log/apt`, `/usr/bin/dnf`, `y
 | `linux-core.cron.messages` | file | `/var/log/messages`, `cron.*` lines | `linux.cron` | busybox regex | no journal |
 | `linux-core.timers` | journald | systemd (`_PID=1`) messages about `.timer` units and transient `run-*.service`/`.timer` units (`systemd-run`, with the names of systemd 257 as well) | `linux.cron` | journal fields | journal |
 | `linux-core.firewall` | journald | units `firewalld.service`, `ufw.service` (packet LOG lines are kernel messages) | `journald` | journal fields | journal |
+| `linux-core.services` | journald | systemd (`_PID=1`) messages that a security service started, stopped, failed or was killed: firewalls, auditd, syslog, AppArmor, fail2ban, CrowdSec, ClamAV, several EDR agents and `wedgetail-agent` | `journald` | journal fields | journal |
 | `linux-core.dpkg` | file | `/var/log/dpkg.log`: install, upgrade, remove, purge | `linux.package` | regex | dpkg installed |
 | `linux-core.apt` | file | `/var/log/apt/history.log`, one event per `Start-Date` ... `End-Date` entry | `linux.package` | multiline + regex | apt installed |
 | `linux-core.dnf` | file | `/var/log/dnf.rpm.log` (dnf 4: RHEL 8/9, Amazon Linux 2023): Installed, Upgrade(d), Downgrade(d), Erase, Reinstall(ed), Obsolete(d) | `linux.package` | regex | dnf installed |
@@ -416,7 +418,7 @@ is checked in a RHEL 9 container with systemd and rsyslog, where only root may r
 `/var/log/secure` and the agent reads the journal, and in an Alpine container with busybox's
 syslogd.
 On Ubuntu it also edits a crontab, starts a transient timer, writes a crash to the kernel log, and
-installs and removes a package, and checks `linux-core.cron`, `timers`, `kernel`, `dpkg` and `apt`.
+installs and removes a package, and checks `linux-core.cron`, `timers`, `kernel`, `services`, `dpkg` and `apt`.
 
 ## Not yet measured
 

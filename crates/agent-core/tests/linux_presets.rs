@@ -52,6 +52,7 @@ const CASES: &[(&str, Option<Files>)] = &[
     ("linux-core.cron.messages", Some(MESSAGES)),
     ("linux-core.timers", None),
     ("linux-core.firewall", None),
+    ("linux-core.services", None),
     (
         "linux-core.dpkg",
         Some(&[("dpkg.log", "/var/log/dpkg.log")]),
@@ -142,8 +143,9 @@ fn journal_events(rule: &Rule) -> Vec<RawEvent> {
     let template = EventTemplate::from_rule(rule);
     let text = std::fs::read_to_string(fixtures().join("journal.json")).expect("journal.json");
     text.lines()
+        // Not every field that `journalctl` matches on is sent.
+        .filter(|line| journal_matches(rule, &serde_json::from_str(line).expect("json")))
         .map(|line| journald::parse_line(line.as_bytes()).expect("journal entry"))
-        .filter(|entry| journal_matches(rule, &entry.fields))
         .map(|entry| template.event(entry.ts_us, None, entry.fields))
         .collect()
 }

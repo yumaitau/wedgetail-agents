@@ -10,10 +10,13 @@ unit=$(sudo systemd-run --on-active=1 true 2>&1 | grep -oE 'run-[A-Za-z0-9-]+\.t
 # As the kernel would. A program that really crashes is not logged on every runner. The journal takes
 # what is before the colon for the name of the program.
 echo "wt: segfault at 0 $token" | sudo tee /dev/kmsg
+# Stopped, as by someone who wants to go unseen. Nothing reads its files here.
+sudo systemctl start rsyslog
+sudo systemctl stop syslog.socket rsyslog
 sudo apt-get install -y hello
 sudo apt-get purge -y hello
 python3 - "$token" "$unit" "$(id -un)" <<'PY'
-import json, subprocess, sys, time
+import json, re, subprocess, sys, time
 token, unit, user = sys.argv[1:]
 def events():
     data = subprocess.run(["sudo", "sh", "-c", "cat /var/lib/wedgetail-agent/buffer/*.seg"], capture_output=True, check=True).stdout.decode("utf-8", "replace")
@@ -28,6 +31,7 @@ wanted = {
     "a crontab that was replaced": ("linux-core.cron.journald", lambda f: f"({user}) REPLACE ({user})" in str(f.get("MESSAGE"))),
     "a transient timer": ("linux-core.timers", lambda f: unit in str(f.get("MESSAGE"))),
     "a crash the kernel logged": ("linux-core.kernel", lambda f: f"segfault at 0 {token}" in str(f.get("MESSAGE"))),
+    "a security service that was stopped": ("linux-core.services", lambda f: re.match(r"Stopped (rsyslog|System Logging)", str(f.get("MESSAGE")))),
     "a package installed, by dpkg": ("linux-core.dpkg", lambda f: (f["action"], f["package"]) == ("install", "hello")),
     "a package removed, by dpkg": ("linux-core.dpkg", lambda f: (f["action"], f["package"]) in [("remove", "hello"), ("purge", "hello")]),
     "a package installed, by apt": ("linux-core.apt", lambda f: "hello" in f.get("install", "") and "apt-get install -y hello" in f["command_line"]),
