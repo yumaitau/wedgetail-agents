@@ -8,6 +8,8 @@ echo "0 0 1 1 * echo $token" | crontab -
 crontab -r
 unit=$(sudo systemd-run --on-active=1 true 2>&1 | grep -oE 'run-[A-Za-z0-9-]+\.timer' | head -n 1)
 if [ "$(uname -m)" = x86_64 ]; then
+  sysctl debug.exception-trace kernel.printk
+  sudo sysctl -w debug.exception-trace=1
   crash="wtcrash$RANDOM"
   dir=$(mktemp -d)
   echo 'int main(void) { *(volatile int *)0 = 1; }' | gcc -x c -o "$dir/$crash" -
@@ -60,6 +62,10 @@ while True:
         break
     time.sleep(2)
 print(f"after {time.time() - started:.0f} s:", found)
+if "a crash the kernel logged" in missing:
+    for command in ["dmesg", "journalctl -k -o json --no-pager"]:
+        lines = subprocess.run(["sudo", *command.split()], capture_output=True).stdout.decode("utf-8", "replace").splitlines()
+        print(command, len(lines), [line for line in lines if crash in line][:2])
 assert not bad, bad[:3]
 assert not missing, missing
 PY
