@@ -1,0 +1,42 @@
+# Preset windows-application: what Windows and SQL Server write to the Application log. Any program can
+# write there, so the rules name the source or an event id that only one program uses. So can any user,
+# under any name and as often as they like: hence the limits, which leave room in the disk buffer for the
+# events of other rules while nothing can be sent. What is over them is counted in the heartbeat.
+
+schema_version = 1
+
+# Windows Installer: a package opened, with its path or address (1040), a product installed (1033) or
+# removed (1034), an update to one installed (1036) or removed (1037). Not 1035, a product configured:
+# a query of Win32_Product writes one for every product there is.
+[[rule]]
+id = "windows-application.software"
+type = "wineventlog"
+channel = "Application"
+xpath = "*[System[Provider[@Name='MsiInstaller'] and ((EventID=1033) or (EventID=1034) or (EventID=1036) or (EventID=1037) or (EventID=1040))]]"
+rate_limit = { events_per_second = 1, burst = 500 }
+
+# A program crashed: an exploit that failed, or a security product that was made to.
+[[rule]]
+id = "windows-application.crashes"
+type = "wineventlog"
+channel = "Application"
+xpath = "*[System[Provider[@Name='Application Error'] and (EventID=1000)]]"
+rate_limit = { events_per_second = 1, burst = 100 }
+
+# SQL Server: a setting changed, such as xp_cmdshell, which runs programs on the server. The source is
+# MSSQLSERVER or, for a named instance, MSSQL$ and its name.
+[[rule]]
+id = "windows-application.sql-server"
+type = "wineventlog"
+channel = "Application"
+event_ids = [15457]
+rate_limit = { events_per_second = 1, burst = 100 }
+
+# SQL Server: a login refused (18456), and the use of a feature that is switched off (15281). A rule of
+# its own, as whoever guesses passwords writes many.
+[[rule]]
+id = "windows-application.sql-server-refused"
+type = "wineventlog"
+channel = "Application"
+event_ids = [15281, 18456]
+rate_limit = { events_per_second = 5, burst = 1000 }

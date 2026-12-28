@@ -110,6 +110,12 @@ pub static BUILTIN: &[Preset] = &[
         toml: include_str!("../../../presets/windows/windows-system.toml"),
     },
     Preset {
+        id: "windows-application",
+        os: "windows",
+        auto: Auto::Default,
+        toml: include_str!("../../../presets/windows/windows-application.toml"),
+    },
+    Preset {
         id: "windows-powershell",
         os: "windows",
         auto: Auto::Default,

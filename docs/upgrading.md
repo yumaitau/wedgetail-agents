@@ -161,6 +161,8 @@ sudo wedgetail-agent enrol --force < token.txt
   Certificate Services): certificates requested and issued, and changes of the CA and its templates. It
   needs an audit policy and the CA's audit filter; see [the recommended
   policy](../presets/windows/recommended-audit-policy.md).
+- New preset `windows-application`: Windows Installer packages installed and removed, programs that
+  crashed, and from SQL Server failed logins and changed settings.
 - New rule `windows-security.time`: the clock changed by something other than the Windows Time service.
 - New rule `windows-defender.blocked`: what attack surface reduction, controlled folder access and
   network protection blocked.
