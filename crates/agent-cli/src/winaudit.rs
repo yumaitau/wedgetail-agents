@@ -83,14 +83,14 @@ pub static RECOMMENDED: &[Recommendation] = &[
         "Special Logon",
         S,
         SECURITY,
-        "4672",
+        "4672, 4964",
     ),
     rec(
         "{0CCE921C-69AE-11D9-BED3-505054503030}",
         "Other Logon/Logoff Events",
         SF,
         SECURITY,
-        "4778, 4779",
+        "4649, 4778, 4779",
     ),
     rec(
         "{0CCE922B-69AE-11D9-BED3-505054503030}",
@@ -111,14 +111,14 @@ pub static RECOMMENDED: &[Recommendation] = &[
         "User Account Management",
         SF,
         SECURITY,
-        "4720, 4722-4726, 4738, 4740, 4767, 4781",
+        "4720, 4722-4726, 4738, 4740, 4765-4767, 4781, 4794",
     ),
     rec(
         "{0CCE9237-69AE-11D9-BED3-505054503030}",
         "Security Group Management",
         S,
         SECURITY,
-        "4728, 4729, 4732, 4733, 4756, 4757",
+        "4727-4735, 4737, 4754-4758, 4764",
     ),
     rec(
         "{0CCE922F-69AE-11D9-BED3-505054503030}",
@@ -132,21 +132,21 @@ pub static RECOMMENDED: &[Recommendation] = &[
         "Authentication Policy Change",
         S,
         SECURITY,
-        "4739",
+        "4706, 4707, 4713, 4716-4718, 4739, 4865-4867",
     ),
     rec(
         "{0CCE9232-69AE-11D9-BED3-505054503030}",
         "MPSSVC Rule-Level Policy Change",
         SF,
         SECURITY,
-        "4946, 4947, 4948",
+        "4946-4950",
     ),
     rec(
         "{0CCE9211-69AE-11D9-BED3-505054503030}",
         "Security System Extension",
         S,
         SECURITY,
-        "4697",
+        "4610, 4614, 4622, 4697",
     ),
     rec(
         "{0CCE9227-69AE-11D9-BED3-505054503030}",
@@ -209,7 +209,14 @@ pub static RECOMMENDED: &[Recommendation] = &[
         "Directory Service Changes",
         S,
         DC,
-        "5136, 5137",
+        "5136-5139, 5141",
+    ),
+    rec(
+        "{0CCE9236-69AE-11D9-BED3-505054503030}",
+        "Computer Account Management",
+        S,
+        DC,
+        "4741-4743",
     ),
 ];
 
@@ -487,6 +494,8 @@ pub fn format_report(w: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     fn fixture(name: &str) -> String {
@@ -521,6 +530,83 @@ mod tests {
         guids.sort_unstable();
         guids.dedup();
         assert_eq!(guids.len(), RECOMMENDED.len());
+    }
+
+    /// The event ids in a text such as `4720, 4722-4726` or `4720, 4722 to 4726`.
+    fn event_ids(text: &str) -> BTreeSet<u32> {
+        text.replace(" to ", "-")
+            .split(", ")
+            .flat_map(|part| {
+                let (first, last) = part.split_once('-').unwrap_or((part, part));
+                let id = |s: &str| s.trim().parse::<u32>().expect(text);
+                id(first)..=id(last)
+            })
+            .collect()
+    }
+
+    /// The presets, the subcategories `status` checks and the recommended audit policy page
+    /// name the same events.
+    #[test]
+    fn presets_recommendations_and_page_agree() {
+        let read = |name: &str| {
+            let path = format!(
+                "{}/../../presets/windows/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+        };
+        // Written whatever the audit policy is, and by a subcategory that is too noisy to
+        // recommend.
+        let always = [1102, 1104, 4715, 4719, 4906, 4912];
+        let not_recommended = [4704, 4705];
+
+        let mut collected = BTreeSet::new();
+        for preset in [SECURITY, OBJECTS, DC].concat() {
+            let main = format!(
+                "[agent]\nendpoint = \"https://ingest.example.com\"\npresets = [{preset:?}]\n"
+            );
+            let config = agent_config::AgentConfig::from_sources(
+                std::path::Path::new("agent.toml"),
+                &main,
+                &[],
+                agent_config::presets::BUILTIN,
+                "windows",
+                None,
+            )
+            .expect(preset);
+            collected.extend(
+                config
+                    .rules
+                    .iter()
+                    .flat_map(|r| r.event_ids.iter().copied()),
+            );
+        }
+        let mut explained: BTreeSet<u32> = always.into_iter().chain(not_recommended).collect();
+        for r in RECOMMENDED {
+            explained.extend(event_ids(r.events));
+        }
+        assert_eq!(collected, explained);
+
+        let page = read("recommended-audit-policy.md");
+        let rows: BTreeMap<&str, Vec<&str>> = page
+            .lines()
+            .map(|l| l.split('|').map(str::trim).collect::<Vec<_>>())
+            .filter(|cells| cells.len() == 7 && is_guid(cells[3].trim_matches('`')))
+            .map(|cells| (cells[3].trim_matches('`'), cells))
+            .collect();
+        assert_eq!(rows.len(), RECOMMENDED.len());
+        for r in RECOMMENDED {
+            let cells = rows.get(r.guid).unwrap_or_else(|| panic!("{}", r.name));
+            assert_eq!(cells[2], r.name);
+            let setting = match cells[4] {
+                "S" => S,
+                "F" => F,
+                "S and F" => SF,
+                other => panic!("{}: {other}", r.name),
+            };
+            assert_eq!(setting, r.setting, "{}", r.name);
+            assert_eq!(event_ids(cells[5]), event_ids(r.events), "{}", r.name);
+        }
     }
 
     /// Real `auditpol /get /category:* /r` output from a GitHub Windows Server 2022 runner

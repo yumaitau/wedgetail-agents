@@ -594,6 +594,10 @@ jobs:
           Remove-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
           Rename-LocalUser -Name $user -NewName "r$user"
           Remove-LocalUser -Name "r$user"
+          $group = "g$user"
+          $groupSid = (New-LocalGroup -Name $group).SID.Value
+          Set-LocalGroup -Name $group -Description 'changed'
+          Remove-LocalGroup -Name $group
           function Collected($dir) {
             foreach ($segment in Get-ChildItem $dir -Filter *.seg) {
               $file = [IO.File]::Open($segment.FullName, 'Open', 'Read', 'ReadWrite, Delete')
@@ -603,12 +607,15 @@ jobs:
           $deadline = (Get-Date).AddSeconds(60)
           do {
             Start-Sleep -Seconds 2
-            $events = @(Collected "$env:ProgramData\Wedgetail\state\buffer" |
-              Where-Object { $_.Contains('"rule_id":"windows-security.accounts"') -and $_.Contains($sid) })
+            $all = @(Collected "$env:ProgramData\Wedgetail\state\buffer")
+            $events = @($all | Where-Object { $_.Contains('"rule_id":"windows-security.accounts"') -and $_.Contains($sid) })
+            $groupEvents = @($all | Where-Object { $_.Contains('"rule_id":"windows-security.groups"') -and $_.Contains($groupSid) })
             $missing = @(4720, 4732, 4733, 4781, 4726 | Where-Object { $id = $_; -not ($events | Where-Object { $_.Contains("`"EventID`":$id,") }) })
+            $missing += @(4731, 4735, 4734 | Where-Object { $id = $_; -not ($groupEvents | Where-Object { $_.Contains("`"EventID`":$id,") }) })
           } while ($missing -and (Get-Date) -lt $deadline)
-          if ($missing) { throw "not collected: $missing (found $($events.Count) events of the account)" }
+          if ($missing) { throw "not collected: $missing (found $($events.Count) events of the account and $($groupEvents.Count) of the group)" }
           Write-Host "collected $($events.Count) events of the account: created, added, removed, renamed, deleted"
+          Write-Host "collected $($groupEvents.Count) events of the group: created, changed, deleted"
       - name: Logons, programs, services, tasks, scripts and more are collected
         shell: pwsh
         run: .github/scripts/windows-events.ps1

@@ -133,6 +133,13 @@ sudo wedgetail-agent enrol --force < token.txt
   [Windows](presets/windows.md#changing-a-preset).
 - New rule `linux-core.services`: systemd's messages when a firewall, auditd, syslog or another
   security service is started, stopped or killed.
+- New rules `windows-security.groups` and `windows-security.trusts`, and, in the preset for domain
+  controllers, `windows-security-dc.computers`: security groups, domain trusts and computer accounts
+  that are created, changed or deleted.
+- New Windows events in the rules there were: SID history added to an account, the restore mode
+  password of a domain controller set, logon and user rights granted, a full Security log, more
+  changes of audit, Kerberos and firewall settings, packages loaded by LSA, and directory objects
+  moved, undeleted and deleted.
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), package changes from dnf 5, and from Sysmon and Defender what was left out so far, such as
   WMI persistence, tampering with either of them, and what Defender's attack surface rules blocked.

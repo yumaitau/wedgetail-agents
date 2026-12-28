@@ -151,11 +151,13 @@ without which the events are not written (see the recommended policy).
 
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
-| `windows-security.logon` | 4624, 4625, 4634, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779 | Successful and failed logons with logon type and source address (password spraying, brute force, lateral movement), explicit credential use (`runas`, pass-the-hash tooling), special privileges at logon (admin logons), NTLM validation, Kerberos TGT and service tickets (Kerberoasting, AS-REP roasting; written on domain controllers), RDP reconnects and disconnects | Logon, Logoff, Special Logon, Account Lockout, Other Logon/Logoff Events, Credential Validation; Kerberos subcategories on DCs |
+| `windows-security.logon` | 4624, 4625, 4634, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779, 4649, 4964 | Successful and failed logons with logon type and source address (password spraying, brute force, lateral movement), explicit credential use (`runas`, pass-the-hash tooling), special privileges at logon (admin logons), NTLM validation, Kerberos TGT and service tickets (Kerberoasting, AS-REP roasting; written on domain controllers), RDP reconnects and disconnects, replayed Kerberos requests, logons of members of the groups on your Special Groups list | Logon, Logoff, Special Logon, Account Lockout, Other Logon/Logoff Events, Credential Validation; Kerberos subcategories on DCs |
 | `windows-security.process` | 4688, 4689 | Process creation with parent, token elevation and (when enabled) the full command line: encoded PowerShell, LOLBins, ransomware tooling (WT-ENDPOINT-001 to 003) | Process Creation, Process Termination; "Include command line in process creation events" |
-| `windows-security.accounts` | 4720, 4722, 4723, 4724, 4725, 4726, 4728, 4729, 4732, 4733, 4738, 4740, 4756, 4757, 4767, 4781 | Accounts created, enabled, disabled, deleted, changed, renamed; password changes and resets; members added to and removed from global, local and universal security groups (new local administrators, and ones that were only there for a moment); lockouts and unlocks | User Account Management, Security Group Management |
-| `windows-security.policy` | 1102, 4719, 4739, 4904, 4905, 4946, 4947, 4948 | Security log cleared (WT-ENDPOINT-015, always written), audit policy changed, domain policy changed, security event sources registered or removed, Windows Firewall rules added, changed or deleted | Audit Policy Change, Authentication Policy Change, MPSSVC Rule-Level Policy Change |
-| `windows-security.services` | 4697, 4698, 4699, 4700, 4701, 4702 | Services installed (WT-ENDPOINT-013) and scheduled tasks created, deleted, enabled, disabled or updated, with the task XML: persistence | Security System Extension, Other Object Access Events |
+| `windows-security.accounts` | 4720, 4722, 4723, 4724, 4725, 4726, 4728, 4729, 4732, 4733, 4738, 4740, 4756, 4757, 4767, 4781, 4765, 4766, 4794 | Accounts created, enabled, disabled, deleted, changed, renamed; password changes and resets; members added to and removed from global, local and universal security groups (new local administrators, and ones that were only there for a moment); lockouts and unlocks; SID history added to an account and the Directory Services Restore Mode password set (domain controllers) | User Account Management, Security Group Management |
+| `windows-security.groups` | 4727, 4730, 4731, 4734, 4735, 4737, 4754, 4755, 4758, 4764 | Global, local and universal security groups created, changed and deleted, and the type of a group changed | Security Group Management |
+| `windows-security.policy` | 1102, 1104, 4704, 4705, 4713, 4715, 4717, 4718, 4719, 4739, 4904, 4905, 4906, 4912, 4946, 4947, 4948, 4949, 4950 | Security log cleared (WT-ENDPOINT-015) or full, audit policy changed (all always written), domain and Kerberos policy changed, logon rights such as "log on as a service" and other user rights granted or removed, security event sources registered or removed, Windows Firewall rules added, changed or deleted, its settings changed or reset | Audit Policy Change, Authentication Policy Change, MPSSVC Rule-Level Policy Change; 4704 and 4705 need Authorization Policy Change, which is [not recommended](../../presets/windows/recommended-audit-policy.md#windows-security-every-windows-host) because of its volume |
+| `windows-security.trusts` | 4706, 4707, 4716, 4865, 4866, 4867 | Trusts with other domains and forests created, changed and removed (domain controllers) | Authentication Policy Change |
+| `windows-security.services` | 4610, 4614, 4622, 4697, 4698, 4699, 4700, 4701, 4702 | Services installed (WT-ENDPOINT-013) and scheduled tasks created, deleted, enabled, disabled or updated, with the task XML; authentication, password notification and security packages loaded by LSA (a few at each start of Windows): persistence and password theft | Security System Extension, Other Object Access Events |
 
 ### windows-security-objects (opt-in)
 
@@ -167,7 +169,8 @@ without which the events are not written (see the recommended policy).
 
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
-| `windows-security-dc.directory` | 4662, 5136, 5137 | Operations on directory objects (DCSync replication rights use, reads of sensitive attributes), directory objects modified (group membership, GPO and ACL changes) and created | Directory Service Access, Directory Service Changes, plus SACLs on the directory objects of interest |
+| `windows-security-dc.directory` | 4662, 5136, 5137, 5138, 5139, 5141 | Operations on directory objects (DCSync replication rights use, reads of sensitive attributes), directory objects modified (group membership, GPO and ACL changes), created, undeleted, moved and deleted | Directory Service Access, Directory Service Changes, plus SACLs on the directory objects of interest |
+| `windows-security-dc.computers` | 4741, 4742, 4743 | Computer accounts created (by someone who may not usually join computers), changed (delegation, service names; also each computer's password change, every 30 days by default) and deleted | Computer Account Management |
 
 ### windows-system
 
@@ -350,7 +353,7 @@ disable_rules = ["windows-security.logon"]
 id = "site-windows-logon"
 type = "wineventlog"
 channel = "Security"
-event_ids = [4625, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779]
+event_ids = [4625, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779, 4649, 4964]
 ```
 
 PowerShell 7 logs to `PowerShellCore/Operational`; collect it with your own rule
