@@ -43,7 +43,8 @@ distribution's file, `<id>.journald` the systemd journal, and `<id>.messages` bu
 `/var/log/messages` (Alpine). When the configuration is loaded (at start and on every reload)
 the agent reads `/etc/os-release` (`ID`, `ID_LIKE`) and checks which files exist, and
 switches on exactly one variant per source, so a message is never sent twice. The others are
-listed as disabled by `check-config`. A file counts only when the agent's account can open
+listed as disabled by `check-config`, and where they were is forgotten: a variant that is switched on
+again later starts with new messages. A file counts only when the agent's account can open
 it, so the service falls back to the journal for a file it may not read. `sudo
 wedgetail-agent check-config` runs as root and can therefore show the file variant where the
 service uses the journal.

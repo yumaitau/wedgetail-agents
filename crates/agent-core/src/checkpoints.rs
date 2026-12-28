@@ -53,6 +53,21 @@ impl CheckpointStore {
         self.map.get(rule_id).cloned()
     }
 
+    /// Forget where the rules that `unused` names were.
+    pub fn forget(&mut self, unused: impl Fn(&str) -> bool) -> io::Result<()> {
+        let before = self.map.len();
+        self.map.retain(|rule_id, _| !unused(rule_id));
+        if self.map.len() == before {
+            return Ok(());
+        }
+        self.write()
+    }
+
+    fn write(&self) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&self.map).map_err(io::Error::other)?;
+        write_atomic(&self.dir, FILE, &bytes)
+    }
+
     /// Set and persist one rule's checkpoint. If persistence fails, the in-memory map is rolled
     /// back so a retry with the same checkpoint will attempt the write again.
     pub fn save(&mut self, rule_id: &str, checkpoint: Checkpoint) -> io::Result<()> {
@@ -60,10 +75,7 @@ impl CheckpointStore {
             return Ok(());
         }
         let previous = self.map.insert(rule_id.to_owned(), checkpoint);
-        let result = serde_json::to_vec(&self.map)
-            .map_err(io::Error::other)
-            .and_then(|bytes| write_atomic(&self.dir, FILE, &bytes));
-        if let Err(e) = result {
+        if let Err(e) = self.write() {
             match previous {
                 Some(old) => {
                     self.map.insert(rule_id.to_owned(), old);

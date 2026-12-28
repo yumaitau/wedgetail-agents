@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_collectors::{Batch, Checkpoint, Collector, CollectorEnv, RawEvent};
-use agent_config::AgentConfig;
+use agent_config::{AgentConfig, presets};
 
 use crate::backoff::Backoff;
 use crate::batch::BatchLimits;
@@ -186,6 +186,15 @@ impl Agent {
         let buffer = Arc::new(Mutex::new(buffer));
         let mut checkpoints =
             CheckpointStore::open(&state_dir).map_err(|e| io_err("cannot open checkpoints", e))?;
+        // Preset rules that this host does not use now. Another variant reads the same messages from
+        // somewhere else meanwhile, so if the host uses one of these again it starts anew: from
+        // where it was, it would send all of them a second time.
+        let unused = |id: &str| {
+            presets::has_rule_check(id) && config.rules.iter().any(|r| r.id == id && !r.enabled)
+        };
+        if let Err(e) = checkpoints.forget(unused) {
+            log::warn!("cannot save checkpoints: {e}");
+        }
         let metrics = Arc::new(Metrics::default());
 
         let rotator = match rotation {
@@ -1137,6 +1146,67 @@ sample_rate = 0.000000001
         assert_eq!(status["ship"]["last_error"], "not enrolled");
         assert_eq!(status["agent_state"], "stopped");
         assert!(server.requests().is_empty());
+    }
+
+    /// rsyslog was removed long after the host had moved from the journal to its files: the journal
+    /// must not be read from where it was left then, as the files had the same messages.
+    #[test]
+    fn a_rule_the_host_did_not_use_starts_anew() {
+        let dir = TempDir::new("agent-unused");
+        let logs = dir.0.join("logs");
+        std::fs::create_dir_all(&logs).expect("mkdir");
+        let server = Server::start(vec![]);
+        // `site.app` is no variant of a preset rule: switched off for a while, it goes on.
+        let ids = ["linux-core.auth.journald", "site.app"];
+        let log = |id: &str| logs.join(id);
+        for id in ids {
+            std::fs::write(log(id), "").expect("write");
+        }
+        let run = |enabled: bool| {
+            let mut text = format!(
+                "[agent]\nendpoint = {:?}\nstate_dir = {:?}\npresets = []\n",
+                server.url,
+                dir.0.join("state")
+            );
+            for id in ids {
+                text += &format!(
+                    "[[rule]]\nid = {id:?}\ntype = \"file\"\npaths = [{:?}]\nenabled = {enabled}\n",
+                    log(id)
+                );
+            }
+            let config = AgentConfig::parse(&text).expect("config");
+            let agent = Agent::new(config, Arc::new(StaticCredential(None))).expect("agent");
+            let stop = Stop::new();
+            let running = {
+                let stop = stop.clone();
+                thread::spawn(move || agent.run(stop))
+            };
+            thread::sleep(Duration::from_millis(2500));
+            stop.stop();
+            running.join().expect("join").expect("run");
+        };
+        let append = |text: &str| {
+            for id in ids {
+                let mut f = File::options().append(true).open(log(id)).expect("open");
+                f.write_all(text.as_bytes()).expect("append");
+            }
+        };
+        run(true);
+        append("sent by the other variant\n");
+        run(false);
+        run(true);
+        let buffered: Vec<u8> = std::fs::read_dir(dir.0.join("state").join("buffer"))
+            .expect("buffer")
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+            .flat_map(|p| std::fs::read(p).expect("segment"))
+            .collect();
+        let text = String::from_utf8_lossy(&buffered);
+        // The heartbeat names every rule, so not just the id.
+        let sent =
+            |id: &str| text.contains(&format!("\"source_type\":\"file\",\"rule_id\":\"{id}\""));
+        assert!(sent("site.app"), "{text}");
+        assert!(!sent("linux-core.auth.journald"), "{text}");
     }
 
     #[test]

@@ -272,6 +272,11 @@ pub fn rule_check_passes(rule_id: &str) -> bool {
         .all(|c| (c.check)())
 }
 
+/// Whether the host decides if `rule_id` runs.
+pub fn has_rule_check(rule_id: &str) -> bool {
+    RULE_CHECKS.iter().any(|c| c.rule_id == rule_id)
+}
+
 /// Detection functions for [`Auto::Detect`] presets. Each one exists on every OS (the registry
 /// is the same everywhere) and returns false off its own OS.
 mod detect {
