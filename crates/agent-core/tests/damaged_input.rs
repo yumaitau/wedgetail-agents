@@ -544,6 +544,86 @@ fn audit_events_read_the_same_however_they_were_written() {
     read_in_pieces("audit pieces", &seeds, 16 * 1024, 40..100, &specs);
 }
 
+/// The agent starts whatever became of the positions it saved, and reads what is written after that.
+#[test]
+fn a_damaged_checkpoint_stops_nothing() {
+    use agent_core::checkpoints::CheckpointStore;
+
+    let dir = std::env::temp_dir().join(format!("wt-checkpoint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let logs = [
+        dir.join("app.log"),
+        dir.join("app.log.1"),
+        dir.join("audit.log"),
+    ];
+    let record =
+        |n: u32, end: &str| format!("type=PATH msg=audit(1792569600.120:{n}): item=0\n{end}");
+    let eoe = |n: u32| format!("type=EOE msg=audit(1792569600.120:{n}): \n");
+    std::fs::write(&logs[0], "one\n  more\ntwo\n").expect("write");
+    std::fs::write(&logs[1], "zero\n").expect("write");
+    let events = [record(1, ""), record(2, &eoe(2)), record(3, "")].concat();
+    std::fs::write(&logs[2], events).expect("write");
+    let specs = [
+        FileSpec::new(vec![logs[0].clone()], StartAt::End),
+        FileSpec::new(vec![dir.join("app.log*")], StartAt::Beginning),
+        FileSpec {
+            format: FileFormat::Auditd,
+            ..FileSpec::new(vec![logs[2].clone()], StartAt::Beginning)
+        },
+    ];
+    let start = |spec: &FileSpec, checkpoint: Option<Checkpoint>| {
+        let env = CollectorEnv::new(Vec::new(), 8);
+        let mut tail = FileTail::new(template(), spec.clone(), env).expect("tail");
+        tail.start(checkpoint).expect("start");
+        tail
+    };
+    let mut store = CheckpointStore::open(&dir).expect("open");
+    for (n, spec) in specs.iter().enumerate() {
+        let batch = start(spec, None).poll(100, Duration::ZERO).expect("poll");
+        let checkpoint = batch.checkpoint.expect("checkpoint");
+        store.save(&format!("r{n}"), checkpoint).expect("save");
+    }
+    let state = dir.join("checkpoints.json");
+    let seeds = [std::fs::read(&state).expect("read")];
+    let mut n = 100;
+    attack_times(400, "checkpoints", &seeds, |data, rng| {
+        std::fs::write(&state, data).expect("write");
+        let store = CheckpointStore::open(&dir).expect("open");
+        let r = rng.usize(..specs.len());
+        let mut tail = start(&specs[r], store.get(&format!("r{r}")));
+        let mut read = |want: &str| {
+            for _ in 0..20 {
+                let batch = tail.poll(1000, Duration::ZERO).expect("poll");
+                if batch.events.iter().any(|e| {
+                    e.body.as_deref() == Some(want)
+                        || e.fields.get("serial")
+                            == want.parse::<u64>().ok().map(Value::from).as_ref()
+                }) {
+                    return true;
+                }
+            }
+            false
+        };
+        read("nothing");
+        n += 1;
+        let add = |path: &Path, text: &str| {
+            let mut file = std::fs::File::options()
+                .append(true)
+                .open(path)
+                .expect("open");
+            file.write_all(text.as_bytes()).expect("write");
+        };
+        if r == 2 {
+            add(&logs[2], &record(n, &eoe(n)));
+        } else {
+            add(&logs[0], &format!("{n}\n"));
+        }
+        assert!(read(&n.to_string()), "rule {r} does not see what is new");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Patterns must see text. In UTF-16 every other byte of `password` is zero.
 #[test]
 fn secrets_in_a_utf_16_file_are_redacted() {
