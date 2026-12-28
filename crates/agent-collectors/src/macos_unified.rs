@@ -302,6 +302,9 @@ mod collector {
     /// the stream may have dropped events.
     const MAX_UNREAD: Duration = Duration::from_secs(3);
 
+    /// How often the catch-up is read before it is given up.
+    const CATCH_UP_TRIES: u32 = 3;
+
     #[derive(Debug)]
     pub struct UnifiedLog {
         template: EventTemplate,
@@ -312,6 +315,7 @@ mod collector {
         /// When to start the catch-up, and where from.
         catch_up_due: Option<(Instant, u64)>,
         catch_up: Option<LineProcess>,
+        catch_up_tries: u32,
         catch_up_ended: Option<Instant>,
         started_us: u64,
         next_idle_checkpoint: Instant,
@@ -337,6 +341,7 @@ mod collector {
                 stream: None,
                 catch_up_due: None,
                 catch_up: None,
+                catch_up_tries: 0,
                 catch_up_ended: None,
                 started_us: 0,
                 next_idle_checkpoint: Instant::now(),
@@ -385,6 +390,7 @@ mod collector {
             args.extend(show_level_flags(self.level));
             args.extend(["--start", &start]);
             self.catch_up = Some(LineProcess::spawn(self.command(&args))?);
+            self.catch_up_tries += 1;
             Ok(())
         }
 
@@ -406,6 +412,7 @@ mod collector {
         fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
             self.stream = None;
             self.catch_up = None;
+            self.catch_up_tries = 0;
             self.catch_up_ended = None;
             self.held.clear();
             self.held_bytes = 0;
@@ -482,10 +489,23 @@ mod collector {
                         Ok(None) => break,
                         // `log show` has finished: carry on with the stream.
                         Err(e) => {
-                            if !e.0.contains("exit status: 0") {
-                                log::warn!("{}: catch-up {e}", self.template.rule_id);
-                            }
                             self.catch_up = None;
+                            let from = self.dedupe.catch_up_from(self.started_us);
+                            if e.0.contains("exit status: 0") {
+                                // All of it was read.
+                            } else if let Some(from) = from
+                                && self.catch_up_tries < CATCH_UP_TRIES
+                            {
+                                // The log store may not be ready yet, as when the host starts.
+                                log::warn!("{}: catch-up {e}; trying again", self.template.rule_id);
+                                self.catch_up_due = Some((Instant::now() + self.settle, from));
+                                continue;
+                            } else {
+                                log::error!(
+                                    "{}: catch-up {e}; events from while the agent was stopped may be missing",
+                                    self.template.rule_id
+                                );
+                            }
                             self.catch_up_ended = Some(Instant::now());
                             continue;
                         }
@@ -910,6 +930,41 @@ cat "${0%/*}/events" 2>/dev/null"#,
             );
             std::fs::write(dir.join("events"), event + "\n").expect("events");
             assert_eq!(read_all(&mut c, 1), (0, 1, None), "{name}");
+            drop(c);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The log store may not be ready when the agent starts with the host.
+    #[test]
+    fn a_catch_up_that_fails_is_tried_again() {
+        for (failures, want) in [(2, (1, 2)), (9, (1, 1))] {
+            // It fails after its first event, which must not be sent twice.
+            let (dir, log) = script(
+                &format!("retry-{failures}"),
+                &format!(
+                    r#"dir="${{0%/*}}"
+line() {{ echo '{{"timestamp":"2026-10-21 08:00:00.000000+0000","eventType":"logEvent","machTimestamp":'$1',"eventMessage":"'$2' '$1'"}}'; }}
+if [ "$1" = stream ]; then line 1 live; exec sleep 60; fi
+echo x >> "$dir/tries"
+line 2 missed
+[ $(wc -l < "$dir/tries") -le {failures} ] && {{ echo "log: Could not open local log store" >&2; exit 64; }}
+line 3 missed"#
+                ),
+            );
+            let template = EventTemplate::new("t", "macos.unified", None, &BTreeMap::new());
+            let mut c =
+                UnifiedLog::new(template, None, LogLevel::Default).with_log(log, Duration::ZERO);
+            c.start(Some(Checkpoint::MacosUnified {
+                ts: crate::time::format_rfc3339_us(1_792_569_590_000_000),
+                seen: vec![],
+            }))
+            .expect("start");
+            let total = want.0 + want.1;
+            let (live, missed, failed) = read_all(&mut c, total);
+            assert_eq!((live, missed, failed), (want.0, want.1, None), "{failures}");
+            let tries = std::fs::read_to_string(dir.join("tries")).expect("tries");
+            assert_eq!(tries.lines().count(), 3, "{failures}");
             drop(c);
             let _ = std::fs::remove_dir_all(&dir);
         }
