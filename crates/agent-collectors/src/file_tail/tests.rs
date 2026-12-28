@@ -1555,9 +1555,9 @@ fn append_bytes(path: &Path, bytes: &[u8]) {
 }
 
 /// SQL Server and PowerShell 5.1 write such files. The bytes of some characters look like a line
-/// feed: U+0A0A, U+010A, U+0A00.
+/// feed: U+0A0A, U+010A, U+0A00. Others start a file in UTF-8 with a byte order mark.
 #[test]
-fn utf_16_is_read_as_text_wherever_a_write_ends() {
+fn a_file_with_a_byte_order_mark_is_read_as_text_wherever_a_write_ends() {
     let dir = Dir::new("utf16");
     let text =
         "\u{feff}password=hunter2\r\n\r\n\u{a0a}\u{10a}\u{a00}\nna\u{ef}ve \u{1f600}\r\r\nlast\n";
@@ -1567,10 +1567,13 @@ fn utf_16_is_read_as_text_wherever_a_write_ends() {
         "na\u{ef}ve \u{1f600}\r",
         "last",
     ];
-    for big_endian in [false, true] {
-        let bytes = utf16(text, big_endian);
+    for (name, bytes) in [
+        ("little", utf16(text, false)),
+        ("big", utf16(text, true)),
+        ("utf-8", text.as_bytes().to_vec()),
+    ] {
         for split in 0..=bytes.len() {
-            let path = dir.0.join(format!("{big_endian}-{split}.log"));
+            let path = dir.0.join(format!("{name}-{split}.log"));
             append_bytes(&path, &bytes[..split]);
             let mut t = tail(&path, StartAt::Beginning);
             t.start(None).expect("start");
@@ -1583,7 +1586,7 @@ fn utf_16_is_read_as_text_wherever_a_write_ends() {
             }
             append_bytes(&path, &bytes[split..]);
             got.extend(bodies(&mut t));
-            assert_eq!(got, want, "big endian {big_endian}, split at {split}");
+            assert_eq!(got, want, "{name}, split at {split}");
         }
     }
 }

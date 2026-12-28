@@ -1865,7 +1865,11 @@ impl Harvester {
 
     /// The line in `partial`, which is complete.
     fn take_line(&mut self, max_line_bytes: usize) -> Line {
-        let raw = std::mem::take(&mut self.partial);
+        let mut raw = std::mem::take(&mut self.partial);
+        // A byte order mark is not part of the text. `decode` sees to those in UTF-16.
+        if self.offset == 0 && raw.starts_with(b"\xef\xbb\xbf") {
+            raw.drain(..3);
+        }
         let (bytes, cut) = self
             .encoding
             .unwrap_or(Encoding::Bytes)

@@ -48,12 +48,33 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\big.ps1"
 pwsh.exe -NoProfile -Command "'$run-pwsh'" | Out-Null
 # Windows Server 2025 comes with an SSH server, which is off.
 $ssh = [bool](Get-Service sshd -ErrorAction SilentlyContinue)
+$sshAccepted = $false
 if ($ssh) {
     Set-Service sshd -StartupType Manual
     Start-Service sshd
-    & "$env:SystemRoot\System32\OpenSSH\ssh.exe" -n -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no `
-        -o UserKnownHostsFile=NUL "$run-ssh@127.0.0.1" exit
+    $options = '-n', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=NUL'
+    & "$env:SystemRoot\System32\OpenSSH\ssh.exe" @options -o BatchMode=yes "$run-ssh@127.0.0.1" exit
     Write-Host "the SSH login ended with $LASTEXITCODE, as it should"
+    # And one that is accepted: ssh asks a program for the password.
+    $secret = 'Aa1!' + [guid]::NewGuid().ToString('N')
+    New-LocalUser -Name "$run-in" -Password (ConvertTo-SecureString $secret -AsPlainText -Force) | Out-Null
+    # Who may log in, on Windows Server 2025.
+    Add-LocalGroupMember -Group 'OpenSSH Users' -Member "$run-in" -ErrorAction SilentlyContinue
+    Set-Content "$work\askpass.cmd" "@echo $secret"
+    $env:SSH_ASKPASS = "$work\askpass.cmd"
+    $env:SSH_ASKPASS_REQUIRE = 'force'
+    & "$env:SystemRoot\System32\OpenSSH\ssh.exe" @options -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 "$run-in@127.0.0.1" exit
+    $sshAccepted = $LASTEXITCODE -eq 0
+    Write-Host "the SSH login with a password was accepted: $sshAccepted ($LASTEXITCODE)"
+    Remove-Item "$work\askpass.cmd", Env:SSH_ASKPASS, Env:SSH_ASKPASS_REQUIRE
+    # docs/presets/windows.md says that these do not have the address.
+    Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4624, 4625 } -MaxEvents 200 | ForEach-Object {
+        $logon = @{}
+        ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $logon[$_.Name] = $_.'#text' }
+        if ($logon.TargetUserName -like "$run-*" -and $logon.ProcessName -like '*ssh*') {
+            Write-Host "logon event $($_.Id) of the SSH login: type $($logon.LogonType), address '$($logon.IpAddress)', port '$($logon.IpPort)'"
+        }
+    }
 } else { Write-Host 'no SSH server here' }
 # A program that WMI would start: a way to stay on a host. The filter never matches.
 $in = @{ Namespace = 'root/subscription' }
@@ -103,6 +124,7 @@ $expected = @(
     @('a script in PowerShell 7', 'windows-powershell-core.operational', 4104, "$run-pwsh")
 )
 if ($defender) { $expected += , @('a Defender exclusion', 'windows-defender.operational', 5007, "$run-excluded") }
+if ($sshAccepted) { $expected += , @('an accepted SSH login', 'windows-openssh.operational', 4, "Accepted password for $run-in from 127.0.0.1") }
 if ($ssh) { $expected += , @('a refused SSH login', 'windows-openssh.operational', 4, "$run-ssh from 127.0.0.1") }
 if ($spooler) { $expected += , @('a service that was killed', 'windows-system.core', $null, '"param1":"Print Spooler"') }
 if ($bits) { $expected += , @('a BITS transfer', 'windows-operational.bits', 59, "$run-bits") }

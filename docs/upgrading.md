@@ -113,7 +113,8 @@ sudo wedgetail-agent enrol --force < token.txt
   read without a reload. One that is switched off is reported in `status` and in the heartbeat.
 - `presets = ["auto"]` picks up auditd or Sysmon also if it is started or installed after the agent.
   When that happens the agent reloads its configuration.
-- UTF-16 log files arrive as readable text, so filters and parsers for them start to match.
+- UTF-16 log files arrive as readable text, so filters and parsers for them start to match. The first
+  line of a UTF-8 file that starts with a byte order mark arrives without it.
 - Only one agent runs with a state directory. `wedgetail-agent run` by hand ends with `another agent
   is running` until the service is stopped.
 - A `4xx` reply that is not JSON, such as a proxy's or firewall's error page, no longer makes the
