@@ -492,7 +492,8 @@ default- and error-level messages a second in that subsystem while processes are
 started (`Unable to initialize qtn_proc`, during builds), which the log system has to hand to
 `log` for the `eventMessage` test. Measured on its own it ranged from 0.1% (quiet minute) to
 2.5% (builds running). A Mac that is not compiling software all day will be at the low
-end; on build machines consider `disable_rules = ["macos-core.gatekeeper"]`. Without it the
+end; on build machines consider `disable_rules = ["macos-core.gatekeeper"]`, which also
+switches off the XProtect detections in that rule. Without it the
 preset measured about 0.5 to 1% in total.
 
 Starting the agent runs one `log show` per unified rule to catch up on the gap; after a 5 minute stop that cost about 6 s of CPU once (plus about 6 s in
@@ -525,16 +526,7 @@ lower), counted with `log show --last 24h` and the rule's own predicate:
 In the 5-minute agent runs above the buffer received 2 to 27 events per window, plus one
 heartbeat a minute.
 
-To keep allowed Gatekeeper assessments out and only send blocks and prompts:
-
-```toml
-[[rule]]
-id = "site-gatekeeper-blocks"
-type = "macos_unified"
-level = "default"
-predicate = 'subsystem == "com.apple.syspolicy.exec" AND (eventMessage BEGINSWITH "GK evaluateScanResult" OR eventMessage BEGINSWITH "Prompt shown")'
-exclude_match = ['"eventMessage":"GK evaluateScanResult: 0,']
-```
+To leave out what Gatekeeper allowed and keep blocks and prompts, see [Tuning](#tuning).
 
 ## Tuning
 
@@ -542,22 +534,40 @@ Switch rules off:
 
 ```toml
 [agent]
-disable_rules = ["macos-core.gatekeeper", "macos-core.syslog"]
+disable_rules = ["macos-core.syslog"]
 ```
 
-Keep AMFI failures for Homebrew libraries out (matching runs on the event's `fields` as JSON):
+A rule of a preset cannot be changed in place: switch it off and add a copy under another id. Copy the
+whole predicate. `macos-core.gatekeeper` also has the XProtect malware detections and the code
+signature failures (AMFI), which would otherwise be lost. For example, without what Gatekeeper
+allowed and without AMFI failures of Homebrew libraries (`exclude_match` sees the event's `fields` as
+JSON):
 
 ```toml
-# rules.d/20-macos.toml: a copy of the preset rule with an exclusion
+[agent]
+disable_rules = ["macos-core.gatekeeper"]
+
 [[rule]]
 id = "site-gatekeeper"
 type = "macos_unified"
 level = "default"
-predicate = '(subsystem == "com.apple.syspolicy.exec" AND eventMessage BEGINSWITH "GK evaluateScanResult") OR (process == "amfid" AND eventMessage CONTAINS " not valid: ")'
-exclude_match = ['"eventMessage":"/opt/homebrew/']
+predicate = '''
+eventType == "logEvent" AND (
+  (subsystem == "com.apple.syspolicy.exec" AND (eventMessage BEGINSWITH "GK evaluateScanResult"
+      OR eventMessage BEGINSWITH "Prompt shown"))
+  OR (subsystem == "com.apple.xprotect" AND (eventMessage CONTAINS[c] "detect"
+      OR eventMessage CONTAINS[c] "malware"))
+  OR (subsystem == "com.apple.XProtectFramework.PluginAPI" AND eventMessage CONTAINS "status_message"
+      AND NOT eventMessage CONTAINS "NoThreatDetected")
+  OR (process == "XProtect" AND subsystem == "com.apple.XProtectFramework")
+  OR (process == "amfid" AND eventMessage CONTAINS " not valid: ")
+)
+'''
+exclude_match = [
+  '"eventMessage":"GK evaluateScanResult: 0,',
+  '"eventMessage":"/opt/homebrew/',
+]
 ```
-
-(and add `macos-core.gatekeeper` to `disable_rules`).
 
 Every routine TCC access check, at the cost measured above:
 

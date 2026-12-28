@@ -921,6 +921,69 @@ fn packaged_example_rules_load_and_repeat_no_preset() {
     }
 }
 
+/// The guides show how to change a preset's rule by copying it. A copy that lacks something
+/// switches that off without a word.
+#[test]
+fn copies_of_preset_rules_in_the_guides_are_complete() {
+    #[derive(Deserialize)]
+    struct Rules {
+        rule: Vec<Rule>,
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).expect(path);
+    let rules = |text: &str| toml::from_str::<Rules>(text).expect("rules").rule;
+    let find = |rules: Vec<Rule>, id: &str| {
+        let mut found = rules.into_iter().filter(|r| r.id == id);
+        found.next().unwrap_or_else(|| panic!("no rule {id}"))
+    };
+    let example = |guide: &str, id: &str| {
+        let text = read(guide).replace("\r\n", "\n");
+        let line = format!("id = \"{id}\"\n");
+        let block = text
+            .split("```toml\n")
+            .filter_map(|b| b.split("```").next())
+            .find(|b| b.contains(&line))
+            .unwrap_or_else(|| panic!("{guide}: no example {id}"));
+        #[derive(Deserialize)]
+        struct Agent {
+            disable_rules: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct Example {
+            agent: Agent,
+            rule: Vec<Rule>,
+        }
+        let example: Example = toml::from_str(block).expect(id);
+        (example.agent.disable_rules, find(example.rule, id))
+    };
+
+    let (disabled, copy) = example("docs/presets/macos.md", "site-gatekeeper");
+    assert_eq!(disabled, ["macos-core.gatekeeper"]);
+    let original = find(
+        rules(&read("presets/macos/macos-core.toml")),
+        "macos-core.gatekeeper",
+    );
+    let words = |r: &Rule| -> Vec<String> {
+        let predicate = r.predicate.clone().expect("predicate");
+        predicate.split_whitespace().map(str::to_owned).collect()
+    };
+    assert_eq!(words(&copy), words(&original));
+
+    let (disabled, copy) = example("docs/presets/windows.md", "site-windows-logon");
+    assert_eq!(disabled, ["windows-security.logon"]);
+    let original = find(
+        rules(&read("presets/windows/windows-security.toml")),
+        "windows-security.logon",
+    );
+    // What the text says is left out.
+    let mut ids = copy.event_ids.clone();
+    ids.extend([4624, 4634]);
+    ids.sort_unstable();
+    let mut all = original.event_ids.clone();
+    all.sort_unstable();
+    assert_eq!((copy.channel, ids), (original.channel, all));
+}
+
 #[test]
 fn file_formats() {
     for format in ["lines", "auditd", "utmp"] {

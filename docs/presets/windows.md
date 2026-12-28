@@ -334,7 +334,7 @@ jq -s '{connector: "endpoint-windows", format: "windows", records: map(.fields)}
 ## Changing a preset
 
 Switch a rule off and, if you want a variant, add your own rule with a new id (`rules.d` file
-or `agent.toml`):
+or `agent.toml`). Start from all the event ids of the rule:
 
 ```toml
 [agent]
@@ -345,7 +345,7 @@ disable_rules = ["windows-security.logon"]
 id = "site-windows-logon"
 type = "wineventlog"
 channel = "Security"
-event_ids = [4625, 4648, 4672, 4776, 4778, 4779]
+event_ids = [4625, 4647, 4648, 4672, 4776, 4768, 4769, 4771, 4778, 4779]
 ```
 
 PowerShell 7 logs to `PowerShellCore/Operational`; collect it with your own rule

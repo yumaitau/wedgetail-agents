@@ -95,6 +95,9 @@ sudo wedgetail-agent enrol --force < token.txt
   `macos-core.auth` did not ask for. They have a rule of their own now, `macos-core.sshd`, which also
   has the other `sshd` messages that were in `macos-core.auth`: add it if you list that rule in
   `disable_rules` or in searches.
+- Your `agent.toml` is not changed, and three of the example rules in the one 0.1.0 came with read
+  what the presets read as well: `ssh`, `win-rdp` and `mac-ssh`. If you switched one of them on,
+  delete it: its events are sent twice.
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), and package changes from dnf 5.
 - Windows 11 is reported as Windows 11, and the addresses in the heartbeat follow the host.
