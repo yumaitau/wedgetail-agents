@@ -198,8 +198,9 @@ eventType == "logEvent" AND (
 - Gatekeeper (`syspolicyd`, subsystem `com.apple.syspolicy.exec`, a child of the
   `com.apple.syspolicy` subsystem named in the issue): one
   `GK evaluateScanResult: <result>, PST: (path: <hash>), (team: <team id>), (id: <signing id>), (bundle_id: ...), ...`
-  per assessment of new or quarantined code (`<result>` 0 allowed; non-zero needs a prompt
-  or is blocked), and `Prompt shown (...), waiting for response: PST: ...` when the user is
+  per assessment of new or quarantined code (`<result>` 0 allowed, 1 needs a prompt or is blocked;
+  on macOS 27.2 also 2, for unsigned code that is not quarantined, such as what a compiler has just
+  written: it runs without a prompt, as would a program that a script downloaded), and `Prompt shown (...), waiting for response: PST: ...` when the user is
   shown the "cannot be opened" dialogue. Observed blocking an unsigned, quarantined binary:
   `GK evaluateScanResult: 1, ... (bundle_id: NOT_A_BUNDLE), 1, 0, 1, 0, 7, 7, 0` then
   `Prompt shown (8, 0)`. The info-level detail lines (`GK eval - was allowed: 0, show prompt: 1`,
@@ -554,8 +555,8 @@ lower), counted with `log show --last 24h` and the rule's own predicate:
 | Rule | Events in 24 h |
 | --- | --- |
 | `macos-core.auth` | 315 |
-| `macos-core.gatekeeper` | 2,799 (roughly one per new or changed executable run; most are `GK evaluateScanResult: 0`, allowed) |
-| `macos-core.tcc` | 0 on the test Mac; GitHub's macOS 26 runner logged a handful of `AUTHREQ_SUBJECT`/`AUTHREQ_RESULT` pairs from Software Update in a few minutes |
+| `macos-core.gatekeeper` | 2,799 (roughly one per new or changed executable run; most are `GK evaluateScanResult: 0`, allowed). On a Mac with macOS 27.2 that compiles all day, about 100 a minute, nearly all of them result 2 |
+| `macos-core.tcc` | 0 on the test Mac; GitHub's macOS 26 runner logged a handful of `AUTHREQ_SUBJECT`/`AUTHREQ_RESULT` pairs from Software Update in a few minutes. On macOS 27.2, three for each request that is not a preflight check |
 | `macos-core.persistence` | 251 |
 | `macos-core.mdm` | 146 (not enrolled: these are `mdmclient` errors) |
 | `macos-core.firewall` | 35 |
@@ -608,6 +609,10 @@ exclude_match = [
   '"eventMessage":"/opt/homebrew/',
 ]
 ```
+
+On a Mac that compiles software, add `'"eventMessage":"GK evaluateScanResult: 2,'` to leave out what it
+builds. That also leaves out unsigned programs that came without a quarantine mark, for example with
+`curl`.
 
 Every routine TCC access check, at the cost measured above:
 
