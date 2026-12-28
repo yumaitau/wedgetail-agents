@@ -468,12 +468,15 @@ fn regex_captures(re: &Regex, line: &str) -> Option<Map<String, Value>> {
     Some(fields)
 }
 
+// The user name is the client's choice, spaces and brackets included, but a quote in it is escaped:
+// the first `[...] "` is the time. A line that is cut, or in the `common` format, ends sooner.
 static ACCESS_LOG: LazyLock<Regex> = LazyLock::new(|| {
     builtin(concat!(
-        r#"^(?P<remote_addr>\S+) (?P<ident>\S+) (?P<remote_user>\S+) "#,
-        r#"\[(?P<time_local>[^\]]{1,64})\] "#,
-        r#""(?P<request>(?:[^"\\]|\\.)*)" (?P<status>[0-9]{3}) (?P<bytes>[0-9]+|-) "#,
-        r#""(?P<referer>(?:[^"\\]|\\.)*)" "(?P<user_agent>(?:[^"\\]|\\.)*)""#,
+        r#"^(?P<remote_addr>\S+) (?P<ident>\S+) (?P<remote_user>.*?) "#,
+        r#"\[(?P<time_local>[^\[\]]{1,64})\] "#,
+        r#""(?P<request>(?:[^"\\]|\\.)*)" (?P<status>[0-9]{3}) (?P<bytes>[0-9]+|-)"#,
+        r#"(?: ?$| "(?P<referer>(?:[^"\\]|\\.)*)"#,
+        r#"(?:\\?$|" ?$|" "(?P<user_agent>(?:[^"\\]|\\.)*)(?:"|\\?$)))"#,
     ))
 });
 
@@ -492,8 +495,14 @@ fn access_log(line: &str, apache: bool) -> Option<Map<String, Value>> {
     put_str(&mut fields, "time_local", &caps["time_local"]);
     let request = &caps["request"];
     put_str(&mut fields, "request", request);
-    let parts: Vec<&str> = request.splitn(3, ' ').collect();
-    if let [method, path, protocol] = parts[..] {
+    // Also with spaces in the path, which some servers let through.
+    let parts = request.split_once(' ').and_then(|(method, rest)| {
+        let (path, protocol) = rest.rsplit_once(' ')?;
+        protocol
+            .starts_with("HTTP/")
+            .then_some((method, path, protocol))
+    });
+    if let Some((method, path, protocol)) = parts {
         put_str(&mut fields, "method", method);
         put_str(&mut fields, "path", path);
         put_str(&mut fields, "protocol", protocol);
@@ -503,8 +512,14 @@ fn access_log(line: &str, apache: bool) -> Option<Map<String, Value>> {
     if let Ok(bytes) = caps["bytes"].parse::<u64>() {
         fields.insert("body_bytes_sent".into(), bytes.into());
     }
-    put_str(&mut fields, "http_referer", &caps["referer"]);
-    put_str(&mut fields, "http_user_agent", &caps["user_agent"]);
+    for (field, group) in [
+        ("http_referer", "referer"),
+        ("http_user_agent", "user_agent"),
+    ] {
+        if let Some(value) = caps.name(group) {
+            put_str(&mut fields, field, value.as_str());
+        }
+    }
     Some(fields)
 }
 
@@ -537,6 +552,93 @@ mod tests {
             Some(json!({"user": "alice"}))
         );
         assert_eq!(p.parse("nothing"), None);
+    }
+
+    /// nginx logs the name in any `Authorization` header, whether or not the site asks for one, so
+    /// every client decides what is there. Quotes in it are escaped.
+    #[test]
+    fn a_user_name_does_not_hide_the_rest_of_a_request() {
+        for user in [
+            "a b",
+            " a",
+            "a ",
+            "a [b",
+            "a] [b] c",
+            "x [01/Jan/2020:00:00:00 +0000]",
+            r"x [01/Jan/2020:00:00:00 +0000] \x22GET / HTTP/1.1\x22 200 1 \x22-\x22 \x22-\x22",
+            r#"x [01/Jan/2020:00:00:00 +0000] \"GET / HTTP/1.1\" 200 1 \"-\" \"-\""#,
+        ] {
+            let line = format!(
+                "192.0.2.1 - {user} [21/Oct/2026:08:00:00 +0000] \"GET /admin HTTP/1.1\" 403 10 \"-\" \"x\""
+            );
+            for kind in [ParserKind::NginxCombined, ParserKind::ApacheCombined] {
+                assert_eq!(
+                    parse(kind, &line),
+                    Some(json!({
+                        "remote_addr": "192.0.2.1", "remote_user": user,
+                        "time_local": "21/Oct/2026:08:00:00 +0000",
+                        "request": "GET /admin HTTP/1.1", "method": "GET", "path": "/admin",
+                        "protocol": "HTTP/1.1", "status": 403, "body_bytes_sent": 10,
+                        "http_user_agent": "x",
+                    })),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    /// Bytes above 126 are logged as four characters, so a client can make a line longer than
+    /// `max_line_bytes`.
+    #[test]
+    fn an_access_log_line_that_was_cut_keeps_what_is_there() {
+        let line = r#"192.0.2.1 - - [21/Oct/2026:08:00:00 +0000] "GET /a HTTP/1.1" 403 10 "r\x80\"r" "u\x80u" "extra""#;
+        let bytes = line.find(" 10 ").expect("bytes") + 3;
+        for end in bytes..=line.len() {
+            let fields = parse(ParserKind::NginxCombined, &line[..end]).expect("parsed");
+            assert_eq!(fields["path"], "/a", "{}", &line[..end]);
+            assert_eq!(fields["status"], 403);
+            for (key, whole) in [
+                ("http_referer", r#"r\x80\"r"#),
+                ("http_user_agent", r"u\x80u"),
+            ] {
+                let value = fields.get(key).and_then(Value::as_str).unwrap_or_default();
+                assert!(whole.starts_with(value), "{key}: {value}");
+                assert!(end < line.len() || value == whole);
+            }
+        }
+        // Another format is not taken for one of these.
+        for line in [
+            r#"192.0.2.1 - - [21/Oct/2026:08:00:00 +0000] "GET /a HTTP/1.1" 403 10 0.012 "-" "u""#,
+            r#"192.0.2.1 - - [21/Oct/2026:08:00:00 +0000] "GET /a HTTP/1.1" 403 10 "-" 0.012 "u""#,
+        ] {
+            assert_eq!(parse(ParserKind::NginxCombined, line), None);
+        }
+    }
+
+    #[test]
+    fn a_path_with_spaces_is_kept_whole() {
+        for (request, path) in [
+            (
+                "GET /a b/../../etc/passwd HTTP/1.1",
+                Some("/a b/../../etc/passwd"),
+            ),
+            ("GET / HTTP/1.1 HTTP/1.1", Some("/ HTTP/1.1")),
+            ("GET /a", None),
+            ("GET /a b", None),
+            ("HTTP/1.1", None),
+        ] {
+            let line = format!(
+                "192.0.2.1 - - [21/Oct/2026:08:00:00 +0000] \"{request}\" 400 0 \"-\" \"-\""
+            );
+            let fields = parse(ParserKind::NginxCombined, &line).expect("parsed");
+            assert_eq!(fields["request"], request);
+            assert_eq!(
+                fields.get("path").and_then(Value::as_str),
+                path,
+                "{request}"
+            );
+            assert_eq!(fields.get("method").is_some(), path.is_some(), "{request}");
+        }
     }
 
     #[test]

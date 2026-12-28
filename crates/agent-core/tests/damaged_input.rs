@@ -544,6 +544,86 @@ fn audit_events_read_the_same_however_they_were_written() {
     read_in_pieces("audit pieces", &seeds, 16 * 1024, 40..100, &specs);
 }
 
+/// A reload reads the configuration while the agent runs. Whatever is in it, it is used or refused, and
+/// soon.
+#[test]
+fn a_damaged_configuration_is_refused() {
+    use agent_config::{AgentConfig, presets};
+
+    // The packaged file, with its examples switched on.
+    let packaged = String::from_utf8(read("packaging/common/agent.toml")).expect("utf8");
+    let example = |line: &str| {
+        let line = line.trim_start_matches('#').trim_start();
+        let is_toml = line.starts_with('[')
+            || line
+                .split_once(" = ")
+                .is_some_and(|(k, _)| !k.contains(' '));
+        is_toml.then(|| format!("{line}\n"))
+    };
+    let all = r#"schema_version = 1
+[agent]
+endpoint = "https://ingest.example.com"
+proxy = "http://proxy.example.com:3128"
+state_dir = "/var/lib/wedgetail-agent"
+buffer_max_mb = 512
+presets = ["auto", "linux-containers"]
+disable_rules = ["linux-core.auth"]
+max_open_files = 100
+[limits]
+max_batch_records = 100
+[heartbeat]
+interval_s = 60
+[[rule]]
+id = "app"
+type = "file"
+paths = ["/var/log/app/**/*.log", "/srv/[ab]?.log"]
+exclude = ["*.gz"]
+start_at = "beginning"
+multiline = { pattern = '^\d{4}-\d{2}', negate = true, match = "after", max_lines = 50 }
+parser = "regex"
+regex = '^(?P<time>\S+) (?P<rest>(?:a|b)*.{1,20})$'
+include_match = ['(?i)error', '\bfoo\b']
+redact = [{ pattern = 'password=\S+', replace = "[x]" }]
+sample_rate = 0.5
+rate_limit = { events_per_second = 10, burst = 20 }
+source_label = "app"
+tags = { env = "prod" }
+"#;
+    let mut seeds = files("presets", "toml");
+    seeds.push(
+        packaged
+            .lines()
+            .filter_map(example)
+            .collect::<String>()
+            .into_bytes(),
+    );
+    seeds.push(all.as_bytes().to_vec());
+    let (mut used, mut refused) = (0, 0);
+    attack_times(200, "configuration", &seeds, |data, rng| {
+        let text = String::from_utf8_lossy(data).into_owned();
+        let main = "[agent]\nendpoint = \"https://ingest.example.com\"\npresets = []\n".to_owned();
+        let (main, extra) = if rng.bool() {
+            (text, Vec::new())
+        } else {
+            (main, vec![(PathBuf::from("/etc/x/rules.d/a.toml"), text)])
+        };
+        let os = ["linux", "macos", "windows"][rng.usize(..3)];
+        let dir = Some(PathBuf::from("/etc/x"));
+        let path = Path::new("/etc/x/agent.toml");
+        match AgentConfig::from_sources(path, &main, &extra, presets::BUILTIN, os, dir) {
+            Ok(config) => {
+                RuleProcessor::new(&config.rules).expect("a configuration that was accepted");
+                used += 1;
+            }
+            Err(e) => {
+                assert!(!e.problems.is_empty() && !e.to_string().is_empty());
+                refused += 1;
+            }
+        }
+    });
+    assert!(used > 0 && refused > 0);
+}
+
 /// The agent starts whatever became of the positions it saved, and reads what is written after that.
 #[test]
 fn a_damaged_checkpoint_stops_nothing() {
