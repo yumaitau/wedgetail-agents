@@ -5,11 +5,14 @@
 //! 3. `rate_limit`, a token bucket (dropped events count as `dropped.rate_limited`);
 //! 4. `redact`, on the body and on every string in `fields`, so a secret never reaches the
 //!    disk buffer, the wire or a parser;
-//! 5. the `parser`, which fills `fields` from the redacted body. The parsed strings,
-//!    and the field names of JSON, are redacted too, and if that finds a secret the line only
-//!    held escaped, the line is not sent as it is: JSON is written again from the redacted fields, anything else is left out with
-//!    `attrs.body_removed`. A line the parser does not recognise is kept with
-//!    `attrs.parse_error` naming the parser.
+//! 5. the `parser`, which fills `fields` from the redacted body. The parsed strings, and the
+//!    field names of JSON and logfmt, are redacted too. If that finds a secret, or the line still holds one
+//!    that is escaped, the line is not sent as it is: JSON is written again from the redacted
+//!    fields, anything else is left out with `attrs.body_removed`. A line the parser does not
+//!    recognise is kept with `attrs.parse_error` naming the parser, without its escapes if they
+//!    hid a secret.
+//!
+//! Escapes are undone level by level to look for secrets, in every string.
 //!
 //! Matching uses the raw line, or for events without one (journald, unified log, Windows
 //! Event Log) the event's fields as compact JSON.
@@ -114,7 +117,7 @@ fn match_text(event: &RawEvent) -> Cow<'_, str> {
 /// Redact every string inside `value`. Returns whether that changed anything.
 fn redact_value(compiled: &CompiledRule, value: &mut Value) -> bool {
     match value {
-        Value::String(s) => match compiled.redact(s) {
+        Value::String(s) => match compiled.redact_escaped(s) {
             Some(redacted) if redacted != *s => {
                 *s = redacted;
                 true
@@ -136,17 +139,20 @@ fn redact_all<'a>(compiled: &CompiledRule, values: impl Iterator<Item = &'a mut 
     changed
 }
 
-/// Redact the field names of parsed JSON, which can hold a secret too. Returns whether that
+/// Redact the field names of parsed JSON or logfmt, which can hold a secret too. Returns whether that
 /// changed anything. Other names are fixed, by the parser, the rule or the system.
 fn redact_names(compiled: &CompiledRule, fields: &mut Map<String, Value>) -> bool {
     let mut changed = false;
     for value in fields.values_mut() {
         changed |= redact_names_in(compiled, value);
     }
-    if fields.keys().any(|name| compiled.redact(name).is_some()) {
+    if fields
+        .keys()
+        .any(|name| compiled.redact_escaped(name).is_some())
+    {
         *fields = std::mem::take(fields)
             .into_iter()
-            .map(|(name, value)| match compiled.redact(&name) {
+            .map(|(name, value)| match compiled.redact_escaped(&name) {
                 Some(redacted) => {
                     changed |= redacted != name;
                     (redacted, value)
@@ -168,6 +174,14 @@ fn redact_names_in(compiled: &CompiledRule, value: &mut Value) -> bool {
     }
 }
 
+/// Whether a line that was redacted as it is still holds a secret that is escaped.
+fn hides_a_secret(compiled: &CompiledRule, body: &str) -> bool {
+    body.contains('\\')
+        && compiled
+            .redact_escaped(body)
+            .is_some_and(|redacted| redacted != body)
+}
+
 impl Processor for RuleProcessor {
     fn process(&mut self, mut event: RawEvent) -> Verdict {
         let Some(rule) = self.rules.get_mut(&event.rule_id) else {
@@ -184,15 +198,21 @@ impl Processor for RuleProcessor {
         {
             return Verdict::RateLimited;
         }
+        let parser = &rule.compiled.parser;
         if rule.compiled.has_redactions() {
+            // A parser needs the escapes as they are.
+            let redact = if parser.is_raw() {
+                CompiledRule::redact_escaped
+            } else {
+                CompiledRule::redact
+            };
             if let Some(body) = &mut event.body
-                && let Some(redacted) = rule.compiled.redact(body)
+                && let Some(redacted) = redact(&rule.compiled, body)
             {
                 *body = redacted;
             }
             redact_all(&rule.compiled, event.fields.values_mut());
         }
-        let parser = &rule.compiled.parser;
         if !parser.is_raw()
             && let Some(body) = &event.body
         {
@@ -201,9 +221,12 @@ impl Processor for RuleProcessor {
                     let mut redacted = false;
                     if rule.compiled.has_redactions() {
                         redacted = redact_all(&rule.compiled, fields.values_mut());
-                        if matches!(parser, Parser::Json) {
+                        if matches!(parser, Parser::Json | Parser::Logfmt) {
                             redacted |= redact_names(&rule.compiled, &mut fields);
                         }
+                        // Not everything in the line is in the fields: of a name that is there
+                        // twice, only the last value is.
+                        redacted = redacted || hides_a_secret(&rule.compiled, body);
                     }
                     if redacted {
                         // The line still holds what was just redacted, escaped.
@@ -221,6 +244,9 @@ impl Processor for RuleProcessor {
                     event
                         .attrs
                         .insert("parse_error".into(), Value::from(parser.name()));
+                    if hides_a_secret(&rule.compiled, body) {
+                        event.body = rule.compiled.redact_escaped(body);
+                    }
                 }
             }
         }
@@ -430,6 +456,65 @@ redact = [{ pattern = 'token=[A-Za-z0-9]+' }]"#,
             Some(r#"password="[REDACTED]" level=info"#)
         );
         assert!(!e.attrs.contains_key("body_removed"));
+    }
+
+    /// However deep it is escaped, and whether or not the line can be parsed.
+    #[test]
+    fn no_escaping_hides_a_secret() {
+        const SECRET: &str = "hunter2";
+        let inner = json!({"user": "a", "password": SECRET}).to_string();
+        let once = json!({"log": inner, "n": 1}).to_string();
+        let twice = json!({"log": once, "n": 1}).to_string();
+        let thrice = json!({"log": twice, "n": 1}).to_string();
+        let repeated = once.replace(r#""n":1"#, r#""log":"ok""#);
+        let nginx = r#"{\x22password\x22:\x22hunter2\x22,\x22a\x22:1}"#;
+        let quoted = format!("level=info msg={once:?}");
+        let cef = format!(
+            "CEF:0|V|P|1|9|n|3|msg={}",
+            r#"{\\"password\\":\\"hunter2\\"}"#
+        );
+        for parser in ["raw", "json", "logfmt", "cef", "syslog_rfc3164"] {
+            let mut p = RuleProcessor::new(&[file_rule(&format!(
+                "parser = \"{parser}\"\nredact = [{{ pattern = '\"password\":\"[^\"]*\"' }}]"
+            ))])
+            .expect("processor");
+            for line in [&once, &twice, &thrice, &repeated, nginx, &quoted, &cef] {
+                // Cut anywhere after the secret, as a line that is too long is.
+                let end = line.find(SECRET).expect("secret") + SECRET.len();
+                for cut in (end + 1..=line.len()).filter(|&i| line.is_char_boundary(i)) {
+                    let line = &line[..cut];
+                    if !line[end..].contains('"') && !line[end..].contains("x22") {
+                        // Not even the closing quote that the pattern asks for.
+                        continue;
+                    }
+                    let sent = keep(&mut p, event(Some(line), json!({})));
+                    let sent = String::from_utf8(sent.to_wire_line()).expect("utf-8");
+                    assert!(!sent.contains(SECRET), "{parser}: {line}\n{sent}");
+                    // Written again from its fields, a line has the last value of a name.
+                    let is_kept = ["[REDACTED]", "body_removed", r#""log":"ok""#];
+                    assert!(is_kept.iter().any(|k| sent.contains(k)), "{sent}");
+                }
+            }
+        }
+        // As a field, from journald or an event log.
+        let mut p =
+            RuleProcessor::new(&[rule("redact = [{ pattern = '\"password\":\"[^\"]*\"' }]")])
+                .expect("processor");
+        let sent = keep(
+            &mut p,
+            event(None, json!({"MESSAGE": twice, "path": r"C:\new\x"})),
+        );
+        assert!(
+            !sent.fields["MESSAGE"].to_string().contains(SECRET),
+            "{sent:?}"
+        );
+        // What holds no secret stays as it was.
+        assert_eq!(sent.fields["path"], r"C:\new\x");
+        let line = r#"C:\temp\new "quoted" \u0041"#;
+        assert_eq!(
+            keep(&mut p, event(Some(line), json!({}))).body.as_deref(),
+            Some(line)
+        );
     }
 
     #[test]
