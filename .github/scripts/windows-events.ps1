@@ -113,7 +113,7 @@ function WaitForAll($expected, $words) {
     $events
 }
 $events = WaitForAll $expected $run, 'big.ps1'
-# As someone would who wants to go unseen. Does the subscription live through it?
+# As someone would who wants to go unseen. The subscription lives through it.
 wevtutil sl $tasks /e:false
 wevtutil sl $tasks /e:true
 Register-ScheduledTask -TaskName "$run-toggled" -Action $action | Out-Null
@@ -121,6 +121,7 @@ Unregister-ScheduledTask -TaskName "$run-toggled" -Confirm:$false
 Start-Sleep -Seconds 20
 $toggled = @(Collected | Where-Object { $_.Contains("$run-toggled") -and $_.Contains('"rule_id":"windows-operational.task-scheduler"') })
 Write-Host "after switching the channel off and on at once: $($toggled.Count) events"
+if (-not $toggled) { throw 'nothing was collected after switching the channel off and on at once' }
 $script = @(Find $events $expected[9])
 if ($script.Count -ne 1 -or -not $script[0].Contains("$run-script-start") -or -not $script[0].Contains('"script_block_parts"')) {
     throw "the script did not arrive once, whole and put together from its parts ($($script.Count) events)"
