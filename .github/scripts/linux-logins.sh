@@ -2,7 +2,7 @@
 # Log in, use sudo, and add and delete a user on this Linux host, and look for each in the buffer of
 # the agent that runs here with the linux-core preset. For CI.
 #
-#   linux-logins.sh file       # the messages are read from /var/log/auth.log
+#   linux-logins.sh file       # the messages are read from /var/log/auth.log (or secure)
 #   linux-logins.sh journald   # ... from the journal
 set -euxo pipefail
 here=$(dirname "$0")

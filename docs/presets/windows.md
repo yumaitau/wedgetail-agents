@@ -362,7 +362,9 @@ reassembled the same way.
   Log service, a structured query with 60 ids still filters, and a subscription resumes after
   its bookmark.
 - In CI, on Windows Server 2022 and 2025 with the MSI installed: a local account that is
-  created, added to a group, removed from it, renamed and deleted is collected from Security.
+  created, added to a group, removed from it, renamed and deleted is collected from Security, and
+  so are a failed logon, a program with its command line, a new service, scheduled task, firewall
+  rule and WMI subscription, a BITS transfer, and a long script as one event.
 - On the same runners, by hand (`.github/scripts/windows-e2e.ps1`): the service runs as LocalService in Event Log Readers
   with every default preset collector running, Security included; `status` reports audit
   policy gaps and the 4688 command line setting; events generated for each preset (failed

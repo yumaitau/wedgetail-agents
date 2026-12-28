@@ -1,0 +1,100 @@
+# Do what the Windows presets are for on this machine, and look for each event in the buffer of the
+# installed agent. For CI only: it changes the audit policy and PowerShell logging, and makes and
+# removes a service, a scheduled task, a firewall rule and a WMI subscription. Never run it on a real
+# host. Nothing is sent: there is no such endpoint.
+
+$ErrorActionPreference = 'Stop'
+$data = "$env:ProgramData\Wedgetail"
+$run = "wtci$(Get-Random -Maximum 999999)"
+$work = Join-Path $env:RUNNER_TEMP $run
+New-Item -ItemType Directory -Force $work | Out-Null
+
+# What docs/presets/windows.md recommends. The agent never changes any of it.
+foreach ($guid in '0CCE9215', '0CCE922B', '0CCE9211', '0CCE9227', '0CCE9232') {
+    auditpol /set "/subcategory:{$guid-69AE-11D9-BED3-505054503030}" /success:enable /failure:enable | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "auditpol failed for $guid" }
+}
+reg add 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' /v ProcessCreationIncludeCmdLine_Enabled /t REG_DWORD /d 1 /f | Out-Null
+reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' /v EnableScriptBlockLogging /t REG_DWORD /d 1 /f | Out-Null
+wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
+# A channel that was off when the agent subscribed gives it nothing once it is on: reload.
+Set-Content -Path "$data\agent.toml" -Value 'endpoint = "https://ingest.example.invalid"' -Encoding utf8NoBOM
+sc.exe control WedgetailAgent paramchange | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'the agent could not be told to reload' }
+Start-Sleep -Seconds 10
+
+cmd /c "net use \\127.0.0.1\IPC$ /user:$run-nobody Wrong-Passw0rd-1 >nul 2>&1"
+cmd /c "echo $run-process >nul"
+sc.exe create "$run-service" binPath= 'C:\Windows\System32\cmd.exe /c exit 0' | Out-Null
+sc.exe delete "$run-service" | Out-Null
+$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit 0'
+Register-ScheduledTask -TaskName "$run-task" -Action $action | Out-Null
+Unregister-ScheduledTask -TaskName "$run-task" -Confirm:$false
+New-NetFirewallRule -DisplayName "$run-firewall" -Direction Inbound -Protocol TCP -LocalPort 4444 -Action Allow | Out-Null
+Remove-NetFirewallRule -DisplayName "$run-firewall"
+# Long enough to be logged in several parts.
+$lines = @("# $run-script-start") + (1..1500 | ForEach-Object { "`$wtLine$_ = 'line $_ of a script that is long enough to be split'" }) + @("# $run-script-end")
+Set-Content -Path "$work\big.ps1" -Value $lines
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$work\big.ps1"
+# A program that WMI would start: a way to stay on a host. The filter never matches.
+$in = @{ Namespace = 'root/subscription' }
+$filter = New-CimInstance @in -ClassName __EventFilter -Property @{
+    Name = "$run-filter"; EventNamespace = 'root/cimv2'; QueryLanguage = 'WQL'
+    Query = "SELECT * FROM __InstanceCreationEvent WITHIN 3600 WHERE TargetInstance ISA 'Win32_Process' AND TargetInstance.Name = '$run.exe'"
+}
+$consumer = New-CimInstance @in -ClassName CommandLineEventConsumer -Property @{
+    Name = "$run-consumer"; CommandLineTemplate = 'cmd.exe /c exit 0'
+}
+$binding = New-CimInstance @in -ClassName __FilterToConsumerBinding -Property @{ Filter = [ref]$filter; Consumer = [ref]$consumer }
+Start-Sleep -Seconds 2
+$binding, $consumer, $filter | Remove-CimInstance
+# Not every session may use BITS.
+$bits = $true
+try {
+    Start-BitsTransfer -DisplayName "$run-bits" -Destination "$work\sums" `
+        -Source 'https://github.com/yumaitau/wedgetail-agents/releases/download/v0.1.0/SHA256SUMS'
+} catch { $bits = $false; Write-Host "no BITS transfer here: $_" }
+
+$expected = @(
+    @('a failed logon', 'windows-security.logon', 4625, "$run-nobody"),
+    @('a program and its command line', 'windows-security.process', 4688, "$run-process"),
+    @('a new service, in Security', 'windows-security.services', 4697, "$run-service"),
+    @('a new service, in System', 'windows-system.core', 7045, "$run-service"),
+    @('a new scheduled task, in Security', 'windows-security.services', 4698, "$run-task"),
+    @('a new scheduled task, in its own log', 'windows-operational.task-scheduler', 106, "$run-task"),
+    @('a new firewall rule, in Security', 'windows-security.policy', 4946, "$run-firewall"),
+    @('a new firewall rule, in its own log', 'windows-operational.firewall', $null, "$run-firewall"),
+    @('a WMI subscription', 'windows-operational.wmi', 5861, "$run-consumer"),
+    @('a script, whole', 'windows-powershell.operational', 4104, "$run-script-end"),
+    @('PowerShell started', 'windows-powershell.classic', 400, 'big.ps1')
+)
+if ($bits) { $expected += , @('a BITS transfer', 'windows-operational.bits', 59, "$run-bits") }
+
+function Collected {
+    foreach ($segment in Get-ChildItem "$data\state\buffer" -Filter *.seg) {
+        $file = [IO.File]::Open($segment.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+        try { [IO.StreamReader]::new($file).ReadToEnd() -split '(?=\{"v":1,)' } finally { $file.Dispose() }
+    }
+}
+function Find($events, $want) {
+    $rule, $id, $text = $want[1..3]
+    $events | Where-Object {
+        $_.Contains("`"rule_id`":`"$rule`"") -and $_.Contains($text) -and ($null -eq $id -or $_.Contains("`"EventID`":$id,"))
+    }
+}
+$deadline = (Get-Date).AddSeconds(90)
+do {
+    Start-Sleep -Seconds 3
+    $events = @(Collected | Where-Object { $_.Contains($run) -or $_.Contains('big.ps1') })
+    $missing = @($expected | Where-Object { -not (Find $events $_) })
+} while ($missing -and (Get-Date) -lt $deadline)
+foreach ($want in $expected) { Write-Host "$(@(Find $events $want).Count) x $($want[0]) ($($want[1]), $($want[2]))" }
+if ($missing) {
+    Get-Content "$data\state\agent.log" -Tail 40
+    throw "not collected: $(($missing | ForEach-Object { $_[0] }) -join '; ')"
+}
+$script = @(Find $events $expected[9])
+if ($script.Count -ne 1 -or -not $script[0].Contains("$run-script-start") -or -not $script[0].Contains('"script_block_parts"')) {
+    throw "the script did not arrive once, whole and put together from its parts ($($script.Count) events)"
+}
+Remove-Item $work -Recurse -Force

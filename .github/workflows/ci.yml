@@ -345,6 +345,23 @@ jobs:
           # What dnf wrote about this very upgrade.
           python3 .github/scripts/buffered.py linux-core.dnf < rhel.bin | tee dnf.log
           grep -q 'wedgetail-agent-999.0.0' dnf.log
+          # As RHEL comes, with rsyslog. Only root may read /var/log/secure, so the agent reads the
+          # journal.
+          docker cp .github/scripts rhel:/scripts
+          docker exec rhel bash -euxc '
+            dnf install -y openssh-server openssh-clients sudo rsyslog python3
+            systemctl enable --now rsyslog
+            useradd ci
+            usermod -p "*" ci
+            echo "ci ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ci
+            logger -p authpriv.info "wt: rsyslog writes this"
+            sleep 2
+            grep -q "wt: rsyslog writes this" /var/log/secure
+            test "$(stat -c "%a %U" /var/log/secure)" = "600 root"
+            systemctl restart wedgetail-agent
+            sleep 8
+          '
+          docker exec -u ci -w /tmp rhel /scripts/linux-logins.sh journald
           docker rm -f rhel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -493,6 +510,9 @@ jobs:
           } while ($missing -and (Get-Date) -lt $deadline)
           if ($missing) { throw "not collected: $missing (found $($events.Count) events of the account)" }
           Write-Host "collected $($events.Count) events of the account: created, added, removed, renamed, deleted"
+      - name: Logons, programs, services, tasks, scripts and more are collected
+        shell: pwsh
+        run: .github/scripts/windows-events.ps1
       - name: Upgrade without any property keeps the agent configured and running
         shell: pwsh
         run: |
