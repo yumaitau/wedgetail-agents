@@ -475,6 +475,19 @@ jobs:
             journalctl -o json --no-pager UNIT="$unit"
             exit 1
           '
+          # The journal wiped while the agent reads it, as by someone who hides what they did.
+          docker exec rhel bash -euxc '
+            rm -rf /run/log/journal/* /var/log/journal/*
+            systemctl restart systemd-journald
+            useradd wt-after-wipe
+            for _ in $(seq 60); do
+              if grep -qaF "name=wt-after-wipe" /var/lib/wedgetail-agent/buffer/*.seg; then exit 0; fi
+              sleep 1
+            done
+            wedgetail-agent status
+            journalctl --no-pager -n 40
+            exit 1
+          '
           # As after a reboot: RHEL keeps its journal in memory unless told otherwise, so the entry
           # that was read last is gone.
           docker exec rhel bash -euxc '
