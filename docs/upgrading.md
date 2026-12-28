@@ -146,6 +146,10 @@ sudo wedgetail-agent enrol --force < token.txt
   network protection blocked.
 - `windows-system.service-stopped` knows the names that Defender and the firewall have on Windows Server
   2016 and 2019.
+- The preset `linux-containers` has new rules for CRI-O, Podman, k3s and RKE2, and reads the API server
+  audit logs of the last two.
+- The end of a longer apt run, and entries with a comment, have fields now (`end_date`, `error`,
+  `comment`, `disappeared`), not a `parse_error`.
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), package changes from dnf 5, and from Sysmon and Defender what was left out so far, such as
   WMI persistence, tampering with either of them, and items put back from quarantine.

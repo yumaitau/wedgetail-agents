@@ -8,7 +8,7 @@ files ([`presets/linux/`](../../presets/linux)) compiled into the agent, using t
 | --- | --- | --- |
 | `linux-core` | always | authentication (sshd, sudo, su, PAM, logind, polkit, account changes), security-relevant kernel messages, cron and systemd timers, firewall services, security services that are stopped, package managers, login records |
 | `linux-auditd` | when auditd is running (its pid file names a live `auditd`) or `/var/log/audit/audit.log` can be opened | the audit log, records merged per event |
-| `linux-containers` | only when named: `presets = ["auto", "linux-containers"]` | Docker, containerd and kubelet journals, Kubernetes API server audit log |
+| `linux-containers` | only when named: `presets = ["auto", "linux-containers"]` | Docker, containerd, CRI-O, Podman, kubelet, k3s and RKE2 journals, Kubernetes API server audit log |
 
 Every rule id starts with its preset id, so a rule can be switched off on its own. An id also
 switches off the rules under it: `linux-core.auth` switches off `linux-core.auth`,
@@ -106,7 +106,7 @@ manager is installed (`/var/lib/dpkg/status`, `/var/log/apt`, `/usr/bin/dnf`, `y
 | `linux-core.firewall` | journald | units `firewalld.service`, `ufw.service` (packet LOG lines are kernel messages) | `journald` | journal fields | journal |
 | `linux-core.services` | journald | systemd (`_PID=1`) messages that a security service started, stopped, failed or was killed: firewalls, auditd, syslog, AppArmor, fail2ban, CrowdSec, ClamAV, `wedgetail-agent`, and the agents of CrowdStrike, Defender, SentinelOne, Carbon Black, Cortex XDR, Trend Micro, Wazuh, Elastic, osquery, Falco and Sysmon | `journald` | journal fields | journal |
 | `linux-core.dpkg` | file | `/var/log/dpkg.log`: install, upgrade, remove, purge | `linux.package` | regex | dpkg installed |
-| `linux-core.apt` | file | `/var/log/apt/history.log`, one event per `Start-Date` ... `End-Date` entry | `linux.package` | multiline + regex | apt installed |
+| `linux-core.apt` | file | `/var/log/apt/history.log`, one event per `Start-Date` ... `End-Date` entry; when apt runs for more than 3 seconds the end of it (`end_date`, `error`, `disappeared`) is an event of its own | `linux.package` | multiline + regex | apt installed |
 | `linux-core.dnf` | file | `/var/log/dnf.rpm.log` (dnf 4: RHEL 8/9, Amazon Linux 2023): Installed, Upgrade(d), Downgrade(d), Erase, Reinstall(ed), Obsolete(d) | `linux.package` | regex | dnf installed |
 | `linux-core.dnf5` | file | `/var/log/dnf5.log` (dnf 5: Fedora 41 and later): install, uninstall; an upgrade is one of each | `linux.package` | regex | dnf 5 installed |
 | `linux-core.yum` | file | `/var/log/yum.log` (yum 3: RHEL 7, Amazon Linux 2) | `linux.package` | regex | yum (not dnf) installed |
@@ -118,7 +118,10 @@ manager is installed (`/var/lib/dpkg/status`, `/var/log/apt`, `/usr/bin/dnf`, `y
 | `linux-containers.docker` | journald | unit `docker.service` | `journald` | journal fields | journal |
 | `linux-containers.containerd` | journald | unit `containerd.service` | `journald` | journal fields | journal |
 | `linux-containers.kubelet` | journald | unit `kubelet.service` | `journald` | journal fields | journal |
-| `linux-containers.k8s-audit` | file | `/var/log/kubernetes/audit/*.log` (API server `--audit-log-path`), JSON lines | `file` | `json` | preset selected |
+| `linux-containers.crio` | journald | unit `crio.service` | `journald` | journal fields | journal |
+| `linux-containers.k3s` | journald | units `k3s.service`, `k3s-agent.service`, `rke2-server.service`, `rke2-agent.service` | `journald` | journal fields | journal |
+| `linux-containers.podman` | journald | `SYSLOG_IDENTIFIER=podman`: containers, images, pods and volumes created, started, removed and so on, without health checks | `journald` | journal fields | journal |
+| `linux-containers.k8s-audit` | file | `/var/log/kubernetes/audit/*.log` (API server `--audit-log-path`), and `/var/lib/rancher/k3s/server/logs/audit.log` and `/var/lib/rancher/rke2/server/logs/audit.log`, JSON lines | `file` | `json` | preset selected |
 
 The kernel filter keeps messages matching any of: `taints kernel`, `tainting kernel`,
 `module verification failed`, `Loading of unsigned module`, `Lockdown:` (out-of-tree and
