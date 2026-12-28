@@ -448,6 +448,18 @@ jobs:
             exit 1
           }
           docker exec -u ci -w /tmp rhel /scripts/linux-logins.sh journald
+          # systemd on RHEL writes what a unit is described as, here the command, not its name.
+          docker exec rhel bash -euxc '
+            unit=$(systemd-run --on-active=1 true 2>&1 | grep -oE "run-[A-Za-z0-9-]+\.timer" | head -n 1)
+            test -n "$unit"
+            for _ in $(seq 20); do
+              grep -ahoE "\"rule_id\":\"linux-core\.timers\".{0,400}" /var/lib/wedgetail-agent/buffer/*.seg > /tmp/timers || true
+              if grep -F "\"UNIT\":\"$unit\"" /tmp/timers; then exit 0; fi
+              sleep 1
+            done
+            journalctl -o json --no-pager UNIT="$unit"
+            exit 1
+          '
           # As after a reboot: RHEL keeps its journal in memory unless told otherwise, so the entry
           # that was read last is gone.
           docker exec rhel bash -euxc '

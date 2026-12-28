@@ -34,9 +34,10 @@ units = ["k3s.service", "k3s-agent.service", "rke2-server.service", "rke2-agent.
 [[rule]]
 id = "linux-containers.podman"
 type = "journald"
-# Podman has no daemon: each command writes what it did to containers, images, pods and volumes.
+# Podman has no daemon: each command writes what it did to containers, images, pods and volumes. What
+# is in brackets, such as labels, is up to who makes the container.
 matches = ["SYSLOG_IDENTIFIER=podman"]
-exclude_match = ['"MESSAGE":"[^"]* container health_status ']
+exclude_match = ['"MESSAGE":"[^"(]* container health_status ']
 
 [[rule]]
 id = "linux-containers.k8s-audit"
