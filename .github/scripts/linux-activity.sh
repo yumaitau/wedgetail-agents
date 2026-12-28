@@ -23,7 +23,8 @@ sudo apt-get purge -y hello
 sudo systemctl reload docker
 # An image with nothing in it: there is nothing to download, and the container never runs.
 tar -cf - -T /dev/null | sudo podman --events-backend=journald import - "localhost/$token"
-sudo podman --events-backend=journald create --name "$token" "localhost/$token" true
+sudo podman --events-backend=journald create --name "$token" \
+    --label "note=a container health_status label" "localhost/$token" true
 sudo podman rm "$token"
 sudo podman rmi "localhost/$token"
 python3 - "$token" "$unit" "$(id -un)" <<'PY'

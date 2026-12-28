@@ -18,6 +18,8 @@ pub const FIELDS: &[&str] = &[
     "MESSAGE",
     "_SYSTEMD_UNIT",
     "SYSLOG_IDENTIFIER",
+    // The unit that a message of systemd is about. The text may only have its description.
+    "UNIT",
     "_PID",
     "_UID",
     "PRIORITY",

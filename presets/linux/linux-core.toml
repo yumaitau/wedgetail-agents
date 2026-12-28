@@ -129,9 +129,10 @@ type = "journald"
 source_type = "linux.cron"
 # systemd (PID 1) starting timer units, and transient units made by systemd-run
 # (run-u<id>.service / .timer, since systemd 257 run-p<pid>-i<id>.service), a common
-# persistence technique.
+# persistence technique. The text has the name of the unit, or as on RHEL 8 and 9 only its description,
+# which for systemd-run is the command: UNIT has the name everywhere.
 matches = ["_PID=1"]
-include_match = ['"MESSAGE":"[^"]*\.timer\b', '"MESSAGE":"[^"]*\brun-[A-Za-z0-9-]+\.(?:service|timer)\b']
+include_match = ['"UNIT":"(?:[^"]*\.timer|run-[A-Za-z0-9-]+\.service)"', '"MESSAGE":"[^"]*\.timer\b', '"MESSAGE":"[^"]*\brun-[A-Za-z0-9-]+\.(?:service|timer)\b']
 
 # --- Firewall services ----------------------------------------------------------------------
 
