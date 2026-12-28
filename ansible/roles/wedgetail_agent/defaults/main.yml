@@ -9,7 +9,7 @@ wedgetail_agent_purge: false
 
 # Package. Downloaded from the release, or copied from the controller with
 # wedgetail_agent_package_src. Either way it is checked against SHA256SUMS before install.
-wedgetail_agent_version: "0.1.0"
+wedgetail_agent_version: "0.1.1"
 wedgetail_agent_package_revision: "1"
 wedgetail_agent_release_url: "https://github.com/yumaitau/wedgetail-agents/releases/download/v{{ wedgetail_agent_version }}"
 wedgetail_agent_package_src: ""

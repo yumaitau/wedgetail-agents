@@ -27,7 +27,7 @@ argument_specs:
           - Revoke the host in the Wedgetail console first.
       wedgetail_agent_version:
         type: str
-        default: "0.1.0"
+        default: "0.1.1"
         description: Release to install (without the leading v).
       wedgetail_agent_package_revision:
         type: str

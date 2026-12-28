@@ -31,7 +31,7 @@ roles_path = roles:/path/to/wedgetail-agents/ansible/roles
   roles:
     - role: wedgetail_agent
       vars:
-        wedgetail_agent_version: 0.1.0
+        wedgetail_agent_version: 0.1.1
         wedgetail_agent_endpoint: https://abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws/
         wedgetail_agent_presets: [auto]
         # From Ansible Vault (ansible-vault encrypt_string), never in plain text.
@@ -117,7 +117,7 @@ the role.
 | --- | --- | --- |
 | `wedgetail_agent_state` | `present` | `present` or `absent` |
 | `wedgetail_agent_purge` | `false` | With `absent`: also delete `/etc/wedgetail-agent`, the state directory (credential, unsent events) and the `wedgetail-agent` user and group |
-| `wedgetail_agent_version` | `0.1.0` | Release to install |
+| `wedgetail_agent_version` | `0.1.1` | Release to install |
 | `wedgetail_agent_package_revision` | `1` | Package revision in the file name |
 | `wedgetail_agent_release_url` | `https://github.com/yumaitau/wedgetail-agents/releases/download/v{{ wedgetail_agent_version }}` | Where the packages, `SHA256SUMS` and bundles are (a mirror for offline hosts) |
 | `wedgetail_agent_package_src` | `""` | A `.deb`/`.rpm` on the controller to copy instead of downloading |

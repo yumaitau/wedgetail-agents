@@ -16,9 +16,9 @@ install if one of these is a link.
 ```powershell
 cargo build --release --workspace
 wix build packaging/windows/wedgetail-agent.wxs -arch x64 `
-  -d Version=0.1.0 -d BinPath=target/release/wedgetail-agent.exe `
+  -d Version=0.1.1 -d BinPath=target/release/wedgetail-agent.exe `
   -d CaPath=target/release/wedgetail_msi.dll `
-  -d ConfigPath=packaging/common/agent.toml -o wedgetail-agent-0.1.0-x86_64.msi
+  -d ConfigPath=packaging/common/agent.toml -o wedgetail-agent-0.1.1-x86_64.msi
 ```
 
 `wedgetail_msi.dll` holds the installer's custom actions (`crates/agent-msi`).
@@ -38,7 +38,7 @@ upgrade needs none of them: it keeps `agent.toml` and the enrolment, and starts 
 | `ADD_EVENT_LOG_READERS` | `1` (default) or `0` | `1` adds `NT AUTHORITY\LOCAL SERVICE` to the built-in Event Log Readers group (`S-1-5-32-573`), which the Security and Sysmon presets need. `0` leaves group membership alone. |
 
 ```powershell
-msiexec /i wedgetail-agent-0.1.0-x86_64.msi /qn /l*v install.log `
+msiexec /i wedgetail-agent-0.1.1-x86_64.msi /qn /l*v install.log `
   ENDPOINT=https://abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws/ `
   PRESETS=auto
 ```
@@ -113,7 +113,7 @@ it; an upgrade or repair sets it back.
 A Win32 app (`.intunewin` holding the MSI), install command run as System:
 
 ```text
-msiexec /i wedgetail-agent-0.1.0-x86_64.msi /qn ENDPOINT=https://<your ingest URL>/ PRESETS=auto ENROLTOKEN=wge_...
+msiexec /i wedgetail-agent-0.1.1-x86_64.msi /qn ENDPOINT=https://<your ingest URL>/ PRESETS=auto ENROLTOKEN=wge_...
 ```
 
 Uninstall command `msiexec /x {product code} /qn`; detection rule: the MSI product code, or the

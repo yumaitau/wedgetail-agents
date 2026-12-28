@@ -3,7 +3,7 @@
   Wedgetail agent MSI (WiX v4/v5 schema).
 
     wix build packaging/windows/wedgetail-agent.wxs -arch x64 \
-      -d Version=0.1.0 -d BinPath=target\x86_64-pc-windows-msvc\release\wedgetail-agent.exe \
+      -d Version=0.1.1 -d BinPath=target\x86_64-pc-windows-msvc\release\wedgetail-agent.exe \
       -d CaPath=target\x86_64-pc-windows-msvc\release\wedgetail_msi.dll \
       -d ConfigPath=packaging\common\agent.toml -o wedgetail-agent.msi
 
