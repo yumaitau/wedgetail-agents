@@ -89,6 +89,12 @@ fn line_key(trimmed: &str) -> Option<&str> {
     .then_some(key)
 }
 
+/// Whether `text` sets an endpoint, in `[agent]` or at the top. The agent was never configured
+/// without one.
+pub fn has_endpoint(text: &str) -> bool {
+    text.lines().any(|l| line_key(l.trim()) == Some("endpoint"))
+}
+
 /// Unclosed `[` minus `]` on a line, outside strings and comments: how far a multi-line array
 /// value is from its end.
 fn bracket_depth(line: &str) -> i32 {
@@ -223,6 +229,19 @@ mod tests {
             ));
         }
         keys
+    }
+
+    #[test]
+    fn an_agent_without_an_endpoint_is_not_configured() {
+        assert!(!has_endpoint(PACKAGED));
+        assert!(!has_endpoint(""));
+        assert!(has_endpoint(
+            "[agent]\r\n  endpoint=\"https://x.example\"\r\n"
+        ));
+        assert!(has_endpoint(&set_agent_keys(
+            PACKAGED,
+            &keys("https://x.example", None)
+        )));
     }
 
     #[test]

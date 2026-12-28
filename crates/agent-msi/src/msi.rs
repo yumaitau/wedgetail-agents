@@ -82,6 +82,18 @@ pub extern "system" fn WedgetailConfigure(install: MSIHANDLE) -> u32 {
     finish(install, "WedgetailConfigure", result)
 }
 
+/// Fails an upgrade to a version that would not start with the configuration there is.
+/// CustomActionData: `<wedgetail-agent.exe>|<agent.toml>`.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn WedgetailCheck(install: MSIHANDLE) -> u32 {
+    let result = custom_action_data(install).and_then(|data| {
+        let (exe, config) = data.split_once('|').ok_or("malformed CustomActionData")?;
+        check(install, Path::new(exe), Path::new(config))
+    });
+    finish(install, "WedgetailCheck", result)
+}
+
 /// Enrolment with ENROLTOKEN, given to `enrol` on standard input.
 /// CustomActionData: `<wedgetail-agent.exe>|<agent.toml>|<state dir>|<ENROLTOKEN>`.
 #[unsafe(no_mangle)]
@@ -297,6 +309,31 @@ fn configure(
     Ok(())
 }
 
+fn check(install: MSIHANDLE, exe: &Path, config_path: &Path) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    match File::open(config_path) {
+        Ok(file) => file.take(MAX_CONFIG_BYTES).read_to_end(&mut bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => Err(e),
+    }
+    .map_err(|e| format!("{}: {e}", config_path.display()))?;
+    if !config::has_endpoint(&String::from_utf8_lossy(&bytes)) {
+        // Installed, but not configured yet.
+        return Ok(());
+    }
+    let output = run(exe, &["check-config", "--config"], config_path, None)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    log_output(install, "check-config", &output);
+    Err(format!(
+        "this version does not accept {} ({}); correct it and install again, the version from \
+         before goes on",
+        config_path.display(),
+        output.status
+    ))
+}
+
 fn enrol(
     install: MSIHANDLE,
     exe: &Path,
@@ -371,12 +408,12 @@ fn run(exe: &Path, args: &[&str], path: &Path, stdin: Option<&str>) -> Result<Ou
         .map_err(|e| format!("cannot run {}: {e}", exe.display()))
 }
 
+/// Line by line, so that a search of the installer log for `Wedgetail:` finds all of it.
 fn log_output(install: MSIHANDLE, what: &str, output: &Output) {
     for stream in [&output.stdout, &output.stderr] {
         let text = String::from_utf8_lossy(stream);
-        let text = text.trim();
-        if !text.is_empty() {
-            log(install, &format!("{what}: {text}"));
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            log(install, &format!("{what}: {}", line.trim_end()));
         }
     }
 }

@@ -914,7 +914,13 @@ mod tests {
         let mut s = shipper(&server.url, 100);
         assert!(s.ship_once(&buf, &Stop::new()).expect("ship"));
         let reqs = server.requests();
-        assert_eq!(reqs.len(), 2);
+        // It once got four on a very busy machine, and there was nothing to tell whose they were.
+        let who = |r: &Request| {
+            let id = r.headers.get("x-wedgetail-batch-id").cloned();
+            (r.at - reqs[0].at, r.path.clone(), id, r.lines.len())
+        };
+        let got: Vec<_> = reqs.iter().map(who).collect();
+        assert_eq!(got.len(), 2, "{got:?}");
         assert!(
             reqs[1].at - reqs[0].at >= Duration::from_secs(1),
             "waited {:?}",

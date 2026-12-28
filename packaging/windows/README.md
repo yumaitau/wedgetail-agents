@@ -29,6 +29,10 @@ All optional. Without any, a first install puts the files and the service in pla
 stopped until you set `endpoint` in `agent.toml` and enrol (the agent guide's manual steps). An
 upgrade needs none of them: it keeps `agent.toml` and the enrolment, and starts the service again.
 
+An upgrade checks `agent.toml` and `rules.d` with the new version first. If that refuses them, or
+another step fails, the upgrade ends with exit code 1603 and Windows puts the old version back. The
+reason is in the installer log, in lines starting `Wedgetail:`.
+
 | Property | Value | What the installer does |
 | --- | --- | --- |
 | `ENDPOINT` | Your ingest URL, `https://...` | Sets `endpoint` under `[agent]` in `agent.toml`, and starts the service at the end of the install. |
