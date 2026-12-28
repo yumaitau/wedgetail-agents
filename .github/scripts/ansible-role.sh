@@ -83,6 +83,23 @@ sudo wedgetail-agent status | tee "$work/status.log"
 grep -Eq '^ +ci-added +running' "$work/status.log" || fail 'the new rule does not run'
 if grep -q '^ *ci-journal ' "$work/status.log"; then fail 'the removed rule still runs'; fi
 
+section 'A configuration that the agent refuses leaves the files as they were'
+files() { sudo find /etc/wedgetail-agent -type f -exec sha256sum {} + | sort -k 2; }
+sudo install -m 0600 /dev/stdin /etc/wedgetail-agent/rules.d/by-hand.toml <<< $'[[rule]]\nid = "by-hand"\ntype = "journald"'
+files > "$work/before"
+bad='{"wedgetail_agent_buffer_max_mb": 512, "wedgetail_agent_rules_d_exclusive": true,
+  "wedgetail_agent_rules_d": {"ci-errors": [{"id": "ci-changed", "type": "journald"}], "ci-bad": [{"id": "Bad Id", "type": "journald"}]}}'
+if playbook "${new[@]}" -e "$bad" > "$work/bad.log" 2>&1; then fail 'an invalid configuration was accepted'; fi
+grep -q 'ci-bad.toml:[0-9]*: rule .*Bad Id' "$work/bad.log" || { cat "$work/bad.log"; fail 'the problem is not shown'; }
+files | diff "$work/before" -
+test "$(agent_pid)" = "$before"
+section 'Once it is corrected, it is all applied'
+playbook "${new[@]}" -e "${bad/Bad Id/ci-good}"
+sudo grep -q '^buffer_max_mb = 512$' /etc/wedgetail-agent/agent.toml
+test "$(sudo ls -A /etc/wedgetail-agent/rules.d | tr '\n' ' ')" = 'ci-bad.toml ci-errors.toml '
+sleep 8
+sudo wedgetail-agent status | grep -E '^ +ci-good +running'
+
 section 'Remove and purge'
 gone=(-e wedgetail_agent_state=absent -e wedgetail_agent_purge=true)
 playbook "${gone[@]}"

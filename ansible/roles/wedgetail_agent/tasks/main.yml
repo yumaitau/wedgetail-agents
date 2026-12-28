@@ -22,13 +22,36 @@
     - name: Install the package
       ansible.builtin.include_tasks: install.yml
 
-    - name: Configure the agent
-      ansible.builtin.include_tasks: configure.yml
-      when: wedgetail_agent_manage_config | bool
+    # With files that the agent refuses it would go on, but not start again. And the next run, once they
+    # are corrected, would find some as they should be and not reload it.
+    - name: Configure the agent, or leave the files as they were
+      block:
+        - name: Configure the agent
+          ansible.builtin.include_tasks: configure.yml
+          when: wedgetail_agent_manage_config | bool
 
-    - name: Check the configuration
-      ansible.builtin.command:
-        argv: [wedgetail-agent, check-config, --config, "{{ wedgetail_agent__config_path }}"]
+        - name: Check the configuration
+          ansible.builtin.command:
+            argv: [wedgetail-agent, check-config, --config, "{{ wedgetail_agent__config_path }}"]
+          changed_when: false
+      rescue:
+        - name: Put the files back
+          ansible.builtin.include_tasks: restore.yml
+          when: wedgetail_agent_manage_config | bool
+
+        - name: Report the refused configuration
+          ansible.builtin.fail:
+            msg: >-
+              {{ 'The files in ' ~ wedgetail_agent__config_dir ~ ' are as they were before. '
+                 if wedgetail_agent_manage_config | bool else '' }}{{
+                 ansible_failed_result.stderr | default('', true)
+                 or ansible_failed_result.msg | default('The configuration was refused.', true) }}
+
+    - name: Remove the copies of the files from before
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ wedgetail_agent__copies | default([]) }}"
       changed_when: false
 
     - name: Enrol the host

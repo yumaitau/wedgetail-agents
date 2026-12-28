@@ -17,6 +17,13 @@
     group: "{{ wedgetail_agent__user }}"
     mode: "0750"
 
+- name: Look at the files that are there
+  ansible.builtin.find:
+    paths: "{{ wedgetail_agent__config_dir }}"
+    patterns: "*.toml"
+    recurse: true
+  register: wedgetail_agent__files_before
+
 - name: Write agent.toml
   ansible.builtin.template:
     src: "{{ wedgetail_agent_config_template }}"
@@ -24,6 +31,8 @@
     owner: root
     group: "{{ wedgetail_agent__user }}"
     mode: "0640"
+    backup: true
+  register: wedgetail_agent__main_written
   notify: Reload wedgetail-agent
 
 - name: Check rules.d names are plain file names
@@ -45,9 +54,11 @@
     owner: root
     group: "{{ wedgetail_agent__user }}"
     mode: "0640"
+    backup: true
   loop: "{{ wedgetail_agent_rules_d | dict2items }}"
   loop_control:
     label: "{{ item.key }}.toml"
+  register: wedgetail_agent__rules_written
   notify: Reload wedgetail-agent
 
 - name: Remove rules.d files the role does not manage
@@ -59,6 +70,19 @@
         patterns: "*.toml"
       register: wedgetail_agent__rules_d_found
 
+    - name: Keep a copy of the unmanaged rules.d files
+      ansible.builtin.copy:
+        src: "{{ item.path }}"
+        dest: "{{ item.path }}~"
+        remote_src: true
+        mode: preserve
+      loop: "{{ wedgetail_agent__rules_d_found.files }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      when: (item.path | basename | regex_replace('\.toml$', '')) not in wedgetail_agent_rules_d
+      register: wedgetail_agent__rules_kept
+      changed_when: false
+
     - name: Remove the unmanaged rules.d files
       ansible.builtin.file:
         path: "{{ item.path }}"
@@ -68,3 +92,11 @@
         label: "{{ item.path | basename }}"
       when: (item.path | basename | regex_replace('\.toml$', '')) not in wedgetail_agent_rules_d
       notify: Reload wedgetail-agent
+
+- name: Note the copies that were made
+  ansible.builtin.set_fact:
+    wedgetail_agent__copies: >-
+      {{ ([wedgetail_agent__main_written] + wedgetail_agent__rules_written.results | default([]))
+         | selectattr('backup_file', 'defined') | map(attribute='backup_file') | list
+         + wedgetail_agent__rules_kept.results | default([])
+         | selectattr('dest', 'defined') | map(attribute='dest') | list }}

@@ -1,0 +1,50 @@
+---
+# After the agent refused the configuration, or a file could not be written.
+- name: List what was written
+  ansible.builtin.set_fact:
+    wedgetail_agent__written: >-
+      {{ ([wedgetail_agent__main_written | default({})]
+          + (wedgetail_agent__rules_written | default({})).results | default([]))
+         | selectattr('dest', 'defined') | selectattr('changed') | list }}
+    wedgetail_agent__kept: >-
+      {{ (wedgetail_agent__rules_kept | default({})).results | default([])
+         | selectattr('dest', 'defined') | list }}
+
+- name: Put back the files that were changed
+  ansible.builtin.copy:
+    src: "{{ item.backup_file }}"
+    dest: "{{ item.dest }}"
+    remote_src: true
+    owner: root
+    group: "{{ wedgetail_agent__user }}"
+    mode: "0640"
+  loop: "{{ wedgetail_agent__written | selectattr('backup_file', 'defined') }}"
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Remove the files that are new
+  ansible.builtin.file:
+    path: "{{ item.dest }}"
+    state: absent
+  loop: "{{ wedgetail_agent__written }}"
+  loop_control:
+    label: "{{ item.dest }}"
+  when: item.dest not in wedgetail_agent__files_before.files | map(attribute='path')
+
+- name: Put back the files that were removed
+  ansible.builtin.copy:
+    src: "{{ item.dest }}"
+    dest: "{{ item.item.path }}"
+    remote_src: true
+    mode: preserve
+  loop: "{{ wedgetail_agent__kept }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+
+- name: Remove the copies
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: >-
+    {{ wedgetail_agent__written | selectattr('backup_file', 'defined') | map(attribute='backup_file') | list
+       + wedgetail_agent__kept | map(attribute='dest') | list }}
