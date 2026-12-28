@@ -199,7 +199,16 @@ without which the events are not written (see the recommended policy).
 | --- | --- | --- | --- |
 | `windows-application.software` | 1033, 1034, 1036, 1037, 1040 from `MsiInstaller` | Windows Installer packages opened, with their path or address (`msiexec /i https://...`), and products and updates installed and removed, such as remote access tools or a security product. 1035 (product configured) is left out: a query of `Win32_Product` writes one for every product. Programs with another kind of installer do not show here | nothing |
 | `windows-application.crashes` | 1000 from `Application Error` | Programs that crashed, with the module: exploits that failed, security products made to crash | nothing |
-| `windows-application.sql-server` | 15281, 15457, 18456 | SQL Server logins refused, with the client's address (password guessing), settings changed, such as `xp_cmdshell` switched on to run programs, and attempts to use such a feature while it is off | SQL Server; failed logins are logged unless its login auditing was set to none |
+| `windows-application.sql-server` | 15457 | SQL Server settings changed, such as `xp_cmdshell` switched on to run programs | SQL Server |
+| `windows-application.sql-server-refused` | 15281, 18456 | SQL Server logins refused, with the client's address (password guessing), and attempts to use a feature such as `xp_cmdshell` while it is off | SQL Server; failed logins are logged unless its login auditing was set to none |
+
+Every user can write to the Application log, under any source name and as often as they like, and a
+program may crash over and over. So that this does not push other events out of the disk buffer while the
+server cannot be reached, these rules have limits: `software`, `crashes` and `sql-server` one event a
+second, after the first 500, 100 and 100, and `sql-server-refused` five, after the first 1,000. An event is
+about 650 bytes, so all four at their limit are about 450 MB a day before compression. What is over a
+limit is counted as `dropped.rate_limited` in the heartbeat. For other limits, [change the
+rule](#changing-a-preset).
 
 ### windows-powershell
 
