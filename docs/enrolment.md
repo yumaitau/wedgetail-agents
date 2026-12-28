@@ -228,7 +228,8 @@ Every request (enrol, rotate, events) uses the same HTTP client:
 - Events leave the disk buffer only when the ingest API itself confirms or refuses them. A `200`
   or a `4xx` from something else (a proxy's or firewall's block page, the wrong site) is retried
   like an outage, and `status` shows, for example, `HTTP 200 without the ingest reply: check the
-  endpoint`. An empty `200` is asked about
+  endpoint`. If such a `4xx` is about one event, which is refused again and again while the one after
+  it is accepted, only that event is dropped, and the agent's log says so. An empty `200` is asked about
   again under the same batch id. After three in a row the batch counts as delivered, and `status`
   shows `empty reply from the server; taken as delivered`.
 

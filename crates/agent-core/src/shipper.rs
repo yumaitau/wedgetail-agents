@@ -18,6 +18,10 @@ use crate::credential::{CredentialProvider, Secret};
 use crate::stop::Stop;
 use crate::telemetry::{AGENT_VERSION, Metrics, sanitise_text};
 
+/// Refusals in a row, not from the ingest API, after which a batch is split.
+const REFUSALS: u32 = 3;
+/// How often an event must be refused while another is accepted before it is dropped.
+const CONFIRMATIONS: u32 = 5;
 /// How long to wait after an error of the disk buffer.
 const BUFFER_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Failed attempts to read the disk buffer before the file that cannot be read is given up.
@@ -89,6 +93,9 @@ pub enum Outcome {
     Rejected(String),
     /// 413: split the batch.
     TooLarge,
+    /// Refused, but not in the way of the ingest API: by a firewall, a gateway or a proxy, or by
+    /// something in front of the API that does not like what is in the batch.
+    Refused(String),
     /// A `2xx` with nothing in it. Most likely the server took the batch, but it may not have
     /// come from the server.
     Empty,
@@ -112,6 +119,7 @@ pub fn classify(status: u16, retry_after: Option<&str>, json: bool, body: &str) 
             Err(_) => not_the_ingest_api(status),
         },
         413 => Outcome::TooLarge,
+        403 if !(json || is_json_object(body)) => Outcome::Refused(foreign(status)),
         // Auth failures keep the data: the host may be re-enrolled or the credential rotated.
         401 | 403 => Outcome::Retry {
             after: None,
@@ -138,7 +146,7 @@ pub fn classify(status: u16, retry_after: Option<&str>, json: bool, body: &str) 
         _ if json || is_json_object(body) => {
             Outcome::Rejected(format!("HTTP {status}: {}", sanitise_text(body, 200)))
         }
-        _ => not_the_ingest_api(status),
+        _ => Outcome::Refused(foreign(status)),
     }
 }
 
@@ -151,8 +159,12 @@ fn is_json_object(body: &str) -> bool {
 fn not_the_ingest_api(status: u16) -> Outcome {
     Outcome::Retry {
         after: None,
-        reason: format!("HTTP {status} without the ingest reply: check the endpoint"),
+        reason: foreign(status),
     }
+}
+
+fn foreign(status: u16) -> String {
+    format!("HTTP {status} without the ingest reply: check the endpoint")
 }
 
 /// The HTTP client for every agent request: rustls (TLS 1.2 and 1.3 only, the ring provider)
@@ -347,6 +359,22 @@ impl Shipper {
             match self.send_with_retry(&id, &encoded.body, initial_credential.take(), stop) {
                 // Stopped: the batch stays in flight and is resent with the same id next time.
                 None | Some(Outcome::Retry { .. } | Outcome::Empty) => return Ok(false),
+                Some(Outcome::Refused(_)) if n > 1 => {
+                    // Down to the event that is refused, if it is not all of them.
+                    lines.truncate(n / 2);
+                    continue;
+                }
+                Some(Outcome::Refused(reason)) => {
+                    if !self.only_this_is_refused(&id, &encoded.body, buffer, stop)? {
+                        stop.wait(self.backoff.next_delay());
+                        return Ok(false);
+                    }
+                    log::error!(
+                        "dropping one event that is refused where others are not: {reason}"
+                    );
+                    lock(buffer).ack(&id)?;
+                    Metrics::add(&self.metrics.rejected_events, 1);
+                }
                 Some(Outcome::TooLarge) if n > 1 => {
                     log::warn!("server said batch {id} was too large; splitting it");
                     lines.truncate(n / 2);
@@ -392,6 +420,44 @@ impl Shipper {
         }
     }
 
+    /// After the single event in `body`, batch `id`, was refused: whether that is because of the
+    /// event. Then the one after it is accepted and it is refused, [`CONFIRMATIONS`] times in turn.
+    /// Once would not do: if half of all requests are refused, whatever is in them, that happens
+    /// by chance. The other event is sent again with its batch, so the server may store it twice.
+    fn only_this_is_refused(
+        &mut self,
+        id: &str,
+        body: &[u8],
+        buffer: &Mutex<DiskBuffer>,
+        stop: &Stop,
+    ) -> io::Result<bool> {
+        let Some(next) = lock(buffer).second()? else {
+            return Ok(false);
+        };
+        let (next_id, next) = (format!("{id}-next"), batch::gzip(&[next]));
+        for _ in 0..CONFIRMATIONS {
+            for (id, body, accepted) in [(next_id.as_str(), &next[..], true), (id, body, false)] {
+                let Some(secret) = self.current_credential() else {
+                    return Ok(false);
+                };
+                let wait = self.rate.wait(Instant::now());
+                if stop.wait(wait) {
+                    return Ok(false);
+                }
+                self.rate.record(Instant::now());
+                let as_expected = match self.post(id, body, secret.expose()) {
+                    Outcome::Accepted(_) => accepted,
+                    Outcome::Refused(_) => !accepted,
+                    _ => false,
+                };
+                if !as_expected {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// The credential, or `None` (logged once per distinct state and reported in status) when
     /// there is none yet or it cannot be read.
     fn current_credential(&mut self) -> Option<Secret> {
@@ -425,6 +491,7 @@ impl Shipper {
     }
 
     /// POST until the outcome is final (never `Retry` or `Empty`). `None` if stopped first.
+    /// `Refused` only after [`REFUSALS`] in a row.
     ///
     /// An empty `2xx` is asked about again, which is harmless as the batch keeps its id and the
     /// server drops repeats. Once that has brought nothing but [`EMPTY_REPLIES`] of them, the
@@ -438,6 +505,7 @@ impl Shipper {
         stop: &Stop,
     ) -> Option<Outcome> {
         let mut empty = 0;
+        let mut refused = 0;
         loop {
             if stop.is_stopped() {
                 return None;
@@ -482,8 +550,21 @@ impl Shipper {
                         }
                     }
                 }
+                Outcome::Refused(reason) => {
+                    refused += 1;
+                    if refused >= REFUSALS {
+                        log::warn!("batch {id}: {reason}");
+                        self.metrics.ship_error(&reason);
+                        return Some(Outcome::Refused(reason));
+                    }
+                    Outcome::Retry {
+                        after: None,
+                        reason,
+                    }
+                }
                 other => {
                     empty = 0;
+                    refused = 0;
                     self.answers_empty = false;
                     other
                 }
@@ -909,6 +990,115 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             4
         );
+    }
+
+    /// Something in front of the server may not like one event. It must not hold up the others, and
+    /// must not cost more than that event.
+    #[test]
+    fn an_event_that_is_always_refused_does_not_hold_up_the_others() {
+        for body in ["<html>refused</html>", ""] {
+            for status in [400, 403] {
+                let server = Server::with_handler(move |req| {
+                    if req.lines.iter().any(|l| l == &records(5..6)[0]) {
+                        plain(status, body)
+                    } else {
+                        ok_reply(req.lines.len())
+                    }
+                });
+                let dir = TempDir::new("ship-poison");
+                let buf = filled(&dir, 0..12);
+                let mut s = shipper(&server.url, 100);
+                while lock(&buf).pending_records() > 0 {
+                    s.ship_once(&buf, &Stop::new()).expect("ship");
+                }
+                let mut stored: Vec<String> = server
+                    .requests()
+                    .iter()
+                    .filter(|r| !r.headers["x-wedgetail-batch-id"].ends_with("-next"))
+                    .filter(|r| !r.lines.contains(&records(5..6)[0]))
+                    .flat_map(|r| r.lines.clone())
+                    .collect();
+                stored.sort_by_key(|l| l.len() * 1000 + usize::from(l.as_bytes()[l.len() - 2]));
+                let want: Vec<String> = records(0..12)
+                    .into_iter()
+                    .filter(|l| l != &records(5..6)[0])
+                    .collect();
+                assert_eq!(stored, want, "HTTP {status}");
+                assert_eq!(
+                    s.metrics
+                        .rejected_events
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    1
+                );
+            }
+        }
+    }
+
+    /// As when one of two proxies is broken.
+    #[test]
+    fn nothing_is_dropped_when_requests_are_refused_at_random() {
+        let rng = Mutex::new(fastrand::Rng::with_seed(5));
+        let server = Server::with_handler(move |req| {
+            if rng.lock().expect("rng").bool() {
+                plain(400, "<html>Bad gateway configuration</html>")
+            } else {
+                ok_reply(req.lines.len())
+            }
+        });
+        let dir = TempDir::new("ship-refuses-some");
+        let buf = filled(&dir, 0..600);
+        // Small batches, so that single events are often refused several times.
+        let mut s = shipper(&server.url, 2);
+        s.backoff = Backoff::new(Duration::ZERO, Duration::ZERO);
+        s.rate = RateLimiter::new(1_000_000);
+        while lock(&buf).pending_records() > 0 {
+            s.ship_once(&buf, &Stop::new()).expect("ship");
+        }
+        let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(count(&s.metrics.rejected_events), 0);
+        assert_eq!(count(&s.metrics.sent_events), 600);
+        let tried = server.requests();
+        let next = |r: &&Request| r.headers["x-wedgetail-batch-id"].ends_with("-next");
+        assert!(
+            tried.iter().filter(next).count() > 10,
+            "not put to the test"
+        );
+    }
+
+    /// If everything is refused, it is not the events. However long that lasts, none is dropped.
+    #[test]
+    fn nothing_is_dropped_while_something_refuses_everything() {
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = {
+            let open = Arc::clone(&open);
+            Server::with_handler(move |req| {
+                if open.load(std::sync::atomic::Ordering::Relaxed) {
+                    ok_reply(req.lines.len())
+                } else {
+                    plain(400, "<html>Bad gateway configuration</html>")
+                }
+            })
+        };
+        let dir = TempDir::new("ship-refuses-all");
+        let buf = filled(&dir, 0..8);
+        let mut s = shipper(&server.url, 100);
+        for _ in 0..6 {
+            assert!(!s.ship_once(&buf, &Stop::new()).expect("ship"));
+            assert_eq!(lock(&buf).pending_records(), 8);
+        }
+        let refused = server.requests().len();
+        assert!(refused > 20, "{refused}");
+        // Also after a restart in the middle of it.
+        drop(buf);
+        let buf = Mutex::new(DiskBuffer::open(&dir.0, 16 << 20).expect("reopen"));
+        let mut s = shipper(&server.url, 100);
+        assert!(!s.ship_once(&buf, &Stop::new()).expect("ship"));
+        open.store(true, std::sync::atomic::Ordering::Relaxed);
+        while s.ship_once(&buf, &Stop::new()).expect("ship") {}
+        assert_eq!(lock(&buf).pending_records(), 0);
+        let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(count(&s.metrics.rejected_events), 0);
+        assert_eq!(count(&s.metrics.sent_events), 8);
     }
 
     /// A firewall, a gateway or a proxy between here and the server may refuse a request itself.

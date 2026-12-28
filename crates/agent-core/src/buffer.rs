@@ -597,7 +597,21 @@ impl DiskBuffer {
     /// Read up to `max_records` records or `max_bytes` of payload from the cursor. If a batch
     /// was in flight, returns exactly that batch.
     pub fn peek(&self, max_records: usize, max_bytes: u64) -> io::Result<Peeked> {
-        let (limit_records, inflight_end, inflight_id) = match &self.meta.inflight {
+        self.read(self.meta.inflight.as_ref(), max_records, max_bytes)
+    }
+
+    /// The record after the first unacknowledged one, whatever is in flight.
+    pub fn second(&self) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.read(None, 2, u64::MAX)?.lines.into_iter().nth(1))
+    }
+
+    fn read(
+        &self,
+        inflight: Option<&Inflight>,
+        max_records: usize,
+        max_bytes: u64,
+    ) -> io::Result<Peeked> {
+        let (limit_records, inflight_end, inflight_id) = match inflight {
             Some(i) => (
                 usize::try_from(i.records).unwrap_or(usize::MAX),
                 Some(i.end),
