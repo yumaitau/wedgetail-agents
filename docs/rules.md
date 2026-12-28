@@ -73,8 +73,9 @@ On a reload the agent reads and validates every file again. If the new configura
 valid, collection restarts with it; the disk buffer and checkpoints carry over, so no event is
 lost or sent twice. If it is invalid, the problems are written to the agent log
 (`journalctl -u wedgetail-agent`, `/Library/Logs/Wedgetail/agent.log`,
-`%ProgramData%\Wedgetail\state\agent.log`) and the agent keeps running the last good
-configuration. On macOS and Windows that file is moved to `agent.log.1` at 10 MiB. A foreground `wedgetail-agent run` on Linux and macOS reloads on `SIGHUP` too.
+`%ProgramData%\Wedgetail\state\agent.log`), and the agent keeps running the last good
+configuration. It would not start again with the invalid one, so `wedgetail-agent status` shows the
+problems too. On macOS and Windows that file is moved to `agent.log.1` at 10 MiB. A foreground `wedgetail-agent run` on Linux and macOS reloads on `SIGHUP` too.
 
 Only one agent runs with a state directory. To run one by hand, for example with
 `WEDGETAIL_LOG=debug`, stop the service first; otherwise it ends with `another agent is running`.

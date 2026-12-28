@@ -166,6 +166,8 @@ sudo wedgetail-agent enrol --force < token.txt
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), package changes from dnf 5, and from Sysmon and Defender what was left out so far, such as
   WMI persistence, tampering with either of them, and items put back from quarantine.
+- `wedgetail-agent status` says when `agent.toml` or a rule file is invalid, as the agent would not start
+  again with it.
 - In the agent's own log, further lines of a message are indented and control characters are written as
   escapes.
 - A full batch gets through on a slow link too. It was given up after two minutes before, and sent again
