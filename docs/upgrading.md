@@ -97,8 +97,8 @@ sudo wedgetail-agent enrol --force < token.txt
   with the second start of the new version.
 - On Linux hosts with systemd 252 or older, such as RHEL 8 and 9, a rule that reads the journal no
   longer misses its first event after a reboot if the journal is kept in memory.
-- On Linux, a rule that reads the files of rsyslog or another syslog service is shown as `error`
-  while that service is stopped, as nothing would arrive.
+- On Linux, a rule that reads the files of auditd, rsyslog or another syslog service is shown as
+  `error` while that service is stopped, as nothing would arrive.
 - On Windows, a rule whose log was cleared or made anew while the agent was stopped reads all that
   is in it.
 - On Windows, a channel that is switched on while the agent runs, such as Task Scheduler history, is

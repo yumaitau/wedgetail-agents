@@ -166,6 +166,13 @@ jobs:
           print(json.dumps(last, indent=1))
           assert keys["exec"] and keys["cron"], "not collected"
           PY
+          # Its unit refuses to be stopped, but not to be killed.
+          sudo systemctl kill auditd
+          for _ in $(seq 40); do
+            if sudo wedgetail-agent status | grep -E 'linux-auditd\.audit +error'; then break; fi
+            sleep 3
+          done
+          sudo wedgetail-agent status | grep -E 'linux-auditd\.audit .*auditd is not running'
           sudo dpkg --purge wedgetail-agent
           sudo auditctl -D
           sudo apt-get purge -y auditd
