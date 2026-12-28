@@ -714,6 +714,47 @@ jobs:
           $p = Start-Process msiexec -ArgumentList '/x', 'upgrade\wedgetail-agent-x86_64.msi', '/qn' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
           Remove-Item $data -Recurse -Force
+      - name: An upgrade that would not start puts the old version back
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = "$env:ProgramData\Wedgetail"
+          $exe = "$env:ProgramFiles\Wedgetail Agent\wedgetail-agent.exe"
+          function Msi([string[]] $arguments, $log) {
+            $p = Start-Process msiexec -ArgumentList ($arguments + @('/qn', '/l*v', $log)) -Wait -PassThru
+            Select-String -Path $log -Pattern 'Wedgetail:' | ForEach-Object { Write-Host $_.Line }
+            $p.ExitCode
+          }
+          function WaitForService {
+            foreach ($i in 1..30) {
+              if ((Get-Service WedgetailAgent -ErrorAction SilentlyContinue).Status -eq 'Running') { Start-Sleep -Seconds 5; break }
+              Start-Sleep -Seconds 2
+            }
+            $status = (Get-Service WedgetailAgent).Status
+            if ($status -ne 'Running') { Get-Content "$data\state\agent.log" -Tail 20; throw "the service is $status" }
+          }
+          $code = Msi @('/i', "$env:RUNNER_TEMP\wedgetail-agent-0.1.0-x86_64.msi", 'ENDPOINT=https://ingest.example.invalid/', 'PRESETS=none') 'back-old.log'
+          if ($code -ne 0) { throw "0.1.0 was not installed: $code" }
+          # 0.1.0 takes this for its state directory, later versions do not.
+          $config = "[agent]`nendpoint = `"https://ingest.example.invalid/`"`npresets = [`"windows-system`"]`nstate_dir = '$data\state\..\state'`n"
+          Set-Content "$data\agent.toml" $config -Encoding utf8NoBOM
+          Restart-Service WedgetailAgent
+          WaitForService
+          $old = (Get-FileHash $exe).Hash
+          $code = Msi @('/i', 'upgrade\wedgetail-agent-x86_64.msi') 'back.log'
+          if ($code -ne 1603) { throw "the upgrade ended with $code" }
+          if (-not (Select-String -Path back.log -Pattern 'Wedgetail: .*state_dir' -Quiet)) { throw 'the log does not say why' }
+          if ((Get-FileHash $exe).Hash -ne $old) { throw 'this is not the old program' }
+          WaitForService
+          # Once it is corrected, the same upgrade goes through.
+          Set-Content "$data\agent.toml" $config.Replace('state\..\state', 'state') -Encoding utf8NoBOM
+          $code = Msi @('/i', 'upgrade\wedgetail-agent-x86_64.msi') 'corrected.log'
+          if ($code -ne 0) { throw "the corrected upgrade ended with $code" }
+          if ((Get-FileHash $exe).Hash -eq $old) { throw 'this is still the old program' }
+          WaitForService
+          $code = Msi @('/x', 'upgrade\wedgetail-agent-x86_64.msi') 'back-remove.log'
+          if ($code -ne 0) { throw "uninstall failed: $code" }
+          Remove-Item $data -Recurse -Force
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-msi-${{ matrix.runner }}

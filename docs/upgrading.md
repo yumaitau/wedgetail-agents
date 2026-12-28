@@ -24,9 +24,10 @@ enrolled. **Macs have to be enrolled again** (see [macOS](#macos)).
 
 A `state_dir` that is not an absolute path, or has `.` or `..` in it, is no longer accepted. The
 agent does not start with a configuration it refuses: if you set `state_dir`, look at it before you
-upgrade. `wedgetail-agent check-config` names any problem. On Linux and macOS the package runs it
-first: if it finds one, the old version is left running until you correct it and restart the agent,
-and the output of the installer (on macOS `/var/log/install.log`) says so.
+upgrade. `wedgetail-agent check-config` names any problem. The packages run it first: if it finds
+one, the old version goes on running. On Linux and macOS it does so until you correct the
+configuration and restart the agent, and the output of the installer (on macOS
+`/var/log/install.log`) says so.
 
 Upgrade one host of each kind first, and look at `wedgetail-agent status`: the agent should be
 `running`, the credential `stored`, and `last sent` recent.
@@ -55,6 +56,8 @@ msiexec /i wedgetail-agent-<v>-x86_64.msi /qn /l*v upgrade.log
 
 - No property is needed. The service is started again, which the 0.1.0 installer did not do on an
   upgrade.
+- If the new version refuses the configuration the upgrade fails with exit code 1603 and the old
+  version is put back. `upgrade.log` has the reason, in lines starting `Wedgetail:`.
 - Before you upgrade, look in `%ProgramData%\Wedgetail\rules.d` for files you did not put there.
   The installer closes the folder to other users and gives such files to Administrators, but does
   not delete them. Afterwards, search the log for `Wedgetail: warning:`, which names them.

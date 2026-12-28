@@ -35,7 +35,10 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Wedgetail Agent" Manufacturer="Yuma IT" Version="$(var.Version)"
            UpgradeCode="666D62E6-018F-44E8-91B0-D759D654810D" Scope="perMachine" Compressed="yes">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Wedgetail Agent is already installed." />
+    <!-- The old version is removed within the transaction, so it is put back if a step fails. By
+         default it is removed before, and a failed upgrade leaves the host without an agent. -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Wedgetail Agent is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="ARPCONTACT" Value="Yuma IT &lt;wedgetail@yumait.au&gt;" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/yumaitau/wedgetail-agents" />
@@ -53,6 +56,8 @@
                   Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="WedgetailConfigure" BinaryRef="WedgetailCA" DllEntry="WedgetailConfigure"
                   Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="WedgetailCheck" BinaryRef="WedgetailCA" DllEntry="WedgetailCheck"
+                  Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="WedgetailEnrol" BinaryRef="WedgetailCA" DllEntry="WedgetailEnrol"
                   Execute="deferred" Impersonate="no" Return="check" HideTarget="yes" />
     <CustomAction Id="WedgetailEventLogReaders" BinaryRef="WedgetailCA" DllEntry="WedgetailEventLogReaders"
@@ -63,6 +68,8 @@
     <SetProperty Id="WedgetailDataFolder" Value="[DataFolder]" Before="WedgetailDataFolder" Sequence="execute" />
     <SetProperty Id="WedgetailConfigure" Value="[INSTALLFOLDER]wedgetail-agent.exe|[DataFolder]agent.toml|[PRESETS]|[PROXY]|[ENDPOINT]"
                  Before="WedgetailConfigure" Sequence="execute" />
+    <SetProperty Id="WedgetailCheck" Value="[INSTALLFOLDER]wedgetail-agent.exe|[DataFolder]agent.toml"
+                 Before="WedgetailCheck" Sequence="execute" />
     <SetProperty Id="WedgetailEnrol" Value="[INSTALLFOLDER]wedgetail-agent.exe|[DataFolder]agent.toml|[StateFolder]|[ENROLTOKEN]"
                  Before="WedgetailEnrol" Sequence="execute" />
     <!-- After the files and folders (with their ACLs) are in place, before the service starts. -->
@@ -71,7 +78,10 @@
               Condition="NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="WedgetailConfigure" After="WedgetailDataFolder"
               Condition="ENDPOINT AND NOT (REMOVE~=&quot;ALL&quot;)" />
-      <Custom Action="WedgetailEnrol" After="WedgetailConfigure"
+      <!-- With ENDPOINT, WedgetailConfigure has checked it. -->
+      <Custom Action="WedgetailCheck" After="WedgetailConfigure"
+              Condition="WIX_UPGRADE_DETECTED AND NOT ENDPOINT AND NOT (REMOVE~=&quot;ALL&quot;)" />
+      <Custom Action="WedgetailEnrol" After="WedgetailCheck"
               Condition="ENROLTOKEN AND NOT (REMOVE~=&quot;ALL&quot;)" />
       <Custom Action="WedgetailEventLogReaders" After="WedgetailEnrol"
               Condition="ADD_EVENT_LOG_READERS=&quot;1&quot; AND NOT (REMOVE~=&quot;ALL&quot;)" />
