@@ -104,7 +104,7 @@ manager is installed (`/var/lib/dpkg/status`, `/var/log/apt`, `/usr/bin/dnf`, `y
 | `linux-core.cron.messages` | file | `/var/log/messages`, `cron.*` lines | `linux.cron` | busybox regex | no journal |
 | `linux-core.timers` | journald | systemd (`_PID=1`) messages about `.timer` units and transient `run-*.service`/`.timer` units (`systemd-run`, with the names of systemd 257 as well) | `linux.cron` | journal fields | journal |
 | `linux-core.firewall` | journald | units `firewalld.service`, `ufw.service` (packet LOG lines are kernel messages) | `journald` | journal fields | journal |
-| `linux-core.services` | journald | systemd (`_PID=1`) messages that a security service started, stopped, failed or was killed: firewalls, auditd, syslog, AppArmor, fail2ban, CrowdSec, ClamAV, several EDR agents and `wedgetail-agent` | `journald` | journal fields | journal |
+| `linux-core.services` | journald | systemd (`_PID=1`) messages that a security service started, stopped, failed or was killed: firewalls, auditd, syslog, AppArmor, fail2ban, CrowdSec, ClamAV, `wedgetail-agent`, and the agents of CrowdStrike, Defender, SentinelOne, Carbon Black, Cortex XDR, Trend Micro, Wazuh, Elastic, osquery, Falco and Sysmon | `journald` | journal fields | journal |
 | `linux-core.dpkg` | file | `/var/log/dpkg.log`: install, upgrade, remove, purge | `linux.package` | regex | dpkg installed |
 | `linux-core.apt` | file | `/var/log/apt/history.log`, one event per `Start-Date` ... `End-Date` entry | `linux.package` | multiline + regex | apt installed |
 | `linux-core.dnf` | file | `/var/log/dnf.rpm.log` (dnf 4: RHEL 8/9, Amazon Linux 2023): Installed, Upgrade(d), Downgrade(d), Erase, Reinstall(ed), Obsolete(d) | `linux.package` | regex | dnf installed |

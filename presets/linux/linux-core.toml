@@ -154,9 +154,12 @@ matches = [
     "UNIT=ip6tables.service", "UNIT=netfilter-persistent.service", "UNIT=auditd.service",
     "UNIT=rsyslog.service", "UNIT=syslog-ng.service", "UNIT=systemd-journald.service",
     "UNIT=apparmor.service", "UNIT=fail2ban.service", "UNIT=crowdsec.service",
-    "UNIT=clamav-daemon.service", "UNIT=clamav-freshclam.service", "UNIT=falcon-sensor.service",
+    "UNIT=crowdsec-firewall-bouncer.service", "UNIT=clamav-daemon.service",
+    "UNIT=clamav-freshclam.service", "UNIT=clamd@scan.service", "UNIT=falcon-sensor.service",
+    "UNIT=sentinelone.service", "UNIT=cbagentd.service", "UNIT=traps_pmd.service",
     "UNIT=mdatp.service", "UNIT=wazuh-agent.service", "UNIT=elastic-agent.service",
-    "UNIT=osqueryd.service", "UNIT=sysmon.service", "UNIT=ds_agent.service",
+    "UNIT=osqueryd.service", "UNIT=falco-modern-bpf.service", "UNIT=falco-kmod.service",
+    "UNIT=falco-bpf.service", "UNIT=sysmon.service", "UNIT=ds_agent.service",
     "UNIT=wedgetail-agent.service",
 ]
 include_match = ['"MESSAGE":"(?:(?:Started|Finished|Stopped|Failed to start) |[^" ]+: (?:Main process exited|Failed with result)\b)']
