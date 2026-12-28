@@ -593,6 +593,41 @@ mod os_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// auditd deletes old trails (`expire-after` in `audit_control`), maybe the one that was being
+    /// read when the agent stopped. Those after it are still to be read.
+    #[test]
+    fn trails_after_a_deleted_one_are_read() {
+        let dir = std::env::temp_dir().join(format!("wt-bsm-expired-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let events = dir.join("audit_event");
+        fs::write(&events, AUDIT_EVENT).expect("events");
+        let first = dir.join("20261021080000.not_terminated");
+        append(&first, &records(0..2));
+        link(&dir, "20261021080000.not_terminated");
+        let template = EventTemplate::new("macos-audit.trail", "macos.bsm", None, &BTreeMap::new());
+        let new = || {
+            BsmTrail::with_paths(template.clone(), preset(), dir.clone(), events.clone())
+                .without_run_interval()
+        };
+        let mut c = new();
+        c.start(None).expect("start");
+        let (ids, checkpoint) = drain(&mut c);
+        assert!(ids.is_empty());
+        drop(c);
+
+        append(&dir.join("20261021090000.20261021100000"), &records(2..4));
+        append(&dir.join("20261021100000.20261021110000"), &records(4..5));
+        append(&dir.join("20261021110000.not_terminated"), &records(5..7));
+        link(&dir, "20261021110000.not_terminated");
+        // Last, so that no other trail gets its inode number.
+        fs::remove_file(&first).expect("expire");
+        let mut c = new();
+        c.start(checkpoint).expect("restart");
+        assert_eq!(drain(&mut c).0, [45028, 32800, 45021, 6153, 6207]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The real `praudit`, noting each run in `runs`.
     fn counting_praudit(dir: &Path) -> (PathBuf, impl Fn() -> usize + use<>) {
         use std::os::unix::fs::PermissionsExt;

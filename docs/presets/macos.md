@@ -431,7 +431,8 @@ All token values are strings exactly as `praudit -r` prints them (numbers in dec
 - **`macos-audit.trail`.** The checkpoint is the trail file identity (device and inode) and
   the byte offset after the last whole record. After a restart the agent finds the file by
   identity even if auditd renamed it on rotation, reads the rest of it, then every later
-  trail in start-time order. Without a checkpoint it starts at the end of the current trail. Tested
+  trail in start-time order. If auditd has deleted that file (`expire-after` in
+  `/etc/security/audit_control`), it reads the trails after it. Without a checkpoint it starts at the end of the current trail. Tested
   with the real `praudit` and a simulated rotation in
   `crates/agent-collectors/src/macos_bsm/tests.rs`.
 - **File rules** use the agent's file checkpoints ([docs/rules.md](../rules.md#type--file)).
