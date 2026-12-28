@@ -173,6 +173,9 @@ sudo wedgetail-agent enrol --force < token.txt
 - `macos-core.tcc` no longer sends requests in which a program only asks whether it may, and
   `macos-core.persistence` leaves out what is written each time an app starts. On Macs with such programs
   that was most of what the agent sent.
+- `macos-core.install` parses programs with a space in their name, such as Software Update, and the lines
+  written while macOS is upgraded: in one real file those were a fifth. Messages of several lines in
+  `/var/log/system.log` arrive as one event.
 - New setting for rules, [`exclude_group`](rules.md#rule-common-fields), which drops events that belong
   together.
 - New rule `macos-core.accounts`: accounts and groups created, changed and deleted on Macs, and the
