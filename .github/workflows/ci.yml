@@ -286,6 +286,25 @@ jobs:
             rpm -e wedgetail-agent
             test ! -e /usr/bin/wedgetail-agent
           '
+      # No systemd, no package: the static binary, run as root, with busybox's syslogd.
+      - name: Logins, sudo and new users are collected (Alpine container)
+        run: |
+          docker run --rm -v "$PWD/target/${{ matrix.target }}/release/wedgetail-agent:/usr/bin/wedgetail-agent:ro" \
+            -v "$PWD/.github/scripts:/scripts:ro" alpine:latest sh -euxc '
+            cat /etc/alpine-release
+            apk add --quiet bash openssh python3 shadow sudo
+            syslogd
+            logger -t wt "there is a log"
+            for _ in $(seq 10); do test -s /var/log/messages && break; sleep 1; done
+            adduser -D ci
+            echo "ci ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ci
+            mkdir -p /etc/wedgetail-agent
+            printf "endpoint = \"https://ingest.example.invalid\"\n" > /etc/wedgetail-agent/agent.toml
+            wedgetail-agent check-config
+            wedgetail-agent run > /tmp/agent.log 2>&1 &
+            sleep 8
+            su ci -s /bin/bash -c "cd /tmp && /scripts/linux-logins.sh messages" || { cat /tmp/agent.log; tail -n 40 /var/log/messages; exit 1; }
+          '
       - name: Upgrade the .rpm from 0.1.0 (RHEL 9 UBI container)
         run: |
           arch=$(uname -m)

@@ -4,9 +4,10 @@
 #
 #   linux-logins.sh file       # the messages are read from /var/log/auth.log (or secure)
 #   linux-logins.sh journald   # ... from the journal
+#   linux-logins.sh messages   # ... from busybox's /var/log/messages (Alpine)
 set -euxo pipefail
 here=$(dirname "$0")
-case "$1" in file) suffix= ;; journald) suffix=.journald ;; *) exit 2 ;; esac
+case "$1" in file) suffix= ;; journald | messages) suffix=.$1 ;; *) exit 2 ;; esac
 for rule in sshd auth; do
   sudo wedgetail-agent status | grep -E "linux-core\.$rule$suffix +running"
 done

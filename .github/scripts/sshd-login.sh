@@ -16,7 +16,7 @@ KbdInteractiveAuthentication no
 UsePAM no
 StrictModes no
 PidFile $dir/pid
-ForceCommand /usr/bin/true
+ForceCommand true
 CONFIG
 /usr/sbin/sshd -f "$dir/config"
 sleep 1

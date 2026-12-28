@@ -405,7 +405,7 @@ On the same hosts it logs in to an `sshd` of its own and is refused once, runs a
 and adds and deletes a user, and checks that each arrives once through `linux-core.sshd` and
 `linux-core.auth`: from `/var/log/auth.log` with rsyslog, and from the journal without it. The same
 is checked in a RHEL 9 container with systemd and rsyslog, where only root may read
-`/var/log/secure` and the agent reads the journal.
+`/var/log/secure` and the agent reads the journal, and in an Alpine container with busybox's syslogd.
 
 ## Not yet measured
 
