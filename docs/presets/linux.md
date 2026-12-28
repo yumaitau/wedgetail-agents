@@ -269,10 +269,12 @@ as a string, as auditd wrote it:
 
 - Quoted values lose their quotes (`comm="cat"` becomes `"comm": "cat"`).
 - Hex-encoded values are decoded: `proctitle` (arguments separated by spaces), EXECVE `a0`,
-  `a1`, ... and chunks `a1[0]`, `a1[1]`, ... (with `a1_len`), and `acct`, `cmd` (USER_CMD),
+  `a1`, ..., and `acct`, `cmd` (USER_CMD),
   `comm`, `cwd`, `data`, `dir`, `exe`, `file`, `grp`, `key` (several keys joined with `,`),
   `name`, `new_group`, `ocomm`, `old_group`, `path`, `root_dir`, `vm`, `watch`. SYSCALL
   `a0`-`a3` are syscall arguments and stay hex.
+- An EXECVE argument that the kernel split into `a1[0]`, `a1[1]`, ..., because it is long, is put
+  together as `a1`, next to `a1_len`. If a piece is missing, `attrs.truncated` is set.
 - User-space records (`msg='op=... acct=... res=...'`) are flattened: the inner fields join
   the record (`op`, `acct`, `exe`, `hostname`, `addr`, `terminal`, `res`, `grantors`, `id`,
   `cmd`, `cwd`, ...). Outer fields win on a clash.
