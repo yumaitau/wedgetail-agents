@@ -28,7 +28,7 @@ pub(crate) fn open_canonical(
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
-    if let Some(opened) = opened_path(&file) {
+    if let Some(opened) = opened_path(&file)? {
         let forbidden = |dir: &PathBuf| paths::is_within(&opened, &paths::canonical_or_same(dir));
         let inside = std::fs::canonicalize(root).is_ok_and(|r| paths::is_within(&opened, &r));
         if !inside || protected.iter().any(forbidden) {
@@ -64,14 +64,22 @@ fn open(path: &Path) -> io::Result<File> {
 
 /// Where the kernel says an open file is. `None` if it cannot be asked.
 #[cfg(target_os = "linux")]
-fn opened_path(file: &File) -> Option<PathBuf> {
+fn opened_path(file: &File) -> io::Result<Option<PathBuf>> {
     use std::os::fd::AsRawFd;
-    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+    Ok(std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn opened_path(_: &File) -> Option<PathBuf> {
-    None
+/// There is nothing else to go by, so a file that has no path is not read. The path that was
+/// checked came from the same call.
+#[cfg(windows)]
+fn opened_path(file: &File) -> io::Result<Option<PathBuf>> {
+    crate::os::windows::file_id::final_path(file).map(Some)
+}
+
+/// `open` has seen to it.
+#[cfg(not(any(target_os = "linux", windows)))]
+fn opened_path(_: &File) -> io::Result<Option<PathBuf>> {
+    Ok(None)
 }
 
 #[cfg(all(test, unix))]
@@ -134,5 +142,54 @@ mod tests {
         });
         let refused = rx.recv_timeout(Duration::from_secs(10));
         assert_eq!(refused, Ok(true), "a pipe in the file's place");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::fs;
+    use std::process::Command;
+
+    use super::*;
+
+    /// A junction, which any user can make, put in the place of a directory after the check.
+    #[test]
+    fn a_junction_put_there_after_the_check_is_not_followed() {
+        let name = format!("wt-open-{}", std::process::id());
+        let dir = fs::canonicalize(std::env::temp_dir())
+            .expect("temp")
+            .join(name);
+        let _ = fs::remove_dir_all(&dir);
+        let (logs, secret) = (dir.join("logs"), dir.join("secret"));
+        let app = logs.join("app");
+        fs::create_dir_all(&app).expect("mkdir");
+        fs::create_dir_all(&secret).expect("mkdir");
+        fs::write(secret.join("a.log"), "secret\n").expect("write");
+        fs::write(app.join("a.log"), "log\n").expect("write");
+
+        let canonical = paths::check_file(&app.join("a.log"), &logs, &[]).expect("check");
+        let mut file = open_canonical(&canonical, &logs, &[]).expect("open");
+        assert_eq!(io::read_to_string(&mut file).expect("read"), "log\n");
+        drop(file);
+
+        fs::remove_dir_all(&app).expect("remove");
+        // `mklink` does not take paths that start with `\\?\`.
+        let plain = |path: &Path| {
+            path.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_owned()
+        };
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J", &plain(&app), &plain(&secret)])
+            .output()
+            .expect("mklink");
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(fs::read(&canonical).expect("read"), b"secret\n");
+        let refused = open_canonical(&canonical, &logs, &[]).expect_err("outside the rule's root");
+        assert!(refused.to_string().contains("was replaced by"), "{refused}");
+        let refused = open_canonical(&canonical, &dir, &[secret]).expect_err("protected");
+        assert!(refused.to_string().contains("was replaced by"), "{refused}");
+        fs::remove_dir(&app).expect("remove the junction");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

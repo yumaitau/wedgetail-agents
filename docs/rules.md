@@ -473,8 +473,8 @@ is refused unless:
   keychains (`/Library/Keychains`) and the agent log directory (`/Library/Logs/Wedgetail`);
 - it is a regular file (not a directory, device or pipe).
 
-On Linux and macOS the file that was opened is checked as well, in case something else was put in
-its place in the meantime.
+The file that was opened is checked as well, in case something else was put in its place in the
+meantime.
 
 Refused files, and files the agent's account cannot open, are skipped with a warning in the
 agent log. `check-config` also refuses a rule
