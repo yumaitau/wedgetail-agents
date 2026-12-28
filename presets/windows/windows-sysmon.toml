@@ -11,3 +11,13 @@ id = "windows-sysmon.events"
 type = "wineventlog"
 channel = "Microsoft-Windows-Sysmon/Operational"
 event_ids = [1, 3, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 17, 18, 22, 23, 25, 26]
+
+# What is rare and matters: file time changed (2), Sysmon started or stopped (4), raw disk read (9),
+# Sysmon configuration changed (16), WMI filter, consumer and binding (19-21), executable blocked
+# (27), shredding blocked (28), new executable (29), Sysmon error (255). Changes of the clipboard (24)
+# are left out for privacy.
+[[rule]]
+id = "windows-sysmon.tampering"
+type = "wineventlog"
+channel = "Microsoft-Windows-Sysmon/Operational"
+event_ids = [2, 4, 9, 16, 19, 20, 21, 27, 28, 29, 255]

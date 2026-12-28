@@ -55,6 +55,17 @@ try {
         -Source 'https://github.com/yumaitau/wedgetail-agents/releases/download/v0.1.0/SHA256SUMS'
 } catch { $bits = $false; Write-Host "no BITS transfer here: $_" }
 
+# What malware does first where it can. Defender may be off here: then Windows logs nothing.
+$defender = $false
+try {
+    Add-MpPreference -ExclusionPath "C:\$run-excluded"
+    Remove-MpPreference -ExclusionPath "C:\$run-excluded"
+    Start-Sleep -Seconds 3
+    $defender = [bool](Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 5007 } -MaxEvents 20 |
+        Where-Object { $_.ToXml().Contains("$run-excluded") })
+} catch { Write-Host "no Defender here: $_" }
+Write-Host "Windows logged the Defender exclusion: $defender"
+
 $expected = @(
     @('a failed logon', 'windows-security.logon', 4625, "$run-nobody"),
     @('a program and its command line', 'windows-security.process', 4688, "$run-process"),
@@ -68,6 +79,7 @@ $expected = @(
     @('a script, whole', 'windows-powershell.operational', 4104, "$run-script-end"),
     @('PowerShell started', 'windows-powershell.classic', 400, 'big.ps1')
 )
+if ($defender) { $expected += , @('a Defender exclusion', 'windows-defender.operational', 5007, "$run-excluded") }
 if ($bits) { $expected += , @('a BITS transfer', 'windows-operational.bits', 59, "$run-bits") }
 
 function Collected {
