@@ -11,7 +11,8 @@ ExecStart=/usr/bin/wedgetail-agent run --config /etc/wedgetail-agent/agent.toml
 # SIGHUP reloads agent.toml and rules.d; an invalid configuration is logged and the running
 # one kept.
 ExecReload=/bin/kill -HUP $MAINPID
-Restart=on-failure
+# Also when it ends without an error, as after `kill`. `systemctl stop` still stops it.
+Restart=always
 RestartSec=10s
 TimeoutStopSec=30s
 

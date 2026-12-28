@@ -25,11 +25,9 @@
     <string>root</string>
     <key>RunAtLoad</key>
     <true/>
+    <!-- Also when it ends without an error, as after `kill`. `launchctl bootout` stops it. -->
     <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-    </dict>
+    <true/>
     <key>ThrottleInterval</key>
     <integer>10</integer>
     <key>ProcessType</key>

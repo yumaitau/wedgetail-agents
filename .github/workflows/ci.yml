@@ -178,6 +178,12 @@ jobs:
           PY
           # Its unit refuses to be stopped, but not to be killed.
           sudo systemctl kill auditd
+          for _ in $(seq 30); do
+            sudo sh -c 'cat /var/lib/wedgetail-agent/buffer/*.seg' > buffer.bin
+            if grep -aoE '"rule_id":"linux-core\.services".{0,200}auditd\.service: Deactivated successfully' buffer.bin; then break; fi
+            sleep 1
+          done
+          grep -aqE '"rule_id":"linux-core\.services".{0,200}auditd\.service: Deactivated successfully' buffer.bin
           for _ in $(seq 40); do
             if sudo wedgetail-agent status | grep -E 'linux-auditd\.audit +error'; then break; fi
             sleep 3
@@ -306,6 +312,15 @@ jobs:
           sudo systemctl reload wedgetail-agent
           sleep 8
           sudo wedgetail-agent status --json | grep -q '"journal-errors"'
+          # It starts again when something other than systemctl ends it.
+          pid=$(systemctl show -p MainPID --value wedgetail-agent)
+          sudo kill "$pid"
+          for _ in $(seq 40); do
+            now=$(systemctl show -p MainPID --value wedgetail-agent)
+            if [ "$now" != 0 ] && [ "$now" != "$pid" ]; then break; fi
+            sleep 1
+          done
+          test "$now" != 0 -a "$now" != "$pid"
           printf '[[rule]]\nid = "Bad Id"\n' | sudo tee /etc/wedgetail-agent/agent.toml >/dev/null
           if sudo wedgetail-agent check-config; then echo "invalid config accepted"; exit 1; fi
           sudo systemctl reload wedgetail-agent
@@ -958,13 +973,23 @@ jobs:
             | sudo tee "/Library/Application Support/Wedgetail/agent.toml" >/dev/null
           sudo launchctl kill HUP system/au.com.yumait.wedgetail-agent
           (wait_for '^ +sshd +running') || { sudo tail -n 60 /Library/Logs/Wedgetail/agent.log; exit 1; }
+          # It starts again when something other than launchctl bootout ends it.
+          agent_pid() { sudo launchctl print system/au.com.yumait.wedgetail-agent | awk '$1 == "pid" {print $3; exit}'; }
+          pid=$(agent_pid)
+          sudo kill "$pid"
+          for _ in $(seq 40); do
+            now=$(agent_pid)
+            if [ -n "$now" ] && [ "$now" != "$pid" ]; then break; fi
+            sleep 1
+          done
+          test -n "$now" -a "$now" != "$pid"
+          sleep 3
           printf '[[rule]]\nid = "Bad Id"\n' | sudo tee "/Library/Application Support/Wedgetail/agent.toml" >/dev/null
           sudo launchctl kill HUP system/au.com.yumait.wedgetail-agent
           sleep 3
           sudo launchctl print system/au.com.yumait.wedgetail-agent | grep -E 'state = running'
           sudo grep -q 'keeping the running configuration' /Library/Logs/Wedgetail/agent.log
           # An upgrade that would not start with this configuration leaves the running agent alone.
-          agent_pid() { sudo launchctl print system/au.com.yumait.wedgetail-agent | awk '$1 == "pid" {print $3; exit}'; }
           pid=$(agent_pid)
           test -n "$pid"
           printf 'endpoint = "https://ingest.example.invalid"\n[[rule]]\nid = "Bad Id"\n' \

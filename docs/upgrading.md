@@ -137,7 +137,15 @@ sudo wedgetail-agent enrol --force < token.txt
   events. Copy them again from [macOS](presets/macos.md#tuning) and
   [Windows](presets/windows.md#changing-a-preset).
 - New rule `linux-core.services`: systemd's messages when a firewall, auditd, syslog or another
-  security service is started, stopped or killed.
+  security service is started, stopped or killed, or ends by itself.
+- `linux-core.timers` now also finds timers and transient units (`systemd-run`) on RHEL 8 and 9, where
+  systemd writes their description and not their name, and those that a user adds without root
+  (`systemctl --user`). Journal events have two more fields, `UNIT` and `USER_UNIT`: the unit that a
+  message of systemd is about.
+- Lines of web access logs with spaces in the user name or path, or that were cut, have their fields. The
+  parsers `nginx_combined` and `apache_combined` also read the `common` format.
+- On Linux and macOS the agent starts again when it is ended with `kill`. Stop it with `systemctl stop` or
+  `launchctl bootout`.
 - New rules `windows-security.groups` and `windows-security.trusts`, and, in the preset for domain
   controllers, `windows-security-dc.computers`: security groups, domain trusts and computer accounts
   that are created, changed or deleted.
