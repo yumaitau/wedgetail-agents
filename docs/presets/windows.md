@@ -176,8 +176,8 @@ without which the events are not written (see the recommended policy).
 
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
-| `windows-system.core` | 7045, 7040, 104, 6005, 6006, 6008, 1074 | Service installed (WT-ENDPOINT-013), service start type changed (disabling security services), any log cleared (WT-ENDPOINT-015), event log service started and stopped, unexpected shutdowns, who requested a shutdown or restart | nothing |
-| `windows-system.service-stopped` | 7036, only when a security service stops | Windows Event Log, Microsoft Defender Antivirus (and its network inspection), Defender for Endpoint, Windows Defender Firewall, Security Center, Sysmon or the Wedgetail agent itself stopping | nothing. Matches the English service display names and the word `stopped`; on other display languages copy the rule with the local text. |
+| `windows-system.core` | 7045, 7040, 104, 6005, 6006, 6008, 1074, 7031, 7034 | Service installed (WT-ENDPOINT-013), service start type changed (disabling security services), any log cleared (WT-ENDPOINT-015), event log service started and stopped, unexpected shutdowns, who requested a shutdown or restart, services that crashed or were killed | nothing |
+| `windows-system.service-stopped` | 7036, only when a security service stops | Windows Event Log, Microsoft Defender Antivirus (and its network inspection), Defender for Endpoint, Windows Defender Firewall, Security Center, Sysmon or the Wedgetail agent itself stopping | nothing. Matches the English service display names, also those of Windows Server 2016 and 2019, and the word `stopped`; on other display languages copy the rule with the local text. |
 
 ### windows-powershell
 
@@ -199,7 +199,8 @@ Clipboard changes (24) are left out for privacy.
 
 | Rule id | Event ids | Detection value | Needs |
 | --- | --- | --- | --- |
-| `windows-defender.operational` | 1006, 1007, 1008, 1013, 1015, 1116, 1117, 1118, 1119, 1121, 1127, 3002, 5001, 5004, 5007, 5008, 5010, 5012, 5013 | Malware and suspicious behaviour detected, actions taken and failed, detection history deleted, blocked by attack surface reduction or controlled folder access, real-time protection disabled or failed, configuration changed (exclusions added), scanning disabled, a change blocked by tamper protection | nothing |
+| `windows-defender.operational` | 1006, 1007, 1008, 1009, 1013, 1015, 1116, 1117, 1118, 1119, 3002, 5001, 5004, 5007, 5008, 5010, 5012, 5013 | Malware and suspicious behaviour detected, actions taken and failed, items put back from quarantine, detection history deleted, real-time protection disabled or failed, configuration changed (exclusions added), scanning disabled, a change blocked by tamper protection | nothing |
+| `windows-defender.blocked` | 1121, 1123, 1126, 1127 | Blocked by an attack surface reduction rule, controlled folder access or network protection. What they would have blocked in audit mode (1122, 1124, 1125, 1128) is left out, as it can be a lot. | The matching Defender feature in block mode |
 
 ### windows-operational
 
@@ -217,13 +218,13 @@ Clipboard changes (24) are left out for privacy.
 | Rule id | Channel | Event ids | Detection value | Needs |
 | --- | --- | --- | --- | --- |
 | `windows-app-control.applocker-exe` | `Microsoft-Windows-AppLocker/EXE and DLL` | 8003, 8004 | Executables and DLLs that would be (audit) or were blocked (WT-ENDPOINT-007) | An AppLocker policy |
-| `windows-app-control.applocker-script` | `Microsoft-Windows-AppLocker/MSI and Script` | 8006, 8007 | MSI and scripts that would be or were blocked (WT-ENDPOINT-008) | An AppLocker policy |
+| `windows-app-control.applocker-script` | `Microsoft-Windows-AppLocker/MSI and Script` | 8006, 8007, 8028, 8029, 8036, 8039, 8040 | MSI and scripts that would be or were blocked by AppLocker (WT-ENDPOINT-008), and scripts, COM objects and packaged apps by App Control | An AppLocker or App Control policy |
 | `windows-app-control.applocker-packaged-execution` | `Microsoft-Windows-AppLocker/Packaged app-Execution` | 8021, 8022 | Packaged apps that would be or were blocked (WT-ENDPOINT-009) | An AppLocker policy |
 | `windows-app-control.applocker-packaged-deployment` | `Microsoft-Windows-AppLocker/Packaged app-Deployment` | 8024, 8025 | Packaged app installs that would be or were blocked | An AppLocker policy |
-| `windows-app-control.code-integrity` | `Microsoft-Windows-CodeIntegrity/Operational` | 3033, 3034, 3076, 3077 | Images failing signing requirements, App Control for Business (WDAC) audit and block events (WT-ENDPOINT-010 to 012) | An App Control policy for 3076/3077 |
+| `windows-app-control.code-integrity` | `Microsoft-Windows-CodeIntegrity/Operational` | 3004, 3033, 3034, 3076, 3077, 3099 | Images and drivers failing signing requirements, App Control for Business (WDAC) audit and block events (WT-ENDPOINT-010 to 012), App Control policies loaded | An App Control policy for 3076/3077 |
 
-Audit mode (8003, 8006, 8021, 8024, 3034, 3076) and enforced blocks (8004, 8007, 8022, 8025,
-3033, 3077) are both on by default. Allowed executions are in the opt-in preset below.
+Audit mode (8003, 8006, 8021, 8024, 8028, 8039, 3034, 3076) and enforced blocks (8004, 8007, 8022,
+8025, 8029, 8036, 8040, 3033, 3077) are both on by default. Allowed executions are in the opt-in preset below.
 
 ### windows-app-control-allowed (opt-in, high volume)
 

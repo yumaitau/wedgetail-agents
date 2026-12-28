@@ -139,10 +139,15 @@ sudo wedgetail-agent enrol --force < token.txt
 - New Windows events in the rules there were: SID history added to an account, the restore mode
   password of a domain controller set, logon and user rights granted, a full Security log, more
   changes of audit, Kerberos and firewall settings, packages loaded by LSA, and directory objects
-  moved, undeleted and deleted.
+  moved, undeleted and deleted. Services that crashed or were killed, scripts, COM objects and packaged
+  apps blocked by App Control, and App Control policies loaded.
+- New rule `windows-defender.blocked`: what attack surface reduction, controlled folder access and
+  network protection blocked.
+- `windows-system.service-stopped` knows the names that Defender and the firewall have on Windows Server
+  2016 and 2019.
 - New events: members removed from Windows security groups and renamed accounts (4729, 4733, 4757,
   4781), package changes from dnf 5, and from Sysmon and Defender what was left out so far, such as
-  WMI persistence, tampering with either of them, and what Defender's attack surface rules blocked.
+  WMI persistence, tampering with either of them, and items put back from quarantine.
 - In the agent's own log, further lines of a message are indented and control characters are written as
   escapes.
 - Windows 11 is reported as Windows 11, and the addresses in the heartbeat follow the host.
