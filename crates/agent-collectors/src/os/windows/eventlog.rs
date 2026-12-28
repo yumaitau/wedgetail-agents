@@ -382,6 +382,9 @@ pub struct EventLog {
     unsaved: Option<String>,
     /// The channel was switched off at the latest look.
     was_off: bool,
+    /// It was switched off while the rule was reading it, as someone may do who wants to go
+    /// unseen. One that was off from the start is not a problem: some are off by default.
+    problem: Option<String>,
     next_state_check: Instant,
     /// How often in a row reading stopped at an event Windows could not render.
     unreadable_tries: u32,
@@ -398,6 +401,7 @@ impl EventLog {
             script_blocks: ScriptBlocks::default(),
             unsaved: None,
             was_off: false,
+            problem: None,
             next_state_check: Instant::now(),
             unreadable_tries: 0,
         }
@@ -413,6 +417,10 @@ impl Collector for EventLog {
         &self.template.rule_id
     }
 
+    fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
     fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
         self.bookmark_xml = match checkpoint {
             Some(Checkpoint::Wineventlog { bookmark_xml }) => Some(bookmark_xml),
@@ -422,6 +430,9 @@ impl Collector for EventLog {
         // Held script block parts are read again from the bookmark.
         self.script_blocks = ScriptBlocks::default();
         self.was_off = channel_state(&self.channel) == ChannelState::Disabled;
+        if !self.was_off {
+            self.problem = None;
+        }
         self.next_state_check = Instant::now() + STATE_CHECK_INTERVAL;
         self.unsaved = None;
         if self
@@ -527,11 +538,12 @@ impl Collector for EventLog {
                     return Ok(Batch::default());
                 }
                 if is_off && !self.was_off {
-                    log::warn!(
-                        "{}: {} was switched off; nothing is logged to it",
-                        self.template.rule_id,
+                    let problem = format!(
+                        "the channel {} was switched off: nothing is logged to it",
                         self.channel
                     );
+                    log::warn!("{}: {problem}", self.template.rule_id);
+                    self.problem = Some(problem);
                 }
                 self.was_off = is_off;
             }
