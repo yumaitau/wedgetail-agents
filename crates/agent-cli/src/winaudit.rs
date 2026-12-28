@@ -472,7 +472,7 @@ pub fn format_report(w: &Value) -> String {
             .filter_map(Value::as_str)
             .collect();
         let hint = match c["state"].as_str() {
-            Some("disabled") => "; enable it, then reload the agent",
+            Some("disabled") => "; enable it",
             _ => "",
         };
         lines.push(format!(
@@ -675,7 +675,7 @@ mod tests {
         let w = report(Err("x"), None, &channels, &[]);
         assert_eq!(w["channels"][0]["state"], "disabled");
         assert!(format_report(&w).contains(
-            "channel Microsoft-Windows-TaskScheduler/Operational: disabled (rules windows-operational.task-scheduler); enable it, then reload the agent"
+            "channel Microsoft-Windows-TaskScheduler/Operational: disabled (rules windows-operational.task-scheduler); enable it"
         ));
     }
 }

@@ -15,6 +15,7 @@
 
 use std::time::{Duration, Instant};
 
+use agent_config::presets::windows::{ChannelState, channel_state};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_OPERATION, ERROR_NO_MORE_ITEMS, HANDLE,
     WAIT_OBJECT_0,
@@ -30,8 +31,8 @@ use windows::core::{HSTRING, PCWSTR};
 
 use crate::wineventlog::script_block::ScriptBlocks;
 use crate::wineventlog::{
-    MAX_EVENT_XML_BYTES, bookmark_matches_query, bookmark_record_id, is_structured_query,
-    reads_only, to_event,
+    MAX_EVENT_XML_BYTES, bookmark_before_first, bookmark_matches_query, bookmark_record_id,
+    is_structured_query, reads_only, to_event,
 };
 use crate::{Batch, Checkpoint, Collector, CollectorError, EventTemplate, MAX_POLL_BYTES};
 
@@ -43,6 +44,9 @@ const UNREADABLE_TRIES: u32 = 3;
 /// Longest wait for the oldest or newest event of a channel, in milliseconds.
 const EDGE_TIMEOUT_MS: u32 = 5_000;
 
+/// How often an idle rule looks whether its channel is switched on. Windows gives a subscription
+/// that was made while the channel was off nothing once it is on.
+const STATE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Longest bookmark XML, in bytes of UTF-16.
 const MAX_BOOKMARK_BYTES: usize = 64 * 1024;
 
@@ -374,6 +378,11 @@ pub struct EventLog {
     bookmark_xml: Option<String>,
     subscription: Option<Subscription>,
     script_blocks: ScriptBlocks,
+    /// The position of an empty log, until it is saved.
+    unsaved: Option<String>,
+    /// The channel was switched off at the latest look.
+    was_off: bool,
+    next_state_check: Instant,
     /// How often in a row reading stopped at an event Windows could not render.
     unreadable_tries: u32,
 }
@@ -387,6 +396,9 @@ impl EventLog {
             bookmark_xml: None,
             subscription: None,
             script_blocks: ScriptBlocks::default(),
+            unsaved: None,
+            was_off: false,
+            next_state_check: Instant::now(),
             unreadable_tries: 0,
         }
     }
@@ -409,17 +421,28 @@ impl Collector for EventLog {
         self.subscription = None;
         // Held script block parts are read again from the bookmark.
         self.script_blocks = ScriptBlocks::default();
+        self.was_off = channel_state(&self.channel) == ChannelState::Disabled;
+        self.next_state_check = Instant::now() + STATE_CHECK_INTERVAL;
+        self.unsaved = None;
+        if self
+            .bookmark_xml
+            .as_deref()
+            .is_some_and(|xml| !bookmark_matches_query(xml, &self.channel, &self.query))
+        {
+            log::warn!(
+                "{}: saved bookmark does not match channel {}; starting from future events",
+                self.template.rule_id,
+                self.channel
+            );
+            self.bookmark_xml = None;
+        }
+        // A position in one channel is all that can be checked or made up.
+        let one_channel = reads_only(&self.channel, &self.query);
+        let record = self.bookmark_xml.as_deref().and_then(bookmark_record_id);
+        let gone = record
+            .filter(|&record| one_channel && !Subscription::has_record(&self.channel, record));
         let saved_bookmark = match self.bookmark_xml.as_deref() {
-            Some(xml) if !bookmark_matches_query(xml, &self.channel, &self.query) => {
-                log::warn!(
-                    "{}: saved bookmark does not match channel {}; starting from future events",
-                    self.template.rule_id,
-                    self.channel
-                );
-                self.bookmark_xml = None;
-                None
-            }
-            Some(xml) => match Subscription::create_bookmark(xml) {
+            Some(xml) if gone.is_none() => match Subscription::create_bookmark(xml) {
                 Ok(bm) => Some(bm),
                 Err(e) => {
                     log::warn!(
@@ -430,32 +453,38 @@ impl Collector for EventLog {
                     None
                 }
             },
-            None => None,
+            _ => None,
         };
-        // A position in one channel is all that can be checked or made up.
-        let one_channel = reads_only(&self.channel, &self.query);
-        let record = self.bookmark_xml.as_deref().and_then(bookmark_record_id);
-        // Any failure to find the newest event (an empty log, no access) leaves the subscription
-        // to start at future events, or to report the problem itself.
-        let start = match (saved_bookmark, record) {
-            (Some(_), Some(record))
-                if one_channel && !Subscription::has_record(&self.channel, record) =>
-            {
-                log::info!(
-                    "{}: event {record}, the last one read, is no longer in {}: it was cleared, rolled over or made anew; reading what is in it",
-                    self.template.rule_id,
-                    self.channel
-                );
+        let mut first_start = false;
+        let start = match (saved_bookmark, gone) {
+            (_, Some(record)) => {
+                if record > 0 {
+                    log::info!(
+                        "{}: event {record}, the last one read, is no longer in {}: it was cleared, rolled over or made anew; reading what is in it",
+                        self.template.rule_id,
+                        self.channel
+                    );
+                }
                 Start::Oldest
             }
-            (Some(bookmark), _) => Start::After(bookmark),
-            (None, _) if one_channel => {
-                let newest = Subscription::at(Edge::Newest, &self.channel);
-                newest.ok().flatten().map_or(Start::Future, Start::After)
+            (Some(bookmark), None) => Start::After(bookmark),
+            (None, None) if one_channel => {
+                match Subscription::at(Edge::Newest, &self.channel) {
+                    Ok(Some(newest)) => {
+                        first_start = true;
+                        Start::After(newest)
+                    }
+                    Ok(None) => {
+                        // Empty: all that comes is new, also if it comes during a restart.
+                        self.unsaved = Some(bookmark_before_first(&self.channel));
+                        Start::Oldest
+                    }
+                    // No access, say: the subscription reports the problem itself.
+                    Err(_) => Start::Future,
+                }
             }
-            (None, _) => Start::Future,
+            (None, None) => Start::Future,
         };
-        let first_start = self.bookmark_xml.is_none() && matches!(start, Start::After(_));
         let mut sub = Subscription::open(&self.channel, &self.query, start)
             .map_err(|e| win_err(&format!("subscribe to {}", self.channel), e))?;
         // Save it with the first poll.
@@ -482,6 +511,30 @@ impl Collector for EventLog {
             blocks.is_idle()
         });
         match read {
+            Ok(0) if Instant::now() >= self.next_state_check => {
+                self.next_state_check = Instant::now() + STATE_CHECK_INTERVAL;
+                let is_off = channel_state(&self.channel) == ChannelState::Disabled;
+                if self.was_off && !is_off {
+                    log::info!(
+                        "{}: {} was switched on; subscribing again",
+                        self.template.rule_id,
+                        self.channel
+                    );
+                    let bookmark = self.bookmark_xml.clone().or(self.unsaved.take());
+                    self.start(
+                        bookmark.map(|bookmark_xml| Checkpoint::Wineventlog { bookmark_xml }),
+                    )?;
+                    return Ok(Batch::default());
+                }
+                if is_off && !self.was_off {
+                    log::warn!(
+                        "{}: {} was switched off; nothing is logged to it",
+                        self.template.rule_id,
+                        self.channel
+                    );
+                }
+                self.was_off = is_off;
+            }
             Ok(0) => {}
             Ok(_) => self.unreadable_tries = 0,
             Err(e) => {
@@ -498,6 +551,7 @@ impl Collector for EventLog {
         let checkpoint = sub
             .take_bookmark_xml()
             .map_err(|e| win_err("render bookmark", e))?
+            .or(self.unsaved.take())
             .map(|bookmark_xml| {
                 self.bookmark_xml = Some(bookmark_xml.clone());
                 Checkpoint::Wineventlog { bookmark_xml }
@@ -747,6 +801,17 @@ mod tests {
         write("after clearing");
         let (got, cp) = read(cp, 1);
         assert_eq!(got, ["after clearing"], "{cp:?}");
+
+        // Emptied, with nothing in it when a new rule starts.
+        assert!(powershell(&format!(
+            "Clear-EventLog -LogName {log} -ErrorAction Stop"
+        )));
+        let (got, empty) = read(None, 0);
+        assert!(got.is_empty(), "{got:?}");
+        assert!(empty.is_some(), "no position in an empty log");
+        write("the first ever");
+        let (got, _) = read(empty, 1);
+        assert_eq!(got, ["the first ever"]);
 
         // Its record numbers start again.
         assert!(powershell(&remove) && powershell(&make));

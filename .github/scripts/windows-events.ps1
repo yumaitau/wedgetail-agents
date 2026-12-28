@@ -16,12 +16,15 @@ foreach ($guid in '0CCE9215', '0CCE922B', '0CCE9211', '0CCE9227', '0CCE9232') {
 }
 reg add 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' /v ProcessCreationIncludeCmdLine_Enabled /t REG_DWORD /d 1 /f | Out-Null
 reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' /v EnableScriptBlockLogging /t REG_DWORD /d 1 /f | Out-Null
-wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
-# A channel that was off when the agent subscribed gives it nothing once it is on: reload.
+# Off while the agent subscribes, and on once it runs.
+$tasks = 'Microsoft-Windows-TaskScheduler/Operational'
+wevtutil sl $tasks /e:false
 Set-Content -Path "$data\agent.toml" -Value 'endpoint = "https://ingest.example.invalid"' -Encoding utf8NoBOM
 sc.exe control WedgetailAgent paramchange | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'the agent could not be told to reload' }
 Start-Sleep -Seconds 10
+wevtutil sl $tasks /e:true
+if ($LASTEXITCODE -ne 0) { throw "could not switch $tasks on" }
 
 cmd /c "net use \\127.0.0.1\IPC$ /user:$run-nobody Wrong-Passw0rd-1 >nul 2>&1"
 cmd /c "echo $run-process >nul"
@@ -110,6 +113,14 @@ function WaitForAll($expected, $words) {
     $events
 }
 $events = WaitForAll $expected $run, 'big.ps1'
+# As someone would who wants to go unseen. Does the subscription live through it?
+wevtutil sl $tasks /e:false
+wevtutil sl $tasks /e:true
+Register-ScheduledTask -TaskName "$run-toggled" -Action $action | Out-Null
+Unregister-ScheduledTask -TaskName "$run-toggled" -Confirm:$false
+Start-Sleep -Seconds 20
+$toggled = @(Collected | Where-Object { $_.Contains("$run-toggled") -and $_.Contains('"rule_id":"windows-operational.task-scheduler"') })
+Write-Host "after switching the channel off and on at once: $($toggled.Count) events"
 $script = @(Find $events $expected[9])
 if ($script.Count -ne 1 -or -not $script[0].Contains("$run-script-start") -or -not $script[0].Contains('"script_block_parts"')) {
     throw "the script did not arrive once, whole and put together from its parts ($($script.Count) events)"

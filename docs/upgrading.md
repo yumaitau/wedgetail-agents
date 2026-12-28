@@ -95,6 +95,8 @@ sudo wedgetail-agent enrol --force < token.txt
   longer misses its first event after a reboot if the journal is kept in memory.
 - On Windows, a rule whose log was cleared or made anew while the agent was stopped reads all that
   is in it.
+- On Windows, a channel that is switched on while the agent runs, such as Task Scheduler history, is
+  read without a reload.
 - UTF-16 log files arrive as readable text, so filters and parsers for them start to match.
 - Only one agent runs with a state directory. `wedgetail-agent run` by hand ends with `another agent
   is running` until the service is stopped.

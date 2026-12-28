@@ -88,6 +88,15 @@ pub fn bookmark_matches_query(bookmark_xml: &str, channel: &str, query: &str) ->
     })
 }
 
+/// A bookmark before the first event of an empty log. Records are numbered from 1, so it is never
+/// that of an event.
+pub fn bookmark_before_first(channel: &str) -> String {
+    let channel = xml_escape(channel);
+    format!(
+        "<BookmarkList><Bookmark Channel=\"{channel}\" RecordId=\"0\" IsCurrent=\"true\"/></BookmarkList>"
+    )
+}
+
 /// The record number in a bookmark for one channel.
 pub fn bookmark_record_id(bookmark_xml: &str) -> Option<u64> {
     let root = parse_tree(bookmark_xml).ok()?;
@@ -669,6 +678,9 @@ mod tests {
         assert_eq!(id(&one.repeat(2)), None);
         assert_eq!(id("<Bookmark Channel='System' RecordId='-1'/>"), None);
         assert_eq!(id("<Bookmark Channel='System'/>"), None);
+        let first = bookmark_before_first("A&B");
+        assert_eq!(bookmark_record_id(&first), Some(0));
+        assert!(bookmark_matches_query(&first, "A&B", "*"));
         assert_eq!(id(""), None);
         assert_eq!(bookmark_record_id("<not xml"), None);
     }
