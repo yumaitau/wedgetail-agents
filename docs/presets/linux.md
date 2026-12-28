@@ -102,9 +102,9 @@ manager is installed (`/var/lib/dpkg/status`, `/var/log/apt`, `/usr/bin/dnf`, `y
 | `linux-core.cron` | file | `/var/log/cron` (CROND, crontab, run-parts, anacron) | `linux.cron` | `syslog_rfc3164` | `/var/log/cron` exists |
 | `linux-core.cron.journald` | journald | `SYSLOG_FACILITY=9` (cron): CRON/crond jobs, crontab edits | `linux.cron` | journal fields | journal, no cron file |
 | `linux-core.cron.messages` | file | `/var/log/messages`, `cron.*` lines | `linux.cron` | busybox regex | no journal |
-| `linux-core.timers` | journald | systemd (`_PID=1`) messages about `.timer` units and transient `run-*.service`/`.timer` units (`systemd-run`, with the names of systemd 257 as well), by `UNIT` or the text | `linux.cron` | journal fields | journal |
+| `linux-core.timers` | journald | messages of systemd (`_COMM=systemd`), the system's and those of users (`systemctl --user`), about `.timer` units and transient `run-*.service`/`.timer` units (`systemd-run`, with the names of systemd 257 as well), by `UNIT`, `USER_UNIT` or the text | `linux.cron` | journal fields | journal |
 | `linux-core.firewall` | journald | units `firewalld.service`, `ufw.service` (packet LOG lines are kernel messages) | `journald` | journal fields | journal |
-| `linux-core.services` | journald | systemd (`_PID=1`) messages that a security service started, stopped, failed or was killed: firewalls, auditd, syslog, AppArmor, fail2ban, CrowdSec, ClamAV, `wedgetail-agent`, and the agents of CrowdStrike, Defender, SentinelOne, Carbon Black, Cortex XDR, Trend Micro, Wazuh, Elastic, osquery, Falco and Sysmon | `journald` | journal fields | journal |
+| `linux-core.services` | journald | systemd (`_PID=1`) messages that a security service started, stopped, ended by itself, failed or was killed: firewalls, auditd, syslog, AppArmor, fail2ban, CrowdSec, ClamAV, `wedgetail-agent`, and the agents of CrowdStrike, Defender, SentinelOne, Carbon Black, Cortex XDR, Trend Micro, Wazuh, Elastic, osquery, Falco and Sysmon | `journald` | journal fields | journal |
 | `linux-core.dpkg` | file | `/var/log/dpkg.log`: install, upgrade, remove, purge | `linux.package` | regex | dpkg installed |
 | `linux-core.apt` | file | `/var/log/apt/history.log`, one event per `Start-Date` ... `End-Date` entry; when apt runs for more than 3 seconds the end of it (`end_date`, `error`, `disappeared`) is an event of its own | `linux.package` | multiline + regex | apt installed |
 | `linux-core.dnf` | file | `/var/log/dnf.rpm.log` (dnf 4: RHEL 8/9, Amazon Linux 2023): Installed, Upgrade(d), Downgrade(d), Erase, Reinstall(ed), Obsolete(d) | `linux.package` | regex | dnf installed |
@@ -194,6 +194,7 @@ fields.SYSLOG_IDENTIFIER`, `pid = fields.proc_id ?? fields._PID`.
 | `SYSLOG_IDENTIFIER` | string | `sshd-session`, `sudo`, `kernel`, `CRON`, `systemd` |
 | `_SYSTEMD_UNIT` | string | `ssh.service`, `session-7.scope`, `init.scope` |
 | `UNIT` | string, in messages of systemd | `run-u42.timer`, the unit the message is about. On RHEL 8 and 9 `MESSAGE` has only its description |
+| `USER_UNIT` | string, in messages of a user's own systemd | `backup.timer`. `_UID` is the user |
 | `_PID`, `_UID` | string (decimal) | `2240`, `0` |
 | `PRIORITY` | string `0`-`7` | `6` |
 | `SYSLOG_FACILITY` | string (decimal) | `4` auth, `10` authpriv, `9` cron, `0` kernel, `3` daemon |
@@ -422,7 +423,7 @@ and adds and deletes a user, and checks that each arrives once through `linux-co
 is checked in a RHEL 9 container with systemd and rsyslog, where only root may read
 `/var/log/secure` and the agent reads the journal, and in an Alpine container with busybox's
 syslogd. In the RHEL container it also starts a transient timer.
-On Ubuntu it also edits a crontab, starts a transient timer, writes a crash to the kernel log, and
+On Ubuntu it also edits a crontab, starts a transient timer as root and as a user, writes a crash to the kernel log, and
 installs and removes a package, and checks `linux-core.cron`, `timers`, `kernel`, `services`, `dpkg` and `apt`. It makes a container with
 Podman and reloads Docker, and checks `linux-containers.podman` and `docker`. The other container
 rules are only tested with samples.

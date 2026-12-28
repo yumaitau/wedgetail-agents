@@ -127,12 +127,14 @@ regex = '^(?P<timestamp>[A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2}) (?P<hostname>\S
 id = "linux-core.timers"
 type = "journald"
 source_type = "linux.cron"
-# systemd (PID 1) starting timer units, and transient units made by systemd-run
+# systemd starting timer units, and transient units made by systemd-run
 # (run-u<id>.service / .timer, since systemd 257 run-p<pid>-i<id>.service), a common
 # persistence technique. The text has the name of the unit, or as on RHEL 8 and 9 only its description,
 # which for systemd-run is the command: UNIT has the name everywhere.
-matches = ["_PID=1"]
-include_match = ['"UNIT":"(?:[^"]*\.timer|run-[A-Za-z0-9-]+\.service)"', '"MESSAGE":"[^"]*\.timer\b', '"MESSAGE":"[^"]*\brun-[A-Za-z0-9-]+\.(?:service|timer)\b']
+# Every user has a systemd of their own, and may add timers to it without being root. It puts the name in
+# USER_UNIT.
+matches = ["_COMM=systemd"]
+include_match = ['"(?:USER_)?UNIT":"(?:[^"]*\.timer|run-[A-Za-z0-9-]+\.service)"', '"MESSAGE":"[^"]*\.timer\b', '"MESSAGE":"[^"]*\brun-[A-Za-z0-9-]+\.(?:service|timer)\b']
 
 # --- Firewall services ----------------------------------------------------------------------
 
@@ -148,7 +150,8 @@ units = ["firewalld.service", "ufw.service"]
 id = "linux-core.services"
 type = "journald"
 # What systemd (PID 1) says about them: stopping one is a way to go unseen, and it is not the service
-# itself that says so. UNIT is the unit a message is about.
+# itself that says so. UNIT is the unit a message is about. Of one that ended by itself, or was ended with
+# kill, systemd only says "Deactivated successfully", older versions "Succeeded".
 matches = [
     "_PID=1",
     "UNIT=firewalld.service", "UNIT=ufw.service", "UNIT=nftables.service", "UNIT=iptables.service",
@@ -163,7 +166,7 @@ matches = [
     "UNIT=falco-bpf.service", "UNIT=sysmon.service", "UNIT=ds_agent.service",
     "UNIT=wedgetail-agent.service",
 ]
-include_match = ['"MESSAGE":"(?:(?:Started|Finished|Stopped|Failed to start) |[^" ]+: (?:Main process exited|Failed with result)\b)']
+include_match = ['"MESSAGE":"(?:(?:Started|Finished|Stopped|Failed to start) |[^" ]+: (?:Main process exited|Failed with result|Deactivated successfully|Succeeded)\b)']
 
 # --- Package managers -----------------------------------------------------------------------
 

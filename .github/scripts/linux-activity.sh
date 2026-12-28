@@ -12,6 +12,12 @@ sudo wedgetail-agent status | grep -E 'linux-containers\.podman +running'
 echo "0 0 1 1 * echo $token" | crontab -
 crontab -r
 unit=$(sudo systemd-run --on-active=1 true 2>&1 | grep -oE 'run-[A-Za-z0-9-]+\.timer' | head -n 1)
+# The same without root, in the systemd that a user has of their own.
+sudo loginctl enable-linger "$(id -un)"
+XDG_RUNTIME_DIR=/run/user/$(id -u)
+export XDG_RUNTIME_DIR
+for _ in $(seq 30); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 1; done
+user_unit=$(systemd-run --user --on-active=1 true 2>&1 | grep -oE 'run-[A-Za-z0-9-]+\.timer' | head -n 1)
 # As the kernel would. A program that really crashes is not logged on every runner. The journal takes
 # what is before the colon for the name of the program.
 echo "wt: segfault at 0 $token" | sudo tee /dev/kmsg
@@ -27,9 +33,9 @@ sudo podman --events-backend=journald create --name "$token" \
     --label "note=a container health_status label" "localhost/$token" true
 sudo podman rm "$token"
 sudo podman rmi "localhost/$token"
-python3 - "$token" "$unit" "$(id -un)" <<'PY'
+python3 - "$token" "$unit" "$user_unit" "$(id -un)" <<'PY'
 import json, re, subprocess, sys, time
-token, unit, user = sys.argv[1:]
+token, unit, user_unit, user = sys.argv[1:]
 def events():
     data = subprocess.run(["sudo", "sh", "-c", "cat /var/lib/wedgetail-agent/buffer/*.seg"], capture_output=True, check=True).stdout.decode("utf-8", "replace")
     decoder, at = json.JSONDecoder(), 0
@@ -41,7 +47,8 @@ def events():
             at += 1
 wanted = {
     "a crontab that was replaced": ("linux-core.cron.journald", lambda f: f"({user}) REPLACE ({user})" in str(f.get("MESSAGE"))),
-    "a transient timer": ("linux-core.timers", lambda f: unit in str(f.get("MESSAGE"))),
+    "a transient timer": ("linux-core.timers", lambda f: f.get("UNIT") == unit),
+    "a transient timer of a user": ("linux-core.timers", lambda f: f.get("USER_UNIT") == user_unit),
     "a crash the kernel logged": ("linux-core.kernel", lambda f: f"segfault at 0 {token}" in str(f.get("MESSAGE"))),
     "a security service that was stopped": ("linux-core.services", lambda f: re.match(r"Stopped (rsyslog|System Logging)", str(f.get("MESSAGE")))),
     "a package installed, by dpkg": ("linux-core.dpkg", lambda f: (f["action"], f["package"]) == ("install", "hello")),

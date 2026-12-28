@@ -288,8 +288,8 @@ multiline = { pattern = '\\$', match = "before" }
 ## `type = "journald"`
 
 Linux only. Follows the systemd journal through `journalctl`. Events carry the journal fields
-`MESSAGE`, `_SYSTEMD_UNIT`, `SYSLOG_IDENTIFIER`, `UNIT`, `_PID`, `_UID`, `PRIORITY`,
-`SYSLOG_FACILITY`, `_TRANSPORT`, `_COMM` and `_EXE` in `fields`, and no `body`. Text over
+`MESSAGE`, `_SYSTEMD_UNIT`, `SYSLOG_IDENTIFIER`, `UNIT`, `USER_UNIT`, `_PID`, `_UID`,
+`PRIORITY`, `SYSLOG_FACILITY`, `_TRANSPORT`, `_COMM` and `_EXE` in `fields`, and no `body`. Text over
 64 KiB is cut and the event marked `attrs.truncated = true`. A new rule starts at new entries;
 after that a restart continues where the rule left off.
 
