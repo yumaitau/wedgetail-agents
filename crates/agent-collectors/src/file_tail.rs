@@ -136,6 +136,12 @@ impl OpenFiles {
             .map(|_| FileSlot(Arc::clone(self)))
     }
 
+    /// Take a slot also at the cap.
+    fn acquire_beyond(self: &Arc<Self>) -> FileSlot {
+        self.used.fetch_add(1, Ordering::AcqRel);
+        FileSlot(Arc::clone(self))
+    }
+
     pub fn in_use(&self) -> usize {
         self.used.load(Ordering::Acquire)
     }
@@ -199,6 +205,12 @@ impl CollectorEnv {
             open_files: OpenFiles::new(max_open_files),
             parked_files: OpenFiles::new(MAX_PARKED),
         }
+    }
+
+    /// As many files are followed, open or not, as may be.
+    fn is_full(&self) -> bool {
+        let (open, parked) = (&self.open_files, &self.parked_files);
+        open.in_use() + parked.in_use() >= open.max + parked.max
     }
 
     pub fn for_config(config: &agent_config::AgentConfig) -> Self {
@@ -821,6 +833,16 @@ impl FileTail {
         log::warn!("{}: {message}", self.template.rule_id);
     }
 
+    fn warn_too_many(&mut self, path: &Path) {
+        let message = format!(
+            "not reading {}: {} files are open and {} more are followed (narrow the paths or raise [agent] max_open_files)",
+            path.display(),
+            self.env.open_files.max,
+            self.env.parked_files.max,
+        );
+        self.warn_once(path, &message);
+    }
+
     fn clear_warned(&mut self, path: &Path) {
         if self.warned.remove(path).is_some() && self.warned.len() < MAX_WARNED {
             self.warned_overflow = false;
@@ -920,6 +942,10 @@ impl FileTail {
                     self.clear_warned(&path);
                     continue;
                 }
+            }
+            if !self.parked.contains_key(&id) && self.env.is_full() {
+                self.warn_too_many(&path);
+                continue;
             }
             let Some(slot) = self.env.open_files.acquire() else {
                 waiting += usize::from(self.wait_for_slot(&path, canonical, &root, id, len));
@@ -1079,13 +1105,7 @@ impl FileTail {
         let cap = self.env.open_files.max;
         if !self.parked.contains_key(&id) {
             let Some(slot) = self.env.parked_files.acquire() else {
-                self.warn_once(
-                    path,
-                    &format!(
-                        "not reading {}: {cap} files are open and {MAX_PARKED} more are followed (narrow the paths or raise [agent] max_open_files)",
-                        path.display()
-                    ),
-                );
+                self.warn_too_many(path);
                 return false;
             };
             // Open for a moment, to see whether it is the file it was: by its length alone, a new
@@ -1217,7 +1237,8 @@ impl FileTail {
         let mut slots: HashMap<FileId, FileSlot> = idle
             .into_iter()
             .take(short)
-            .map_while(|(_, id)| Some((id, self.env.parked_files.acquire()?)))
+            // At the cap too: each makes room for one that waits, and that gives its own back.
+            .map(|(_, id)| (id, self.env.parked_files.acquire_beyond()))
             .collect();
         if slots.is_empty() {
             return;

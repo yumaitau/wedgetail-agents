@@ -99,6 +99,8 @@ sudo wedgetail-agent enrol --force < token.txt
   last to be there still, not compressed either.
 - The same goes for logs that were rotated more than once while the agent could not write to a full disk.
   A named log lost the files in between, although they were still there.
+- Rules that match thousands of files, more than 4,096 over `max_open_files`, read as many as the agent can
+  follow. They got no further than the first `max_open_files`.
 - With logrotate's `copytruncate`, lines written just before the truncation are read from the copy.
   A glob that matches the copy (`app.log*`) no longer sends the whole of it again.
 - A log file that is created while the agent is stopped, such as a new day's, is read from its start.
