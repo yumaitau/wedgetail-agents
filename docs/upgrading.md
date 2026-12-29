@@ -95,7 +95,8 @@ sudo wedgetail-agent enrol --force < token.txt
 - A log file that was truncated, or replaced, while the agent was stopped is read from its start even
   if it has grown past where the agent was up to.
 - If a log was rotated more than once while the agent was stopped, the files in between are read too,
-  unless they are compressed. This starts with the second start of the new version.
+  unless they are compressed. At the first start of the new version that needs the file that 0.1.0 read
+  last to be there still, not compressed either.
 - The same goes for logs that were rotated more than once while the agent could not write to a full disk.
   A named log lost the files in between, although they were still there.
 - With logrotate's `copytruncate`, lines written just before the truncation are read from the copy.

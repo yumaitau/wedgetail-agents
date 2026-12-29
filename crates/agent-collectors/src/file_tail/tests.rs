@@ -1935,6 +1935,39 @@ fn files_that_came_and_went_while_stopped_are_read_in_order() {
     }
 }
 
+/// Checkpoints written by 0.1.0 do not say when a file was read. If it is still there, what is newer
+/// came after it.
+#[test]
+fn files_that_came_and_went_are_read_after_an_upgrade_from_0_1_0() {
+    let dir = Dir::new("came-and-went-old");
+    let path = dir.0.join("cron");
+    let nth = |n: u32| dir.0.join(format!("cron.{n}"));
+    append(&nth(1), "read long ago\n");
+    thread::sleep(Duration::from_millis(15));
+    append(&path, "one\n");
+    let spec = FileSpec::new(vec![path.clone()], StartAt::End);
+    let id = path_id(&path).expect("id").expect("there").0;
+    let cp = Checkpoint::File {
+        files: BTreeMap::from([(path.clone(), FilePosition::at(id, 4))]),
+        rotated: Vec::new(),
+        paths: None,
+        audit_events: Vec::new(),
+    };
+    append(&path, "two\n");
+    for text in ["three\n", "four\n", "five\n"] {
+        thread::sleep(Duration::from_millis(15));
+        for n in (1..5).rev() {
+            let _ = std::fs::rename(nth(n), nth(n + 1));
+        }
+        std::fs::rename(&path, nth(1)).expect("rename");
+        append(&path, text);
+    }
+    let mut t = tail_spec(spec, CollectorEnv::default());
+    t.start(Some(cp)).expect("start");
+    let got: Vec<String> = (0..6).flat_map(|_| bodies(&mut t)).collect();
+    assert_eq!(got, ["two", "three", "four", "five"]);
+}
+
 /// As if nothing had been read for a while.
 fn stall(t: &mut FileTail) {
     t.last_look = Instant::now()
