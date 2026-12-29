@@ -293,6 +293,7 @@ jobs:
           printf 'endpoint = "https://ingest.example.invalid"\n[[rule]]\nid = "journal"\ntype = "journald"\n' \
             | sudo tee /etc/wedgetail-agent/agent.toml >/dev/null
           sudo wedgetail-agent check-config
+          since=$(date +%s)
           sudo systemctl start wedgetail-agent
           sleep 8
           systemctl is-active wedgetail-agent
@@ -334,6 +335,10 @@ jobs:
           grep '/etc/wedgetail-agent/agent.toml:1: ' install.log
           test "$(systemctl show -p MainPID --value wedgetail-agent)" = "$pid"
           sudo systemctl stop wedgetail-agent
+          # A stop is not reported as a failure of the rules.
+          sudo journalctl -u wedgetail-agent --since "@$since" --no-pager > service.log
+          grep 'agent stopped' service.log
+          if grep 'journalctl exited' service.log; then exit 1; fi
           sudo dpkg --purge wedgetail-agent
           if id wedgetail-agent 2>/dev/null; then echo "user not removed"; exit 1; fi
           test ! -e /var/lib/wedgetail-agent

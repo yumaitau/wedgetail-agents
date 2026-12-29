@@ -128,7 +128,8 @@ Measured so far, with release builds that were not enrolled, so without network 
 | Host | CPU with little to do | Memory |
 | --- | --- | --- |
 | Ubuntu 24.04 on GitHub's runners (x86_64, aarch64), default presets and `linux-containers`, no auditd | about 0.2% of one core | 20 MB, with 13 `journalctl` processes |
-| Windows Server 2022 and 2025 on GitHub's runners, default presets | under 0.1% of one core | 11 MB |
+| Windows Server 2022 on GitHub's runners, default presets | under 0.1% of one core | 11 MB |
+| Windows Server 2025 on GitHub's runners, default presets and SSH logins | 0.1 to 0.5% of one core | 13 MB |
 | macOS 26.6 on an Apple M3 Max, a file rule and a unified log rule | about 0.04% of one core | 7.5 MB, and 4.9 MB for `log stream` |
 
 Work through a backlog costs about 16 microseconds of CPU for each program start in the Linux audit

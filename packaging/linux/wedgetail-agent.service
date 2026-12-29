@@ -15,6 +15,9 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=10s
 TimeoutStopSec=30s
+# Only the agent is told to stop. It ends the journalctl processes it runs, and would report it as a
+# failure of its rules if they ended first.
+KillMode=mixed
 
 # Dedicated unprivileged user (created by the package). The package adds it to adm, which reads
 # /var/log/*.log, and systemd-journal, which reads the journal, where they exist. They are not

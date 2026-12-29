@@ -318,11 +318,12 @@ the per-flow housekeeping are dropped.
 `file`, `source_type` `macos.install`, `/var/log/install.log`, parser `regex`:
 
 ```text
-^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}(?::?\d{2})?) (?P<hostname>\S+) (?P<app_name>[^\[:\s]+)(?:\[(?P<proc_id>\d+)\])?: (?s:(?P<message>.*))$
+^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}(?::?\d{2})?|[A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2}) (?P<hostname>\S+) (?P<app_name>[^\[:\s]+(?: [^\[:\s]+)*)(?:\[(?P<proc_id>\d+)\])?: (?s:(?P<message>.*))$
 ```
 
 with `multiline = { pattern = '^\s', match = "after" }` (installd writes package lists and
-dictionaries as indented continuation lines). Package installs and their authorisation
+dictionaries as indented continuation lines). The second form of the time is that of lines written while
+macOS itself is upgraded. Some names have spaces, such as `Software Update`. Package installs and their authorisation
 (`installer`, `installd`, `system_installd`, `package_script_service`), for example
 `Product archive /Users/alice/Downloads/ExampleTool-2.1.pkg trustLevel=350`,
 `Administrator authorization granted.`, `Installed "ExampleTool" (2.1)`, and Software
@@ -330,7 +331,7 @@ Update activity. About 700 lines a day on the test Mac.
 
 ### `macos-core.syslog`
 
-`file`, `source_type` `file`, `/var/log/system.log`, parser `syslog_rfc3164`. The legacy
+`file`, `source_type` `file`, `/var/log/system.log`, parser `syslog_rfc3164`, with the same `multiline`. The legacy
 syslog file still written by `syslogd` on current macOS (mostly ASL statistics and a few
 daemons that log through syslog). When the file does not exist the rule waits for it.
 

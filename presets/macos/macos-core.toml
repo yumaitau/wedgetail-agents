@@ -167,11 +167,12 @@ source_type = "macos.install"
 paths = ["/var/log/install.log"]
 multiline = { pattern = '^\s', match = "after" }
 parser = "regex"
-regex = '^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}(?::?\d{2})?) (?P<hostname>\S+) (?P<app_name>[^\[:\s]+)(?:\[(?P<proc_id>\d+)\])?: (?s:(?P<message>.*))$'
+regex = '^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[+-]\d{2}(?::?\d{2})?|[A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2}) (?P<hostname>\S+) (?P<app_name>[^\[:\s]+(?: [^\[:\s]+)*)(?:\[(?P<proc_id>\d+)\])?: (?s:(?P<message>.*))$'
 
 # The legacy syslog file, where syslogd still writes it.
 [[rule]]
 id = "macos-core.syslog"
 type = "file"
 paths = ["/var/log/system.log"]
+multiline = { pattern = '^\s', match = "after" }
 parser = "syslog_rfc3164"
