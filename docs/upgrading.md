@@ -173,6 +173,8 @@ sudo wedgetail-agent enrol --force < token.txt
   network protection blocked.
 - `windows-system.service-stopped` knows the names that Defender and the firewall have on Windows Server
   2016 and 2019.
+- On Macs, events logged while the agent itself was suspended for more than three seconds, by someone or by a
+  busy host, are read again from the system's log. They were lost without a word.
 - On Macs whose clock was ahead and set back, a restart again reads what was logged while the agent was
   stopped.
 - `macos-core.tcc` no longer sends requests in which a program only asks whether it may, and

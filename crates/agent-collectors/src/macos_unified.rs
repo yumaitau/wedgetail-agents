@@ -320,8 +320,8 @@ mod collector {
     /// what processes already running log (macOS 26), and what they log until then must be in
     /// the catch-up.
     const STREAM_SETTLE: Duration = Duration::from_secs(5);
-    /// Longest pause between two polls, as when the disk buffer cannot be written, after which
-    /// the stream may have dropped events.
+    /// Longest pause between two polls, as when the disk buffer cannot be written, or in one, as when
+    /// the agent itself is suspended, after which the stream may have dropped events.
     const MAX_UNREAD: Duration = Duration::from_secs(3);
 
     /// How often the catch-up is read before it is given up.
@@ -351,6 +351,8 @@ mod collector {
         last_poll: Instant,
         log: PathBuf,
         settle: Duration,
+        #[cfg(test)]
+        nap: Duration,
     }
 
     impl UnifiedLog {
@@ -374,6 +376,8 @@ mod collector {
                 last_poll: Instant::now(),
                 log: PathBuf::from(LOG),
                 settle: STREAM_SETTLE,
+                #[cfg(test)]
+                nap: Duration::ZERO,
             }
         }
 
@@ -388,6 +392,12 @@ mod collector {
         #[cfg(test)]
         pub(crate) fn unread_for(&mut self, pause: Duration) {
             self.last_poll -= pause;
+        }
+
+        /// The agent is suspended for this long during the next poll.
+        #[cfg(test)]
+        pub(crate) fn nap(&mut self, pause: Duration) {
+            self.nap = pause;
         }
 
         /// Take what the live stream has, without waiting. An error if it has exited.
@@ -467,15 +477,24 @@ mod collector {
         }
 
         fn poll(&mut self, max_events: usize, wait: Duration) -> Result<Batch, CollectorError> {
+            let not_read = |pause: Duration| {
+                CollectorError(format!(
+                    "log stream was not read for {} s; reading that time again",
+                    pause.as_secs()
+                ))
+            };
             let unread = self.last_poll.elapsed();
             if unread > MAX_UNREAD {
-                return Err(CollectorError(format!(
-                    "log stream was not read for {} s; reading that time again",
-                    unread.as_secs()
-                )));
+                return Err(not_read(unread));
             }
+            let started = Instant::now();
             let result = self.read(max_events, wait);
             self.last_poll = Instant::now();
+            // What was read now is read again too: it may be from after what is missing.
+            let took = started.elapsed().saturating_sub(wait);
+            if took > MAX_UNREAD {
+                return Err(not_read(took));
+            }
             result
         }
     }
@@ -483,6 +502,8 @@ mod collector {
     impl UnifiedLog {
         fn read(&mut self, max_events: usize, wait: Duration) -> Result<Batch, CollectorError> {
             let deadline = Instant::now() + wait;
+            #[cfg(test)]
+            thread::sleep(std::mem::take(&mut self.nap));
             let mut events = Vec::new();
             let mut bytes = 0;
             let mut drained = false;
@@ -1065,6 +1086,10 @@ line 3 missed"#
         let checkpoint = c.dedupe.checkpoint();
         c.start(Some(checkpoint)).expect("start again");
         assert!(c.poll(10, Duration::ZERO).is_ok());
+        // Nor does it wait while the agent itself is suspended, most likely while it reads.
+        c.nap(Duration::from_secs(4));
+        let err = c.poll(10, Duration::ZERO).expect_err("suspended").0;
+        assert!(err.contains("not read for 4 s"), "{err}");
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }
