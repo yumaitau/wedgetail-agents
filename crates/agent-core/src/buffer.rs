@@ -37,7 +37,8 @@ use crate::credential::give_to_owner;
 const HEADER: u64 = 8;
 const META: &str = "meta.json";
 const MAX_META_BYTES: u64 = 64 * 1024;
-/// A record can never be larger than this; anything claiming more is corruption.
+/// A record can never be larger than this, nor empty; anything claiming to be is corruption. After a
+/// power cut a file may end in zeros.
 const MAX_RECORD: u32 = 16 * 1024 * 1024;
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -299,6 +300,10 @@ impl DiskBuffer {
             for line in lines {
                 let payload = line.as_ref();
                 let len = payload.len() as u32;
+                if len == 0 {
+                    // It would pass for damage. No event is empty.
+                    continue;
+                }
                 let tail_full = self.writer.is_none()
                     || self.segments.back().is_none_or(|s| {
                         s.id < self.meta.cursor.segment
@@ -719,7 +724,8 @@ impl DiskBuffer {
                 }
                 let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
                 let crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-                if len > MAX_RECORD || offset + HEADER + u64::from(len) > seg_limit {
+                if !(1..=MAX_RECORD).contains(&len) || offset + HEADER + u64::from(len) > seg_limit
+                {
                     log::warn!(
                         "disk buffer: corrupt record length ({len}) in segment {:016x} at offset {offset}; skipping remainder",
                         seg.id
@@ -1054,7 +1060,7 @@ fn scan_segment(dir: &Path, id: u64, newest: bool) -> io::Result<Segment> {
         reader.read_exact(&mut header)?;
         let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
         let crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-        if len > MAX_RECORD || offset + HEADER + u64::from(len) > file_len {
+        if !(1..=MAX_RECORD).contains(&len) || offset + HEADER + u64::from(len) > file_len {
             break;
         }
         if newest {
@@ -1318,6 +1324,34 @@ pub(crate) mod tests {
         buf.append(&lines(10..12)).expect("append");
         let peeked = buf.peek(1000, u64::MAX).expect("peek");
         assert_eq!(peeked.lines, lines(0..12));
+    }
+
+    /// After a power cut a file may be longer than what was written, with zeros at its end. Eight of them
+    /// would be a record with nothing in it, as the CRC of nothing is zero.
+    #[test]
+    fn zeros_after_a_power_cut_are_no_records() {
+        let zeros = |path: &Path| {
+            let mut file = OpenOptions::new().append(true).open(path).expect("open");
+            file.write_all(&[0; 8000]).expect("write");
+        };
+        for newest in [true, false] {
+            let dir = TempDir::new("zeros");
+            let mut buf = DiskBuffer::open(&dir.0, 64 << 20).expect("open");
+            buf.append(&lines(0..10)).expect("append");
+            if !newest {
+                buf.roll().expect("roll");
+                buf.append(&lines(10..12)).expect("append");
+            }
+            buf.append(&[b""]).expect("nothing to add");
+            drop(buf);
+            zeros(&segment_path(&dir.0, 0));
+            let mut buf = DiskBuffer::open(&dir.0, 64 << 20).expect("reopen");
+            let n = if newest { 10 } else { 12 };
+            assert_eq!(buf.pending_records(), u64::from(n), "newest: {newest}");
+            buf.append(&lines(n..n + 2)).expect("append");
+            let sent = buf.peek(100_000, u64::MAX).expect("peek").lines;
+            assert_eq!(sent, lines(0..n + 2), "newest: {newest}");
+        }
     }
 
     #[test]
@@ -2050,7 +2084,7 @@ pub(crate) mod tests {
             }
         );
 
-        let batch = vec![b"alpha".to_vec(), b"".to_vec(), b"gamma-123".to_vec()];
+        let batch = vec![b"alpha".to_vec(), b"b".to_vec(), b"gamma-123".to_vec()];
         buf.append(&batch).expect("append");
         let expected_bytes: u64 = batch.iter().map(|l| (l.len() + 1) as u64).sum();
         assert_eq!(

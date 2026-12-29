@@ -1446,9 +1446,9 @@ impl FileTail {
     fn resume_skipped(&mut self) {
         let mut listings = HashMap::new();
         for (path, pos) in self.saved.clone() {
-            let Some(read_at) = pos.modified.filter(|_| self.is_plain_watch(&path)) else {
+            if !self.is_plain_watch(&path) {
                 continue;
-            };
+            }
             // The same file still, and not emptied since.
             let same = matches!(path_id(&path), Ok(Some((id, _))) if id.1 == pos.ino)
                 && pos.offset > 0
@@ -1472,7 +1472,11 @@ impl FileTail {
             let is_it = |(file, id, len): &(File, FileId, u64)| {
                 id.1 == pos.ino && holds_it(file, *len, pos)
             };
-            let is_there = found.iter().any(is_it);
+            let it = found.iter().find(|f| is_it(f));
+            let is_there = it.is_some();
+            // 0.1.0 did not save when it read a file, but what is newer than the file came after it.
+            let read_at = pos.modified.or_else(|| modified_us(&it?.0));
+            let Some(read_at) = read_at else { continue };
             let mut skipped: Vec<(u64, File, FilePosition)> = found
                 .into_iter()
                 .filter(|f| !is_it(f))

@@ -233,6 +233,9 @@ pub struct Shipper {
     /// How long the next request may take. More after one that took too long, or else a full batch
     /// would never get through on a slow link; a link that is dead is noticed soon all the same.
     patience: Duration,
+    /// How many bytes of events are likely to fit in a request once compressed, going by the last large
+    /// one. To read and compress more would be work for nothing.
+    likely_fit: usize,
     pending_since: Option<Instant>,
     /// The server's last word was an empty reply, and asking again did not change that.
     answers_empty: bool,
@@ -260,6 +263,7 @@ impl Shipper {
             rate: RateLimiter::new(opts.max_requests_per_minute),
             backoff: Backoff::new(opts.backoff_base, opts.backoff_cap),
             patience: opts.request_timeout,
+            likely_fit: usize::MAX,
             opts,
             agent,
             credential,
@@ -319,7 +323,8 @@ impl Shipper {
             return Ok(false);
         };
         let mut initial_credential = Some(secret);
-        let peeked = lock(buffer).peek(limits.max_records, limits.max_uncompressed_bytes as u64);
+        let max_bytes = self.likely_fit.min(limits.max_uncompressed_bytes) as u64;
+        let peeked = lock(buffer).peek(limits.max_records, max_bytes);
         let peeked = match peeked {
             Ok(peeked) => peeked,
             Err(e) => {
@@ -369,6 +374,7 @@ impl Shipper {
                 }
             };
             let n = encoded.records;
+            self.learn_fit(&lines[..n], encoded.body.len(), &limits);
             let Some(id) = lock(buffer).begin(peeked.start, n, peeked.ends[n - 1])? else {
                 // Records were dropped for space since the peek; start over.
                 return Ok(true);
@@ -434,6 +440,17 @@ impl Shipper {
             }
             self.pending_since = None;
             return Ok(true);
+        }
+    }
+
+    /// See `likely_fit`. That a small batch compresses badly says little: the more there is, the better.
+    fn learn_fit(&mut self, lines: &[Vec<u8>], compressed: usize, limits: &BatchLimits) {
+        let raw: usize = lines.iter().map(|l| l.len() + 1).sum();
+        let room = limits.max_compressed_bytes as u128 * 9 / 10;
+        let fit = raw as u128 * room / compressed.max(1) as u128;
+        let fit = usize::try_from(fit).unwrap_or(usize::MAX);
+        if fit > self.likely_fit || compressed >= limits.max_compressed_bytes / 8 {
+            self.likely_fit = fit;
         }
     }
 
@@ -1621,6 +1638,50 @@ mod tests {
             reqs[1].headers["x-wedgetail-batch-id"]
         );
         assert_eq!(lock(&buf).pending_records(), 0);
+    }
+
+    /// Events that hardly compress: once that is known, only what fits is read and compressed.
+    #[test]
+    fn a_batch_is_not_much_larger_than_what_fits() {
+        let dir = TempDir::new("fit");
+        let mut rng = fastrand::Rng::with_seed(1);
+        let mut line = |len: usize, varied: bool| -> Vec<u8> {
+            let of = |_| if varied { rng.alphanumeric() } else { 'x' };
+            (0..len).map(of).collect::<String>().into_bytes()
+        };
+        let mut buf = DiskBuffer::open(&dir.0, 64 << 20).expect("open");
+        for varied in [true, false] {
+            let lines: Vec<Vec<u8>> = (0..3000).map(|_| line(1000, varied)).collect();
+            buf.append(&lines).expect("append");
+        }
+        let buffer = Arc::new(Mutex::new(buf));
+        let server = Server::start(vec![]);
+        let mut s = shipper(&server.url, 5000);
+        s.opts.limits.max_compressed_bytes = 100 << 10;
+        s.opts.limits.max_uncompressed_bytes = 2 << 20;
+        s.rate = RateLimiter::new(1000);
+        assert_eq!(s.likely_fit, usize::MAX);
+        let stop = Stop::new();
+        s.ship_once(&buffer, &stop).expect("ship");
+        // Three quarters of the size is left, so this is what fits, less a margin.
+        assert!(
+            (100 << 10..130 << 10).contains(&s.likely_fit),
+            "{}",
+            s.likely_fit
+        );
+        let mut biggest = 0;
+        while s.ship_once(&buffer, &stop).expect("ship") {
+            biggest = biggest.max(s.likely_fit);
+        }
+        assert_eq!(lock(&buffer).pending_records(), 0);
+        let requests = server.requests();
+        let sent: usize = requests.iter().map(|r| r.lines.len()).sum();
+        assert_eq!(sent, 6000);
+        assert!(requests.len() < 45, "{} requests", requests.len());
+        // And more again once they compress well.
+        let last = requests.iter().map(|r| r.body.len()).max();
+        assert!(last > Some(1 << 20), "{last:?}");
+        assert!(biggest > 1 << 20, "{biggest}");
     }
 
     #[test]
