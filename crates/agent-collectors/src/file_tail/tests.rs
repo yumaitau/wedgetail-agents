@@ -1260,6 +1260,41 @@ fn frugal(spec: FileSpec, env: &CollectorEnv) -> FileTail {
     t
 }
 
+/// All that may be followed without being open are waiting to be read: one that is open and idle still
+/// makes room for them. Files over both limits are left out.
+#[test]
+fn files_that_wait_do_not_keep_each_other_from_being_read() {
+    for files in [3, 5] {
+        let dir = Dir::new("all-waiting");
+        let path = |n: usize| dir.0.join(format!("{n}.log"));
+        for n in 0..files {
+            append(&path(n), &format!("{n} old\n"));
+        }
+        let mut env = CollectorEnv::new(Vec::new(), 1);
+        env.parked_files = OpenFiles::new(2);
+        let spec = FileSpec::new(vec![dir.0.join("*.log")], StartAt::Beginning);
+        let mut t = frugal(spec, &env);
+        t.start(None).expect("start");
+        for what in ["old", "new"] {
+            let mut got = Vec::new();
+            for _ in 0..12 {
+                got.extend(bodies(&mut t));
+                assert!(env.open_files.in_use() <= 1 && t.harvesters.len() + t.parked.len() <= 3);
+            }
+            got.sort();
+            assert_eq!(
+                got,
+                [0, 1, 2].map(|n| format!("{n} {what}")),
+                "{files} files"
+            );
+            assert_eq!(t.warned.len(), files - 3, "{:?}", t.warned);
+            for n in 0..files {
+                append(&path(n), &format!("{n} new\n"));
+            }
+        }
+    }
+}
+
 /// Old files with nothing new in them must not keep the slots from the ones being written.
 #[test]
 fn more_files_than_slots_are_all_followed() {
