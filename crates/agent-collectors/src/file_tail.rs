@@ -74,6 +74,9 @@ const RESUME_RETRY: Duration = Duration::from_millis(100);
 /// How long a copy of a followed file is left alone, for that file to be truncated. After that
 /// it is only a copy, and followed from its end.
 const COPY_WAIT: Duration = Duration::from_secs(60);
+/// After this long without a look at the files, as while the disk buffer cannot be written, they may
+/// have been rotated more than once.
+const STALLED_AFTER: Duration = Duration::from_secs(5);
 /// Identities of rotated-away files remembered so a rename into a matched name resumes
 /// instead of re-reading.
 const MAX_RETIRED: usize = 4096;
@@ -363,6 +366,8 @@ pub struct FileTail {
     idle_after: Duration,
     slot_wait: Duration,
     copy_wait: Duration,
+    /// When the files were last looked at.
+    last_look: Instant,
     warned: HashMap<PathBuf, bool>,
     warned_overflow: bool,
     /// The first file or directory the latest scan could not read, and why.
@@ -723,6 +728,7 @@ impl FileTail {
             idle_after: IDLE_AFTER,
             slot_wait: SLOT_WAIT,
             copy_wait: COPY_WAIT,
+            last_look: Instant::now(),
             warned: HashMap::new(),
             warned_overflow: false,
             unreadable: None,
@@ -1502,6 +1508,60 @@ impl FileTail {
         }
     }
 
+    /// Go on as after a restart, which finds the files that came and went meanwhile. What was open and is
+    /// not found any more, such as a file that was deleted, is still read to its end.
+    fn resume_after_stall(&mut self) {
+        let checkpoint = self.checkpoint();
+        let open = std::mem::take(&mut self.harvesters);
+        self.resume_from(Some(checkpoint), true);
+        for mut h in open.into_iter().rev() {
+            if !self.harvesters.iter().any(|now| now.id == h.id) && !self.parked.contains_key(&h.id)
+            {
+                h.seen = false;
+                self.harvesters.insert(0, h);
+            }
+        }
+    }
+
+    /// Start reading where `checkpoint` says. `watched`: whatever is not in it is new.
+    fn resume_from(&mut self, checkpoint: Option<Checkpoint>, watched: bool) {
+        self.saved_sent.clear();
+        (self.saved, self.saved_rotated, self.same_paths) = match checkpoint {
+            Some(Checkpoint::File {
+                files,
+                rotated,
+                paths,
+                audit_events,
+            }) => {
+                self.saved_sent = audit_events;
+                (files, rotated, watched || paths == Some(self.paths_hash))
+            }
+            _ => (BTreeMap::new(), Vec::new(), false),
+        };
+        self.plain_positions = self
+            .saved
+            .iter()
+            .filter(|(p, _)| self.is_plain_watch(p))
+            .map(|(p, &pos)| (p.clone(), pos))
+            .collect();
+        self.harvesters.clear();
+        self.parked.clear();
+        self.next_harvester = 0;
+        self.retired.clear();
+        self.warned.clear();
+        self.warned_overflow = false;
+        self.unreadable = None;
+        self.rewritten.clear();
+        self.copies.clear();
+        self.first_scan = true;
+        self.scan();
+        self.resume_skipped();
+        self.resume_copies(true);
+        self.resume_rotated();
+        self.next_scan = Instant::now() + self.scan_interval;
+        self.last_look = Instant::now();
+    }
+
     /// Resume one saved position. False if its file is not found.
     fn resume_one(&mut self, path: &Path, pos: FilePosition, listings: &mut Listings) -> bool {
         let known =
@@ -2066,42 +2126,9 @@ impl Collector for FileTail {
     }
 
     fn start(&mut self, checkpoint: Option<Checkpoint>) -> Result<(), CollectorError> {
-        self.saved_sent.clear();
-        (self.saved, self.saved_rotated, self.same_paths) = match checkpoint {
-            Some(Checkpoint::File {
-                files,
-                rotated,
-                paths,
-                audit_events,
-            }) => {
-                self.saved_sent = audit_events;
-                (files, rotated, paths == Some(self.paths_hash))
-            }
-            _ => (BTreeMap::new(), Vec::new(), false),
-        };
-        self.plain_positions = self
-            .saved
-            .iter()
-            .filter(|(p, _)| self.is_plain_watch(p))
-            .map(|(p, &pos)| (p.clone(), pos))
-            .collect();
-        self.harvesters.clear();
-        self.parked.clear();
-        self.next_harvester = 0;
-        self.retired.clear();
-        self.warned.clear();
-        self.warned_overflow = false;
-        self.unreadable = None;
         let plain = self.watches.iter().filter(|w| w.glob.is_none());
         self.writer = WriterWatch::for_paths(plain.map(|w| w.path.as_path()));
-        self.rewritten.clear();
-        self.copies.clear();
-        self.first_scan = true;
-        self.scan();
-        self.resume_skipped();
-        self.resume_copies(true);
-        self.resume_rotated();
-        self.next_scan = Instant::now() + self.scan_interval;
+        self.resume_from(checkpoint, false);
         Ok(())
     }
 
@@ -2114,6 +2141,9 @@ impl Collector for FileTail {
         let mut assembled = Vec::new();
         let mut audit = Vec::new();
         let mut bytes = 0;
+        if self.last_look.elapsed() >= STALLED_AFTER {
+            self.resume_after_stall();
+        }
         loop {
             let bytes_before = bytes;
             if Instant::now() >= self.next_scan {
@@ -2216,6 +2246,7 @@ impl Collector for FileTail {
             }
             thread::sleep(CHECK_INTERVAL.min(deadline - now));
         }
+        self.last_look = Instant::now();
         Ok(Batch {
             events,
             checkpoint: Some(self.checkpoint()),
