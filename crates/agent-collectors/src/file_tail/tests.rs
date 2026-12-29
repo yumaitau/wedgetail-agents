@@ -1935,6 +1935,48 @@ fn files_that_came_and_went_while_stopped_are_read_in_order() {
     }
 }
 
+/// As if nothing had been read for a while.
+fn stall(t: &mut FileTail) {
+    t.last_look = Instant::now()
+        .checked_sub(STALLED_AFTER)
+        .expect("the host is up for longer");
+}
+
+/// While the disk is full nothing is read, maybe for days. The files that came and went meanwhile are
+/// next to the log, as after a stop.
+#[test]
+fn files_that_came_and_went_while_nothing_was_read_are_read() {
+    for deleted in [false, true] {
+        let dir = Dir::new("stalled");
+        let path = dir.0.join("audit.log");
+        let nth = |n: u32| dir.0.join(format!("audit.log.{n}"));
+        append(&nth(1), "read long ago\n");
+        append(&path, "one\n");
+        let spec = FileSpec::new(vec![path.clone()], StartAt::Beginning);
+        let mut t = tail_spec(spec, CollectorEnv::default());
+        t.start(None).expect("start");
+        assert_eq!(bodies(&mut t), ["one"]);
+        append(&path, "two\n");
+        for text in ["three\n", "four\n", "five\n"] {
+            thread::sleep(Duration::from_millis(15));
+            for n in (1..5).rev() {
+                let _ = std::fs::rename(nth(n), nth(n + 1));
+            }
+            std::fs::rename(&path, nth(1)).expect("rename");
+            append(&path, text);
+        }
+        // Not on Windows, where it is not gone while it is open.
+        if deleted && cfg!(unix) {
+            std::fs::remove_file(nth(3)).expect("remove");
+        }
+        stall(&mut t);
+        let got: Vec<String> = (0..12).flat_map(|_| bodies(&mut t)).collect();
+        assert_eq!(got, ["two", "three", "four", "five"], "deleted: {deleted}");
+        append(&path, "six\n");
+        assert_eq!(bodies(&mut t), ["six"]);
+    }
+}
+
 /// Writes, both kinds of rotation and restarts in any order: every line is sent, and only once.
 /// `ROTATION_RUNS` sets how many orders are tried.
 #[test]
@@ -2041,12 +2083,13 @@ fn rotate_in_any_order(seed: u64, kind: Kind) {
         }
         out
     };
-    let mut t = frugal(spec.clone(), &CollectorEnv::new(Vec::new(), slots));
+    let tail = || frugal(spec.clone(), &CollectorEnv::new(Vec::new(), slots));
+    let mut t = tail();
     t.start(None).expect("start");
     let mut cp = t.poll(100, Duration::ZERO).expect("poll").checkpoint;
     let mut running = true;
     let (mut written, mut got, mut history) = (0, Vec::new(), String::new());
-    // How many rotations are waiting to be read: one at a time, unless the agent is stopped.
+    // How many rotations are waiting to be read.
     let mut rotated = 0;
     // Whether anything in the file now at `path` was read: without that, there is nothing to
     // know a copy by, and a plain path leaves it out.
@@ -2096,7 +2139,7 @@ fn rotate_in_any_order(seed: u64, kind: Kind) {
                 }
                 history += "write ";
             }
-            3 | 4 if rotated == 0 || (!running && rotated < 3) => {
+            3 | 4 if rotated < 3 => {
                 let nth = |n: u32| dir.0.join(format!("app.log.{n}"));
                 // Apart, so that the times of the files differ: Linux may count them in steps of
                 // some milliseconds.
@@ -2146,10 +2189,13 @@ fn rotate_in_any_order(seed: u64, kind: Kind) {
             }
             _ => {
                 if !running {
-                    t = frugal(spec.clone(), &CollectorEnv::new(Vec::new(), slots));
+                    t = tail();
                     t.start(cp.clone()).expect("restart");
                     running = true;
                     history += "start ";
+                }
+                if rotated > 1 {
+                    stall(&mut t);
                 }
                 for _ in 0..6 {
                     let batch = t.poll(100, Duration::ZERO).expect("poll");
@@ -2186,8 +2232,10 @@ fn rotate_in_any_order(seed: u64, kind: Kind) {
         return;
     }
     if !running {
-        t = frugal(spec, &CollectorEnv::new(Vec::new(), slots));
+        t = tail();
         t.start(cp).expect("restart");
+    } else if rotated > 1 {
+        stall(&mut t);
     }
     // Those that were never finished are sent after a while.
     let deadline = Instant::now() + Duration::from_secs(60);
